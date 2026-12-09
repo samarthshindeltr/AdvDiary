@@ -143,7 +143,6 @@ export function AddCaseForm({
         clientPhone: values.clientPhone.trim() || undefined,
         caseType: values.caseType || undefined,
         oppositeParty: values.oppositeParty.trim() || undefined,
-        cnrNumber: values.cnrNumber.trim() || undefined,
         stage: values.stage || undefined,
         nextHearingDate: values.nextHearingDate || null,
         notes: values.notes.trim() || undefined,
@@ -308,18 +307,6 @@ export function AddCaseForm({
             </select>
           </Field>
         </div>
-
-        <Field id={`${idPrefix}-cnrNumber`} label="CNR Number" optionalHint error={errors.cnrNumber}>
-          <input
-            id={`${idPrefix}-cnrNumber`}
-            className={inputCls(errors.cnrNumber)}
-            maxLength={50}
-            placeholder="e.g. MHBM010004521024"
-            value={values.cnrNumber}
-            onChange={(e) => updateField("cnrNumber", e.target.value.toUpperCase())}
-            aria-invalid={Boolean(errors.cnrNumber)}
-          />
-        </Field>
 
         <Field
           id={`${idPrefix}-nextHearingDate`}
