@@ -37,7 +37,24 @@ import {
   type SyncHearingConflict,
   type SyncStatusKind,
 } from './sync';
-import type { Case, Hearing } from './types';
+import {
+  acceptJuniorInvitation,
+  ensureOwnWorkspaceInitialized,
+  subscribeToIncomingInvitations,
+  subscribeToOwnMembership,
+  subscribeToUserWorkspaceLink,
+  switchToOwnSeniorWorkspace,
+} from './workspace';
+import type {
+  Case,
+  CaseActivityEntry,
+  CaseFinanceRecord,
+  Hearing,
+  UserWorkspaceLink,
+  WorkspaceInvitation,
+  WorkspaceMember,
+  WorkspaceRole,
+} from './types';
 
 class ConflictDetectedError extends Error {
   serverCase: Case;
@@ -124,6 +141,12 @@ function docToCase(id: string, data: Record<string, unknown>): Case {
     ownerId: (data.ownerId as string) || '',
     members: (data.members as Record<string, string>) || {},
     memberIds: (data.memberIds as string[]) || [],
+    createdByUid: data.createdByUid as string | undefined,
+    createdByName: data.createdByName as string | undefined,
+    createdByRole: data.createdByRole as WorkspaceRole | undefined,
+    updatedByUid: data.updatedByUid as string | undefined,
+    updatedByName: data.updatedByName as string | undefined,
+    updatedByRole: data.updatedByRole as WorkspaceRole | undefined,
     createdAt: toISO(data.createdAt),
     updatedAt: toISO(data.updatedAt),
     deletedAt: (data.deletedAt as string | null) ?? null,
@@ -139,24 +162,61 @@ function docToHearing(id: string, data: Record<string, unknown>): Hearing {
     notes: data.notes as string | undefined,
     result: data.result as string | undefined,
     completed: Boolean(data.completed),
+    createdByUid: data.createdByUid as string | undefined,
+    createdByName: data.createdByName as string | undefined,
+    updatedByUid: data.updatedByUid as string | undefined,
+    updatedByName: data.updatedByName as string | undefined,
     createdAt: toISO(data.createdAt),
     updatedAt: toISO(data.updatedAt),
   };
 }
 
+function docToCaseFinance(id: string, data: Record<string, unknown>): CaseFinanceRecord {
+  return {
+    caseId: (data.caseId as string) || id,
+    fee: typeof data.fee === 'number' && Number.isFinite(data.fee) ? data.fee : undefined,
+    feesPaid: typeof data.feesPaid === 'number' && Number.isFinite(data.feesPaid) ? data.feesPaid : undefined,
+    updatedAt: toISO(data.updatedAt),
+  };
+}
+
+function docToCaseActivity(id: string, data: Record<string, unknown>): CaseActivityEntry {
+  return {
+    id,
+    caseId: (data.caseId as string) || '',
+    action: (data.action as CaseActivityEntry['action']) || 'case_updated',
+    summary: (data.summary as string) || '',
+    actorUid: (data.actorUid as string) || '',
+    actorName: (data.actorName as string) || 'Advocate',
+    actorRole: data.actorRole === 'junior' ? 'junior' : 'senior',
+    createdAt: toISO(data.createdAt),
+  };
+}
+
 // ── Firestore paths ───────────────────────────────────────────────────────────
-const casesCol = (uid: string) => collection(db, 'users', uid, 'cases');
-const caseDoc  = (uid: string, caseId: string) => doc(db, 'users', uid, 'cases', caseId);
-const hearingsCol = (uid: string, caseId: string) =>
-  collection(db, 'users', uid, 'cases', caseId, 'hearings');
-const hearingDoc = (uid: string, caseId: string, hId: string) =>
-  doc(db, 'users', uid, 'cases', caseId, 'hearings', hId);
+const casesCol = (workspaceId: string) => collection(db, 'users', workspaceId, 'cases');
+const caseDoc  = (workspaceId: string, caseId: string) => doc(db, 'users', workspaceId, 'cases', caseId);
+const hearingsCol = (workspaceId: string, caseId: string) =>
+  collection(db, 'users', workspaceId, 'cases', caseId, 'hearings');
+const hearingDoc = (workspaceId: string, caseId: string, hId: string) =>
+  doc(db, 'users', workspaceId, 'cases', caseId, 'hearings', hId);
+const caseFinancesCol = (workspaceId: string) => collection(db, 'users', workspaceId, 'caseFinances');
+const caseFinanceDoc = (workspaceId: string, caseId: string) => doc(db, 'users', workspaceId, 'caseFinances', caseId);
+const caseActivityCol = (workspaceId: string) => collection(db, 'users', workspaceId, 'caseActivity');
+const caseActivityDoc = (workspaceId: string, activityId: string) => doc(db, 'users', workspaceId, 'caseActivity', activityId);
 
 // ── Context types ─────────────────────────────────────────────────────────────
 interface StoreCtx {
   cases: Case[];
   hearings: Hearing[];
   loaded: boolean;
+  workspaceId: string;
+  workspaceRole: WorkspaceRole;
+  workspaceName: string;
+  incomingInvitations: WorkspaceInvitation[];
+  acceptInvitation: (invite: WorkspaceInvitation) => Promise<void>;
+  leaveWorkspace: () => Promise<void>;
+  getCaseActivity: (caseId: string) => CaseActivityEntry[];
   isOnline: boolean;
   justCameOnline: boolean;
   syncStatus: SyncStatusKind;
@@ -179,9 +239,31 @@ interface StoreCtx {
 
 const Ctx = createContext<StoreCtx | null>(null);
 
+interface ActorMeta {
+  uid: string;
+  name: string;
+  role: WorkspaceRole;
+}
+
+function splitCasePatch(d: Partial<Case>): {
+  hasFinancial: boolean;
+  financialPatch: { fee?: number; feesPaid?: number };
+  sharedPatch: Partial<Case>;
+} {
+  const hasFinancial = 'fee' in d || 'feesPaid' in d;
+  const financialPatch: { fee?: number; feesPaid?: number } = {};
+  if ('fee' in d) financialPatch.fee = d.fee;
+  if ('feesPaid' in d) financialPatch.feesPaid = d.feesPaid;
+  const sharedPatch: Partial<Case> = { ...d };
+  delete sharedPatch.fee;
+  delete sharedPatch.feesPaid;
+  return { hasFinancial, financialPatch, sharedPatch };
+}
+
 function buildCleanCasePatch(
   d: Partial<Case>,
-  existing?: Case
+  existing?: Case,
+  actor?: ActorMeta
 ): Record<string, unknown> {
   const updates: Record<string, unknown> = { ...d, updatedAt: serverTimestamp() };
   delete updates.id;
@@ -189,6 +271,16 @@ function buildCleanCasePatch(
   delete updates.members;
   delete updates.memberIds;
   delete updates.createdAt;
+  delete updates.createdByUid;
+  delete updates.createdByName;
+  delete updates.createdByRole;
+  delete updates.fee;
+  delete updates.feesPaid;
+  if (actor) {
+    updates.updatedByUid = actor.uid;
+    updates.updatedByName = actor.name.slice(0, 100);
+    updates.updatedByRole = actor.role;
+  }
   return Object.fromEntries(
     Object.entries(updates).flatMap(([key, value]) => {
       if (value === undefined) {
@@ -204,12 +296,19 @@ function buildCleanCasePatch(
 
 function buildCleanHearingPatch(
   d: Partial<Hearing>,
-  existing?: Hearing | null
+  existing?: Hearing | null,
+  actor?: ActorMeta
 ): Record<string, unknown> {
   const updates: Record<string, unknown> = { ...d, updatedAt: serverTimestamp() };
   delete updates.id;
   delete updates.caseId;
   delete updates.createdAt;
+  delete updates.createdByUid;
+  delete updates.createdByName;
+  if (actor) {
+    updates.updatedByUid = actor.uid;
+    updates.updatedByName = actor.name.slice(0, 100);
+  }
   return Object.fromEntries(
     Object.entries(updates).flatMap(([key, value]) => {
       if (value === undefined) {
@@ -223,16 +322,29 @@ function buildCleanHearingPatch(
   );
 }
 
-function buildNewCaseFirestoreDoc(uid: string, c: Case): Record<string, unknown> {
+function buildNewCaseFirestoreDoc(
+  workspaceId: string,
+  c: Case,
+  actor?: ActorMeta
+): Record<string, unknown> {
+  const actorUid = actor?.uid || c.createdByUid || workspaceId;
+  const actorName = (actor?.name || c.createdByName || 'Advocate').slice(0, 100);
+  const actorRole = actor?.role || c.createdByRole || 'senior';
   const firestoreData: Record<string, unknown> = {
     clientName: c.clientName,
     caseNumber: c.caseNumber,
     court: c.court,
     status: c.status,
     nextHearingDate: c.nextHearingDate || null,
-    ownerId: uid,
+    ownerId: workspaceId,
     members: {},
     memberIds: [],
+    createdByUid: actorUid,
+    createdByName: actorName,
+    createdByRole: actorRole,
+    updatedByUid: actorUid,
+    updatedByName: actorName,
+    updatedByRole: actorRole,
     createdAt: serverTimestamp(),
     updatedAt: serverTimestamp(),
     deletedAt: null,
@@ -243,20 +355,59 @@ function buildNewCaseFirestoreDoc(uid: string, c: Case): Record<string, unknown>
   if (c.oppositeParty) firestoreData.oppositeParty = c.oppositeParty;
   if (c.cnrNumber)     firestoreData.cnrNumber     = c.cnrNumber;
   if (c.stage)         firestoreData.stage         = c.stage;
-  if (typeof c.fee === 'number' && Number.isFinite(c.fee)) firestoreData.fee = c.fee;
-  if (typeof c.feesPaid === 'number' && Number.isFinite(c.feesPaid)) firestoreData.feesPaid = c.feesPaid;
   if (c.notes)         firestoreData.notes         = c.notes;
   return firestoreData;
 }
 
+function buildFinanceFirestoreDoc(
+  caseId: string,
+  patch: { fee?: number; feesPaid?: number }
+): Record<string, unknown> {
+  const payload: Record<string, unknown> = {
+    caseId,
+    updatedAt: serverTimestamp(),
+  };
+  if ('fee' in patch) {
+    payload.fee = typeof patch.fee === 'number' && Number.isFinite(patch.fee) ? patch.fee : deleteField();
+  }
+  if ('feesPaid' in patch) {
+    payload.feesPaid =
+      typeof patch.feesPaid === 'number' && Number.isFinite(patch.feesPaid) ? patch.feesPaid : deleteField();
+  }
+  return payload;
+}
+
 // ── Provider ──────────────────────────────────────────────────────────────────
 export function DataProvider({ children }: { children: ReactNode }) {
-  const { user } = useAuth();
+  const { user, displayName } = useAuth();
   const [baseCases, setBaseCases] = useState<Case[]>([]);
   const [baseHearings, setBaseHearings] = useState<Hearing[]>([]);
+  const [baseFinances, setBaseFinances] = useState<Record<string, CaseFinanceRecord>>({});
+  const [baseActivities, setBaseActivities] = useState<CaseActivityEntry[]>([]);
   const [outbox, setOutbox] = useState<OutboxMutation[]>([]);
   const [conflicts, setConflicts] = useState<SyncConflict[]>([]);
   const [loaded, setLoaded] = useState(false);
+
+  const [workspaceLink, setWorkspaceLink] = useState<UserWorkspaceLink | null>(null);
+  const [activeMembership, setActiveMembership] = useState<WorkspaceMember | null>(null);
+  const [incomingInvitations, setIncomingInvitations] = useState<WorkspaceInvitation[]>([]);
+
+  const effectiveLink = user ? workspaceLink : null;
+  const effectiveMembership =
+    user && effectiveLink && effectiveLink.role === 'junior' && effectiveLink.workspaceId !== user.uid
+      ? activeMembership
+      : null;
+  const effectiveInvitations = user ? incomingInvitations : [];
+
+  const isActiveJunior = Boolean(
+    effectiveMembership && effectiveMembership.status === 'active'
+  );
+  const workspaceId = isActiveJunior && effectiveLink ? effectiveLink.workspaceId : (user?.uid || '');
+  const workspaceRole: WorkspaceRole = isActiveJunior ? 'junior' : 'senior';
+  const workspaceName = isActiveJunior
+    ? (effectiveLink?.seniorName || 'Senior Workspace')
+    : (displayName || user?.displayName || 'My Workspace');
+  const storageScope = user && workspaceId ? `${user.uid}:${workspaceId}` : '';
 
   const [isOnline, setIsOnline] = useState<boolean>(() =>
     typeof navigator === 'undefined' ? true : navigator.onLine
@@ -270,9 +421,25 @@ export function DataProvider({ children }: { children: ReactNode }) {
 
   const flushingRef = useRef(false);
   const uidRef = useRef<string | null>(null);
+  const workspaceIdRef = useRef<string | null>(null);
+  const storageScopeRef = useRef<string | null>(null);
+  const workspaceRoleRef = useRef<WorkspaceRole>('senior');
+  const actorRef = useRef<ActorMeta>({ uid: '', name: 'Advocate', role: 'senior' });
+  const migratedCasesRef = useRef<Set<string>>(new Set());
   const pendingWriteSourcesRef = useRef<Set<string>>(new Set());
   const hasServerSnapshotRef = useRef(false);
   const syncStatusRef = useRef<SyncStatusKind>(syncStatus);
+
+  useEffect(() => {
+    workspaceRoleRef.current = workspaceRole;
+    workspaceIdRef.current = workspaceId || null;
+    storageScopeRef.current = storageScope || null;
+    actorRef.current = {
+      uid: user?.uid || '',
+      name: (displayName || user?.displayName || 'Advocate').trim().slice(0, 100),
+      role: workspaceRole,
+    };
+  }, [user, displayName, workspaceRole, workspaceId, storageScope]);
 
   const updateSyncStatus = useCallback((next: SyncStatusKind | ((prev: SyncStatusKind) => SyncStatusKind)) => {
     setSyncStatus(prev => {
@@ -282,11 +449,24 @@ export function DataProvider({ children }: { children: ReactNode }) {
     });
   }, []);
 
-  // Derived view: overlays queued offline edits so refreshes while offline never lose pending changes.
+  // Derived view: overlays queued offline edits and merges senior-only financial records.
   const { cases: rawCases, hearings } = useMemo(() => {
-    if (!user) return { cases: baseCases, hearings: baseHearings };
-    return applyOutboxOverlay(baseCases, baseHearings, outbox);
-  }, [user, baseCases, baseHearings, outbox]);
+    const mergedBase =
+      workspaceRole === 'senior'
+        ? baseCases.map(c => {
+            const fin = baseFinances[c.id];
+            if (!fin) return c;
+            return {
+              ...c,
+              fee: fin.fee !== undefined ? fin.fee : c.fee,
+              feesPaid: fin.feesPaid !== undefined ? fin.feesPaid : c.feesPaid,
+            };
+          })
+        : baseCases.map(c => ({ ...c, fee: undefined, feesPaid: undefined }));
+
+    if (!user) return { cases: mergedBase, hearings: baseHearings };
+    return applyOutboxOverlay(mergedBase, baseHearings, outbox);
+  }, [user, workspaceRole, baseCases, baseFinances, baseHearings, outbox]);
 
   // Helpers for next hearing date calculation
   const computeNextDate = (caseId: string, list: Hearing[]): string | null => {
@@ -296,23 +476,55 @@ export function DataProvider({ children }: { children: ReactNode }) {
     return upcoming[0]?.date || null;
   };
 
-  const recalcNextHearing = useCallback(async (uid: string, caseId: string, currentHearings: Hearing[]) => {
+  const recordCaseActivity = useCallback(
+    async (
+      wsId: string,
+      caseId: string,
+      action: CaseActivityEntry['action'],
+      summary: string
+    ) => {
+      if (!wsId || isOfflineBrowser()) return;
+      const actor = actorRef.current;
+      if (!actor.uid) return;
+      try {
+        await setDoc(caseActivityDoc(wsId, genId()), {
+          caseId,
+          action,
+          summary: summary.slice(0, 300),
+          actorUid: actor.uid,
+          actorName: actor.name,
+          actorRole: actor.role,
+          createdAt: serverTimestamp(),
+        });
+      } catch {
+        // Activity logging is best-effort and never blocks primary case/hearing writes
+      }
+    },
+    []
+  );
+
+  const recalcNextHearing = useCallback(async (wsId: string, caseId: string, currentHearings: Hearing[]) => {
     const nextDate = computeNextDate(caseId, currentHearings);
-    await updateDoc(caseDoc(uid, caseId), { nextHearingDate: nextDate, updatedAt: serverTimestamp() });
+    const actor = actorRef.current;
+    await updateDoc(caseDoc(wsId, caseId), {
+      nextHearingDate: nextDate,
+      ...(actor.uid ? { updatedByUid: actor.uid, updatedByName: actor.name, updatedByRole: actor.role } : {}),
+      updatedAt: serverTimestamp(),
+    });
   }, []);
 
-    const queueMutation = useCallback((uid: string, mutation: OutboxMutation) => {
+  const queueMutation = useCallback((scopeKey: string, mutation: OutboxMutation) => {
     setOutbox(prev => {
       const nextQueue = enqueueOutboxMutation(prev, mutation);
-      saveOutbox(uid, nextQueue);
+      saveOutbox(scopeKey, nextQueue);
       return nextQueue;
     });
     updateSyncStatus(isOfflineBrowser() ? 'offline' : 'pending');
   }, [updateSyncStatus]);
 
-  const flushOutbox = useCallback(async (uid: string) => {
+  const flushOutbox = useCallback(async (wsId: string, scopeKey: string) => {
     if (flushingRef.current || isOfflineBrowser()) return;
-    const queue = loadOutbox(uid);
+    const queue = loadOutbox(scopeKey);
     if (queue.length === 0) {
       try {
         await Promise.race([
@@ -334,7 +546,8 @@ export function DataProvider({ children }: { children: ReactNode }) {
     setSyncError(null);
 
     let remaining = [...queue];
-    const detectedConflicts = loadConflicts(uid);
+    const detectedConflicts = loadConflicts(scopeKey);
+    const actor = actorRef.current;
 
     try {
       for (const item of queue) {
@@ -344,64 +557,97 @@ export function DataProvider({ children }: { children: ReactNode }) {
 
         if (item.kind === 'addCase') {
           const batch = writeBatch(db);
-          batch.set(caseDoc(uid, item.targetId), buildNewCaseFirestoreDoc(uid, item.payload));
+          batch.set(caseDoc(wsId, item.targetId), buildNewCaseFirestoreDoc(wsId, item.payload, actor));
+          if (
+            workspaceRoleRef.current === 'senior' &&
+            (typeof item.payload.fee === 'number' || typeof item.payload.feesPaid === 'number')
+          ) {
+            batch.set(
+              caseFinanceDoc(wsId, item.targetId),
+              buildFinanceFirestoreDoc(item.targetId, {
+                fee: item.payload.fee,
+                feesPaid: item.payload.feesPaid,
+              }),
+              { merge: true }
+            );
+          }
           if (item.hasInitialHearing && item.payload.nextHearingDate) {
             const initialHearingId = `initial-${item.payload.nextHearingDate}`;
-            batch.set(hearingDoc(uid, item.targetId, initialHearingId), {
+            batch.set(hearingDoc(wsId, item.targetId, initialHearingId), {
               caseId: item.targetId,
               date: item.payload.nextHearingDate,
               completed: false,
+              createdByUid: actor.uid,
+              createdByName: actor.name,
+              updatedByUid: actor.uid,
+              updatedByName: actor.name,
               createdAt: serverTimestamp(),
               updatedAt: serverTimestamp(),
             });
           }
           await batch.commit();
         } else if (item.kind === 'updateCase') {
-          try {
-            await runTransaction(db, async (tx) => {
-              const snap = await tx.get(caseDoc(uid, item.targetId));
-              if (!snap.exists()) return;
-              const serverCase = docToCase(item.targetId, snap.data() as Record<string, unknown>);
-              if (hasConflictingChanges(serverCase, item.patch, item.baseUpdatedAtIso)) {
-                throw new ConflictDetectedError(serverCase);
-              }
-              tx.update(caseDoc(uid, item.targetId), buildCleanCasePatch(item.patch, serverCase));
-            });
-          } catch (err) {
-            if (err instanceof ConflictDetectedError) {
-              const conflict: SyncConflict = {
-                id: genId(),
-                caseId: item.targetId,
-                detectedAtIso: nowISO(),
-                baseUpdatedAtIso: item.baseUpdatedAtIso,
-                serverCase: err.serverCase,
-                localCase: { ...err.serverCase, ...item.patch, updatedAt: item.createdAtIso },
-                localPatch: item.patch,
-                mutationId: item.mutationId,
-              };
-              detectedConflicts.push(conflict);
-              saveConflicts(uid, detectedConflicts);
-              setConflicts([...detectedConflicts]);
-              toast.add({
-                type: 'error',
-                title: 'Sync conflict detected',
-                description: `${err.serverCase.clientName} was edited on another device. Resolve conflict to avoid overwriting newer data.`,
+          const { hasFinancial, financialPatch, sharedPatch } = splitCasePatch(item.patch);
+          if (hasFinancial) {
+            if (workspaceRoleRef.current !== 'senior') {
+              throw new Error('Only the senior advocate can update fee records.');
+            }
+            await setDoc(
+              caseFinanceDoc(wsId, item.targetId),
+              buildFinanceFirestoreDoc(item.targetId, financialPatch),
+              { merge: true }
+            );
+          }
+          if (Object.keys(sharedPatch).length > 0) {
+            try {
+              await runTransaction(db, async (tx) => {
+                const snap = await tx.get(caseDoc(wsId, item.targetId));
+                if (!snap.exists()) return;
+                const serverCase = docToCase(item.targetId, snap.data() as Record<string, unknown>);
+                if (hasConflictingChanges(serverCase, sharedPatch, item.baseUpdatedAtIso)) {
+                  throw new ConflictDetectedError(serverCase);
+                }
+                tx.update(caseDoc(wsId, item.targetId), buildCleanCasePatch(sharedPatch, serverCase, actor));
               });
-            } else {
-              throw err;
+            } catch (err) {
+              if (err instanceof ConflictDetectedError) {
+                const conflict: SyncConflict = {
+                  id: genId(),
+                  caseId: item.targetId,
+                  detectedAtIso: nowISO(),
+                  baseUpdatedAtIso: item.baseUpdatedAtIso,
+                  serverCase: err.serverCase,
+                  localCase: { ...err.serverCase, ...sharedPatch, updatedAt: item.createdAtIso },
+                  localPatch: sharedPatch,
+                  mutationId: item.mutationId,
+                };
+                detectedConflicts.push(conflict);
+                saveConflicts(scopeKey, detectedConflicts);
+                setConflicts([...detectedConflicts]);
+                toast.add({
+                  type: 'error',
+                  title: 'Sync conflict detected',
+                  description: `${err.serverCase.clientName} was edited on another device. Resolve conflict to avoid overwriting newer data.`,
+                });
+              } else {
+                throw err;
+              }
             }
           }
         } else if (item.kind === 'deleteCase') {
           try {
             await runTransaction(db, async (tx) => {
-              const snap = await tx.get(caseDoc(uid, item.targetId));
+              const snap = await tx.get(caseDoc(wsId, item.targetId));
               if (!snap.exists()) return;
               const serverCase = docToCase(item.targetId, snap.data() as Record<string, unknown>);
               if (hasConflictingChanges(serverCase, { deletedAt: item.deletedAtIso }, item.baseUpdatedAtIso)) {
                 throw new ConflictDetectedError(serverCase);
               }
-              tx.update(caseDoc(uid, item.targetId), {
+              tx.update(caseDoc(wsId, item.targetId), {
                 deletedAt: item.deletedAtIso,
+                updatedByUid: actor.uid,
+                updatedByName: actor.name,
+                updatedByRole: actor.role,
                 updatedAt: serverTimestamp(),
               });
             });
@@ -417,7 +663,7 @@ export function DataProvider({ children }: { children: ReactNode }) {
                 localPatch: { deletedAt: item.deletedAtIso },
                 mutationId: item.mutationId,
               });
-              saveConflicts(uid, detectedConflicts);
+              saveConflicts(scopeKey, detectedConflicts);
               setConflicts([...detectedConflicts]);
             } else {
               throw err;
@@ -428,22 +674,28 @@ export function DataProvider({ children }: { children: ReactNode }) {
             caseId: item.caseId,
             date: item.payload.date,
             completed: false,
+            createdByUid: actor.uid,
+            createdByName: actor.name,
+            updatedByUid: actor.uid,
+            updatedByName: actor.name,
             createdAt: serverTimestamp(),
             updatedAt: serverTimestamp(),
           };
           if (item.payload.notes)  firestoreHearing.notes  = item.payload.notes;
           if (item.payload.result) firestoreHearing.result = item.payload.result;
-          await setDoc(hearingDoc(uid, item.caseId, item.targetId), firestoreHearing);
+          await setDoc(hearingDoc(wsId, item.caseId, item.targetId), firestoreHearing);
           if (item.payload.completed) {
-            await updateDoc(hearingDoc(uid, item.caseId, item.targetId), {
+            await updateDoc(hearingDoc(wsId, item.caseId, item.targetId), {
               completed: true,
+              updatedByUid: actor.uid,
+              updatedByName: actor.name,
               updatedAt: serverTimestamp(),
             });
           }
         } else if (item.kind === 'updateHearing') {
           try {
             await runTransaction(db, async (tx) => {
-              const snap = await tx.get(hearingDoc(uid, item.caseId, item.targetId));
+              const snap = await tx.get(hearingDoc(wsId, item.caseId, item.targetId));
               if (!snap.exists()) {
                 if (hasConflictingHearingChanges(null, item.patch, false, item.baseUpdatedAtIso)) {
                   throw new HearingConflictDetectedError(null);
@@ -454,11 +706,11 @@ export function DataProvider({ children }: { children: ReactNode }) {
               if (hasConflictingHearingChanges(serverH, item.patch, false, item.baseUpdatedAtIso)) {
                 throw new HearingConflictDetectedError(serverH);
               }
-              tx.update(hearingDoc(uid, item.caseId, item.targetId), buildCleanHearingPatch(item.patch, serverH));
+              tx.update(hearingDoc(wsId, item.caseId, item.targetId), buildCleanHearingPatch(item.patch, serverH, actor));
             });
           } catch (err) {
             if (err instanceof HearingConflictDetectedError) {
-              const cachedCase = loadCloudCache(uid).cases.find(c => c.id === item.caseId);
+              const cachedCase = loadCloudCache(scopeKey).cases.find(c => c.id === item.caseId);
               const baseH: Hearing = err.serverHearing ?? {
                 id: item.targetId,
                 caseId: item.caseId,
@@ -482,7 +734,7 @@ export function DataProvider({ children }: { children: ReactNode }) {
                 mutationId: item.mutationId,
               };
               detectedConflicts.push(conflict);
-              saveConflicts(uid, detectedConflicts);
+              saveConflicts(scopeKey, detectedConflicts);
               setConflicts([...detectedConflicts]);
               toast.add({
                 type: 'error',
@@ -496,17 +748,17 @@ export function DataProvider({ children }: { children: ReactNode }) {
         } else if (item.kind === 'deleteHearing') {
           try {
             await runTransaction(db, async (tx) => {
-              const snap = await tx.get(hearingDoc(uid, item.caseId, item.targetId));
+              const snap = await tx.get(hearingDoc(wsId, item.caseId, item.targetId));
               if (!snap.exists()) return;
               const serverH = docToHearing(item.targetId, snap.data() as Record<string, unknown>);
               if (hasConflictingHearingChanges(serverH, {}, true, item.baseUpdatedAtIso)) {
                 throw new HearingConflictDetectedError(serverH);
               }
-              tx.delete(hearingDoc(uid, item.caseId, item.targetId));
+              tx.delete(hearingDoc(wsId, item.caseId, item.targetId));
             });
           } catch (err) {
             if (err instanceof HearingConflictDetectedError) {
-              const cachedCase = loadCloudCache(uid).cases.find(c => c.id === item.caseId);
+              const cachedCase = loadCloudCache(scopeKey).cases.find(c => c.id === item.caseId);
               const conflict: SyncHearingConflict = {
                 entityKind: 'hearing',
                 id: genId(),
@@ -529,7 +781,7 @@ export function DataProvider({ children }: { children: ReactNode }) {
                 mutationId: item.mutationId,
               };
               detectedConflicts.push(conflict);
-              saveConflicts(uid, detectedConflicts);
+              saveConflicts(scopeKey, detectedConflicts);
               setConflicts([...detectedConflicts]);
               toast.add({
                 type: 'error',
@@ -543,7 +795,7 @@ export function DataProvider({ children }: { children: ReactNode }) {
         }
 
         remaining = remaining.filter(m => m.mutationId !== item.mutationId);
-        saveOutbox(uid, remaining);
+        saveOutbox(scopeKey, remaining);
         setOutbox(remaining);
       }
 
@@ -565,10 +817,11 @@ export function DataProvider({ children }: { children: ReactNode }) {
   }, [updateSyncStatus]);
 
   const retrySync = useCallback(async () => {
-    const uid = uidRef.current;
-    if (!uid) return;
+    const wsId = workspaceIdRef.current;
+    const scopeKey = storageScopeRef.current;
+    if (!wsId || !scopeKey) return;
     if (isOfflineBrowser()) {
-      setSyncStatus('offline');
+      updateSyncStatus('offline');
       toast.add({
         type: 'error',
         title: 'Still offline',
@@ -576,8 +829,8 @@ export function DataProvider({ children }: { children: ReactNode }) {
       });
       return;
     }
-    await flushOutbox(uid);
-  }, [flushOutbox]);
+    await flushOutbox(wsId, scopeKey);
+  }, [flushOutbox, updateSyncStatus]);
 
   // Network online/offline listeners + automatic reconnection sync
   useEffect(() => {
@@ -590,12 +843,13 @@ export function DataProvider({ children }: { children: ReactNode }) {
     const onOnline = () => {
       setIsOnline(true);
       setJustCameOnline(true);
-      const uid = uidRef.current;
-      if (uid) {
-        const queued = loadOutbox(uid);
+      const wsId = workspaceIdRef.current;
+      const scopeKey = storageScopeRef.current;
+      if (wsId && scopeKey) {
+        const queued = loadOutbox(scopeKey);
         if (queued.length > 0 || sdkPendingWrites || pendingWriteSourcesRef.current.size > 0) {
           updateSyncStatus('syncing');
-          void flushOutbox(uid);
+          void flushOutbox(wsId, scopeKey);
         } else if (syncStatusRef.current !== 'failed') {
           updateSyncStatus(hasServerSnapshotRef.current ? 'synced' : 'online');
           window.setTimeout(() => setJustCameOnline(false), 3500);
@@ -618,9 +872,9 @@ export function DataProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     if (!user) return;
     const unsubSync = onSnapshotsInSync(db, () => {
-      const uid = uidRef.current;
-      if (!uid) return;
-      const queued = loadOutbox(uid);
+      const scopeKey = storageScopeRef.current;
+      if (!scopeKey) return;
+      const queued = loadOutbox(scopeKey);
       const hasSdkPending = pendingWriteSourcesRef.current.size > 0;
       if (
         queued.length === 0 &&
@@ -636,15 +890,59 @@ export function DataProvider({ children }: { children: ReactNode }) {
     return () => unsubSync();
   }, [user, updateSyncStatus]);
 
-  // Subscribe to Firestore when signed in, or clear workspace when signed out.
+  // Subscribe to workspace link, membership, and incoming invitations
+  useEffect(() => {
+    if (!user) {
+      return;
+    }
+
+    void ensureOwnWorkspaceInitialized(user, displayName).catch(() => {
+      // Offline or transient init errors are handled safely by fallback to user.uid
+    });
+
+    const unsubLink = subscribeToUserWorkspaceLink(user.uid, (link) => {
+      setWorkspaceLink(link);
+    });
+    const unsubInvites = user.email
+      ? subscribeToIncomingInvitations(user.email, (invites) => {
+          setIncomingInvitations(invites);
+        })
+      : () => {};
+
+    return () => {
+      unsubLink();
+      unsubInvites();
+    };
+  }, [user, displayName]);
+
+  useEffect(() => {
+    if (!user || !workspaceLink || workspaceLink.role !== 'junior' || workspaceLink.workspaceId === user.uid) {
+      return;
+    }
+    const unsubMember = subscribeToOwnMembership(
+      workspaceLink.workspaceId,
+      user.uid,
+      (member) => {
+        setActiveMembership(member);
+      },
+      () => {
+        setActiveMembership(null);
+      }
+    );
+    return () => unsubMember();
+  }, [user, workspaceLink]);
+
+  // Subscribe to Firestore workspace cases, hearings, finances (senior-only), and activity
   useEffect(() => {
     pendingWriteSourcesRef.current.clear();
     hasServerSnapshotRef.current = false;
-    if (!user) {
+    if (!user || !workspaceId || !storageScope) {
       uidRef.current = null;
       const timer = window.setTimeout(() => {
         setBaseCases([]);
         setBaseHearings([]);
+        setBaseFinances({});
+        setBaseActivities([]);
         setOutbox([]);
         setConflicts([]);
         setSdkPendingWrites(false);
@@ -655,34 +953,69 @@ export function DataProvider({ children }: { children: ReactNode }) {
       return () => window.clearTimeout(timer);
     }
 
-    const uid = user.uid;
-    uidRef.current = uid;
+    const wsId = workspaceId;
+    const scopeKey = storageScope;
+    const isSenior = workspaceRole === 'senior';
+    uidRef.current = user.uid;
 
     // Immediately hydrate cached cloud data + outbox + conflicts so offline reloads work cleanly.
-    const cachedCloud = loadCloudCache(uid);
-    const initialOutbox = loadOutbox(uid);
-    const initialConflicts = loadConflicts(uid);
+    const cachedCloud = loadCloudCache(scopeKey);
+    const initialOutbox = loadOutbox(scopeKey);
+    const initialConflicts = loadConflicts(scopeKey);
     const hydrateTimer = window.setTimeout(() => {
       setOutbox(initialOutbox);
       setConflicts(initialConflicts);
       if (cachedCloud.cases.length > 0 || cachedCloud.hearings.length > 0) {
-        setBaseCases(cachedCloud.cases);
+        setBaseCases(
+          isSenior
+            ? cachedCloud.cases
+            : cachedCloud.cases.map(c => ({ ...c, fee: undefined, feesPaid: undefined }))
+        );
         setBaseHearings(cachedCloud.hearings);
         setLoaded(true);
       }
       if (isOfflineBrowser()) {
         updateSyncStatus('offline');
       } else if (initialOutbox.length > 0) {
-        void flushOutbox(uid);
+        void flushOutbox(wsId, scopeKey);
       }
     }, 0);
 
     const hearingUnsubs = new Map<string, Unsubscribe>();
-    const casesQ = query(casesCol(uid), orderBy('createdAt', 'desc'));
+    const casesQ = query(casesCol(wsId), orderBy('createdAt', 'desc'));
     const unsubCases = onSnapshot(casesQ, { includeMetadataChanges: true }, (snap) => {
       const newCases = snap.docs.map(d => docToCase(d.id, d.data() as Record<string, unknown>));
+
+      // Non-destructive lazy migration of any legacy fee/feesPaid fields from shared case docs to caseFinances
+      if (isSenior && navigator.onLine) {
+        for (const c of newCases) {
+          if (
+            (c.fee !== undefined || c.feesPaid !== undefined) &&
+            !migratedCasesRef.current.has(c.id)
+          ) {
+            migratedCasesRef.current.add(c.id);
+            void (async () => {
+              try {
+                await setDoc(
+                  caseFinanceDoc(wsId, c.id),
+                  buildFinanceFirestoreDoc(c.id, { fee: c.fee, feesPaid: c.feesPaid }),
+                  { merge: true }
+                );
+                await updateDoc(caseDoc(wsId, c.id), {
+                  fee: deleteField(),
+                  feesPaid: deleteField(),
+                  updatedAt: serverTimestamp(),
+                });
+              } catch {
+                migratedCasesRef.current.delete(c.id);
+              }
+            })();
+          }
+        }
+      }
+
       // Never wipe cached data on an empty cache response while offline if we already had records.
-      if (newCases.length === 0 && isOfflineBrowser() && loadCloudCache(uid).cases.length > 0) {
+      if (newCases.length === 0 && isOfflineBrowser() && loadCloudCache(scopeKey).cases.length > 0) {
         setLoaded(true);
         return;
       }
@@ -697,7 +1030,11 @@ export function DataProvider({ children }: { children: ReactNode }) {
       }
       if (!snap.metadata.fromCache) {
         hasServerSnapshotRef.current = true;
-        saveCloudCache(uid, newCases, loadCloudCache(uid).hearings);
+        saveCloudCache(
+          scopeKey,
+          isSenior ? newCases : newCases.map(c => ({ ...c, fee: undefined, feesPaid: undefined })),
+          loadCloudCache(scopeKey).hearings
+        );
       }
 
       const hasSdkPending = pendingWriteSourcesRef.current.size > 0;
@@ -706,7 +1043,7 @@ export function DataProvider({ children }: { children: ReactNode }) {
       if (hasSdkPending) {
         updateSyncStatus(isOfflineBrowser() ? 'offline' : 'pending');
       } else if (
-        loadOutbox(uid).length === 0 &&
+        loadOutbox(scopeKey).length === 0 &&
         navigator.onLine &&
         !flushingRef.current &&
         syncStatusRef.current !== 'failed'
@@ -733,7 +1070,7 @@ export function DataProvider({ children }: { children: ReactNode }) {
 
       newCases.forEach(c => {
         if (c.deletedAt || hearingUnsubs.has(c.id)) return;
-        const hQ = query(hearingsCol(uid, c.id), orderBy('date', 'asc'));
+        const hQ = query(hearingsCol(wsId, c.id), orderBy('date', 'asc'));
         const unsubH = onSnapshot(hQ, { includeMetadataChanges: true }, (hSnap) => {
           if (hSnap.metadata.hasPendingWrites) {
             pendingWriteSourcesRef.current.add(`hearing:${c.id}`);
@@ -753,12 +1090,11 @@ export function DataProvider({ children }: { children: ReactNode }) {
             const others = prev.filter(h => h.caseId !== c.id);
             const merged = [...others, ...caseHearings];
             if (!hSnap.metadata.fromCache) {
-              saveCloudCache(uid, newCases, merged);
+              saveCloudCache(scopeKey, newCases, merged);
             }
             return merged;
           });
         }, () => {
-          // Preserve cached hearings cleanly if a transient/offline snapshot error occurs.
           if (navigator.onLine) {
             toast.add({
               type: 'error',
@@ -770,7 +1106,6 @@ export function DataProvider({ children }: { children: ReactNode }) {
         hearingUnsubs.set(c.id, unsubH);
       });
     }, () => {
-      // Preserve cached cases on offline/network listener error instead of wiping state.
       setLoaded(true);
       if (navigator.onLine) {
         toast.add({
@@ -781,21 +1116,44 @@ export function DataProvider({ children }: { children: ReactNode }) {
       }
     });
 
+    // Senior-only financial subscription (never queried by juniors)
+    let unsubFinances: Unsubscribe = () => {};
+    if (isSenior) {
+      unsubFinances = onSnapshot(caseFinancesCol(wsId), (fSnap) => {
+        const nextMap: Record<string, CaseFinanceRecord> = {};
+        for (const d of fSnap.docs) {
+          nextMap[d.id] = docToCaseFinance(d.id, d.data() as Record<string, unknown>);
+        }
+        setBaseFinances(nextMap);
+      });
+    }
+
+    // Activity feed subscription
+    const actQ = query(caseActivityCol(wsId), orderBy('createdAt', 'desc'));
+    const unsubActivity = onSnapshot(actQ, (aSnap) => {
+      setBaseActivities(aSnap.docs.map(d => docToCaseActivity(d.id, d.data() as Record<string, unknown>)));
+    });
+
     return () => {
       window.clearTimeout(hydrateTimer);
       unsubCases();
+      unsubFinances();
+      unsubActivity();
       hearingUnsubs.forEach(unsubscribe => unsubscribe());
     };
-  }, [user, flushOutbox, updateSyncStatus]);
+  }, [user, workspaceId, workspaceRole, storageScope, flushOutbox, updateSyncStatus]);
 
   // ── CASE CRUD ─────────────────────────────────────────────────────────────
   const addCase = useCallback(async (d: Partial<Case>): Promise<Case> => {
-    if (!user) {
+    if (!user || !workspaceId || !storageScope) {
       throw new Error('Please sign in with Google to create a case.');
     }
     const id = genId();
     const isoNow = nowISO();
-    const uid = user.uid;
+    const wsId = workspaceId;
+    const scopeKey = storageScope;
+    const actor = actorRef.current;
+    const isSenior = workspaceRole === 'senior';
     const returned: Case = {
       id,
       clientName: d.clientName || '',
@@ -808,13 +1166,19 @@ export function DataProvider({ children }: { children: ReactNode }) {
       oppositeParty: d.oppositeParty,
       cnrNumber: d.cnrNumber,
       stage: d.stage,
-      fee: d.fee,
-      feesPaid: d.feesPaid,
+      fee: isSenior ? d.fee : undefined,
+      feesPaid: isSenior ? d.feesPaid : undefined,
       notes: d.notes,
       nextHearingDate: d.nextHearingDate || null,
-      ownerId: uid,
+      ownerId: wsId,
       members: {},
       memberIds: [],
+      createdByUid: actor.uid,
+      createdByName: actor.name,
+      createdByRole: actor.role,
+      updatedByUid: actor.uid,
+      updatedByName: actor.name,
+      updatedByRole: actor.role,
       createdAt: isoNow,
       updatedAt: isoNow,
       deletedAt: null,
@@ -829,7 +1193,7 @@ export function DataProvider({ children }: { children: ReactNode }) {
     };
 
     if (isOfflineBrowser()) {
-      queueMutation(uid, mutation);
+      queueMutation(scopeKey, mutation);
       return returned;
     }
 
@@ -837,38 +1201,50 @@ export function DataProvider({ children }: { children: ReactNode }) {
     setSyncError(null);
     try {
       const batch = writeBatch(db);
-      batch.set(caseDoc(uid, id), buildNewCaseFirestoreDoc(uid, returned));
+      batch.set(caseDoc(wsId, id), buildNewCaseFirestoreDoc(wsId, returned, actor));
+      if (isSenior && (typeof d.fee === 'number' || typeof d.feesPaid === 'number')) {
+        batch.set(
+          caseFinanceDoc(wsId, id),
+          buildFinanceFirestoreDoc(id, { fee: d.fee, feesPaid: d.feesPaid }),
+          { merge: true }
+        );
+      }
       if (d.nextHearingDate) {
         const initialHearingId = `initial-${d.nextHearingDate}`;
-        batch.set(hearingDoc(uid, id, initialHearingId), {
+        batch.set(hearingDoc(wsId, id, initialHearingId), {
           caseId: id,
           date: d.nextHearingDate,
           completed: false,
+          createdByUid: actor.uid,
+          createdByName: actor.name,
+          updatedByUid: actor.uid,
+          updatedByName: actor.name,
           createdAt: serverTimestamp(),
           updatedAt: serverTimestamp(),
         });
       }
       await batch.commit();
+      void recordCaseActivity(wsId, id, 'case_created', `Created case ${returned.caseNumber} for ${returned.clientName}`);
       setSyncError(null);
-      updateSyncStatus(loadOutbox(uid).length > 0 ? 'pending' : 'synced');
+      updateSyncStatus(loadOutbox(scopeKey).length > 0 ? 'pending' : 'synced');
       return returned;
     } catch (error) {
       if (isNetworkUnavailableError(error)) {
-        queueMutation(uid, mutation);
+        queueMutation(scopeKey, mutation);
         return returned;
       }
       setSyncError(formatSyncErrorMessage(error));
       updateSyncStatus('failed');
       throw error;
     }
-  }, [user, queueMutation, updateSyncStatus]);
+  }, [user, workspaceId, workspaceRole, storageScope, queueMutation, updateSyncStatus, recordCaseActivity]);
 
   const ensureInitialHearing = useCallback(async (caseId: string, date: string): Promise<void> => {
-    if (!user || isOfflineBrowser()) return;
+    if (!user || !workspaceId || isOfflineBrowser()) return;
     const initialId = `initial-${date}`;
-
-    const uid = user.uid;
-    const initialHearingRef = hearingDoc(uid, caseId, initialId);
+    const wsId = workspaceId;
+    const actor = actorRef.current;
+    const initialHearingRef = hearingDoc(wsId, caseId, initialId);
     await runTransaction(db, async (transaction) => {
       const existing = await transaction.get(initialHearingRef);
       if (existing.exists()) return;
@@ -876,50 +1252,75 @@ export function DataProvider({ children }: { children: ReactNode }) {
         caseId,
         date,
         completed: false,
+        createdByUid: actor.uid,
+        createdByName: actor.name,
+        updatedByUid: actor.uid,
+        updatedByName: actor.name,
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
     });
-  }, [user]);
+  }, [user, workspaceId]);
 
   const updateCase = useCallback(async (id: string, d: Partial<Case>): Promise<void> => {
-    if (!user) {
+    if (!user || !workspaceId || !storageScope) {
       throw new Error('Please sign in with Google to update this case.');
     }
 
-    const uid = user.uid;
+    const wsId = workspaceId;
+    const scopeKey = storageScope;
+    const actor = actorRef.current;
+    const { hasFinancial, financialPatch, sharedPatch } = splitCasePatch(d);
+
+    if (hasFinancial && workspaceRole !== 'senior') {
+      throw new Error('Only the senior advocate can view or update financial records.');
+    }
+
     const existing = rawCases.find(c => c.id === id);
     const isoNow = nowISO();
+    const effectivePatch = workspaceRole === 'senior' ? d : sharedPatch;
     const mutation: OutboxMutation = {
       mutationId: genId(),
       kind: 'updateCase',
       targetId: id,
       baseUpdatedAtIso: existing?.updatedAt || isoNow,
-      patch: d,
+      patch: effectivePatch,
       createdAtIso: isoNow,
     };
 
     if (isOfflineBrowser()) {
-      queueMutation(uid, mutation);
+      queueMutation(scopeKey, mutation);
       return;
     }
 
     updateSyncStatus('syncing');
     setSyncError(null);
     try {
-      await runTransaction(db, async (tx) => {
-        const snap = await tx.get(caseDoc(uid, id));
-        if (!snap.exists()) {
-          throw new Error('This case could not be found on the server.');
-        }
-        const serverCase = docToCase(id, snap.data() as Record<string, unknown>);
-        if (existing && hasConflictingChanges(serverCase, d, existing.updatedAt)) {
-          throw new ConflictDetectedError(serverCase);
-        }
-        tx.update(caseDoc(uid, id), buildCleanCasePatch(d, serverCase));
-      });
+      if (hasFinancial && workspaceRole === 'senior') {
+        await setDoc(
+          caseFinanceDoc(wsId, id),
+          buildFinanceFirestoreDoc(id, financialPatch),
+          { merge: true }
+        );
+      }
+
+      if (Object.keys(sharedPatch).length > 0) {
+        await runTransaction(db, async (tx) => {
+          const snap = await tx.get(caseDoc(wsId, id));
+          if (!snap.exists()) {
+            throw new Error('This case could not be found on the server.');
+          }
+          const serverCase = docToCase(id, snap.data() as Record<string, unknown>);
+          if (existing && hasConflictingChanges(serverCase, sharedPatch, existing.updatedAt)) {
+            throw new ConflictDetectedError(serverCase);
+          }
+          tx.update(caseDoc(wsId, id), buildCleanCasePatch(sharedPatch, serverCase, actor));
+        });
+        void recordCaseActivity(wsId, id, 'case_updated', `Updated case ${existing?.caseNumber || id}`);
+      }
+
       setSyncError(null);
-      updateSyncStatus(loadOutbox(uid).length > 0 ? 'pending' : 'synced');
+      updateSyncStatus(loadOutbox(scopeKey).length > 0 ? 'pending' : 'synced');
     } catch (error) {
       if (error instanceof ConflictDetectedError) {
         const conflict: SyncConflict = {
@@ -928,13 +1329,13 @@ export function DataProvider({ children }: { children: ReactNode }) {
           detectedAtIso: isoNow,
           baseUpdatedAtIso: existing?.updatedAt || isoNow,
           serverCase: error.serverCase,
-          localCase: { ...error.serverCase, ...d, updatedAt: isoNow },
-          localPatch: d,
+          localCase: { ...error.serverCase, ...sharedPatch, updatedAt: isoNow },
+          localPatch: sharedPatch,
           mutationId: mutation.mutationId,
         };
         setConflicts(prev => {
           const nextConflicts = [...prev, conflict];
-          saveConflicts(uid, nextConflicts);
+          saveConflicts(scopeKey, nextConflicts);
           return nextConflicts;
         });
         setSyncError('Sync conflict detected. Resolve conflict to finish syncing.');
@@ -942,21 +1343,23 @@ export function DataProvider({ children }: { children: ReactNode }) {
         throw error;
       }
       if (isNetworkUnavailableError(error)) {
-        queueMutation(uid, mutation);
+        queueMutation(scopeKey, mutation);
         return;
       }
       setSyncError(formatSyncErrorMessage(error));
       updateSyncStatus('failed');
       throw error;
     }
-  }, [user, rawCases, queueMutation, updateSyncStatus]);
+  }, [user, workspaceId, workspaceRole, storageScope, rawCases, queueMutation, updateSyncStatus, recordCaseActivity]);
 
   const deleteCase = useCallback(async (id: string): Promise<void> => {
-    if (!user) {
+    if (!user || !workspaceId || !storageScope) {
       throw new Error('Please sign in with Google to delete this case.');
     }
 
-    const uid = user.uid;
+    const wsId = workspaceId;
+    const scopeKey = storageScope;
+    const actor = actorRef.current;
     const existing = rawCases.find(c => c.id === id);
     const isoNow = nowISO();
     const mutation: OutboxMutation = {
@@ -969,22 +1372,29 @@ export function DataProvider({ children }: { children: ReactNode }) {
     };
 
     if (isOfflineBrowser()) {
-      queueMutation(uid, mutation);
+      queueMutation(scopeKey, mutation);
       return;
     }
 
     try {
       await runTransaction(db, async (tx) => {
-        const snap = await tx.get(caseDoc(uid, id));
+        const snap = await tx.get(caseDoc(wsId, id));
         if (!snap.exists()) return;
         const serverCase = docToCase(id, snap.data() as Record<string, unknown>);
         if (existing && hasConflictingChanges(serverCase, { deletedAt: isoNow }, existing.updatedAt)) {
           throw new ConflictDetectedError(serverCase);
         }
-        tx.update(caseDoc(uid, id), { deletedAt: isoNow, updatedAt: serverTimestamp() });
+        tx.update(caseDoc(wsId, id), {
+          deletedAt: isoNow,
+          updatedByUid: actor.uid,
+          updatedByName: actor.name,
+          updatedByRole: actor.role,
+          updatedAt: serverTimestamp(),
+        });
       });
+      void recordCaseActivity(wsId, id, 'case_deleted', `Removed case ${existing?.caseNumber || id}`);
       setSyncError(null);
-      updateSyncStatus(loadOutbox(uid).length > 0 ? 'pending' : 'synced');
+      updateSyncStatus(loadOutbox(scopeKey).length > 0 ? 'pending' : 'synced');
     } catch (error) {
       if (error instanceof ConflictDetectedError) {
         const conflict: SyncCaseConflict = {
@@ -1000,7 +1410,7 @@ export function DataProvider({ children }: { children: ReactNode }) {
         };
         setConflicts(prev => {
           const nextConflicts = [...prev, conflict];
-          saveConflicts(uid, nextConflicts);
+          saveConflicts(scopeKey, nextConflicts);
           return nextConflicts;
         });
         setSyncError('Sync conflict detected. Resolve conflict to finish syncing.');
@@ -1008,14 +1418,14 @@ export function DataProvider({ children }: { children: ReactNode }) {
         throw error;
       }
       if (isNetworkUnavailableError(error)) {
-        queueMutation(uid, mutation);
+        queueMutation(scopeKey, mutation);
         return;
       }
       setSyncError(formatSyncErrorMessage(error));
       updateSyncStatus('failed');
       throw error;
     }
-  }, [user, rawCases, queueMutation, updateSyncStatus]);
+  }, [user, workspaceId, storageScope, rawCases, queueMutation, updateSyncStatus, recordCaseActivity]);
 
   const getCase = useCallback((id: string) =>
     rawCases.find(c => c.id === id && !c.deletedAt), [rawCases]);
@@ -1028,11 +1438,12 @@ export function DataProvider({ children }: { children: ReactNode }) {
   const addHearing = useCallback(async (
     d: Partial<Hearing> & { caseId: string; date: string }
   ): Promise<Hearing> => {
-    if (!user) {
+    if (!user || !workspaceId || !storageScope) {
       throw new Error('Please sign in with Google to add a hearing.');
     }
     const id = genId();
     const isoNow = nowISO();
+    const actor = actorRef.current;
     const returnedHearing: Hearing = {
       id,
       caseId: d.caseId,
@@ -1040,17 +1451,22 @@ export function DataProvider({ children }: { children: ReactNode }) {
       notes: d.notes,
       result: d.result,
       completed: false,
+      createdByUid: actor.uid,
+      createdByName: actor.name,
+      updatedByUid: actor.uid,
+      updatedByName: actor.name,
       createdAt: isoNow,
       updatedAt: isoNow,
     };
 
-    const uid = user.uid;
+    const wsId = workspaceId;
+    const scopeKey = storageScope;
     const merged = [...hearings.filter(h => h.caseId === d.caseId), returnedHearing];
     const nextDate = computeNextDate(d.caseId, merged);
     const parentCase = rawCases.find(c => c.id === d.caseId);
 
     if (isOfflineBrowser()) {
-      queueMutation(uid, {
+      queueMutation(scopeKey, {
         mutationId: genId(),
         kind: 'addHearing',
         targetId: id,
@@ -1058,7 +1474,7 @@ export function DataProvider({ children }: { children: ReactNode }) {
         payload: returnedHearing,
         createdAtIso: isoNow,
       });
-      queueMutation(uid, {
+      queueMutation(scopeKey, {
         mutationId: genId(),
         kind: 'updateCase',
         targetId: d.caseId,
@@ -1076,20 +1492,25 @@ export function DataProvider({ children }: { children: ReactNode }) {
         caseId: d.caseId,
         date: d.date,
         completed: false,
+        createdByUid: actor.uid,
+        createdByName: actor.name,
+        updatedByUid: actor.uid,
+        updatedByName: actor.name,
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       };
       if (d.notes)  firestoreHearing.notes  = d.notes;
       if (d.result) firestoreHearing.result = d.result;
 
-      await setDoc(hearingDoc(uid, d.caseId, id), firestoreHearing);
-      await recalcNextHearing(uid, d.caseId, merged);
+      await setDoc(hearingDoc(wsId, d.caseId, id), firestoreHearing);
+      await recalcNextHearing(wsId, d.caseId, merged);
+      void recordCaseActivity(wsId, d.caseId, 'hearing_added', `Scheduled hearing on ${d.date}`);
       setSyncError(null);
-      updateSyncStatus(loadOutbox(uid).length > 0 ? 'pending' : 'synced');
+      updateSyncStatus(loadOutbox(scopeKey).length > 0 ? 'pending' : 'synced');
       return returnedHearing;
     } catch (error) {
       if (isNetworkUnavailableError(error)) {
-        queueMutation(uid, {
+        queueMutation(scopeKey, {
           mutationId: genId(),
           kind: 'addHearing',
           targetId: id,
@@ -1097,7 +1518,7 @@ export function DataProvider({ children }: { children: ReactNode }) {
           payload: returnedHearing,
           createdAtIso: isoNow,
         });
-        queueMutation(uid, {
+        queueMutation(scopeKey, {
           mutationId: genId(),
           kind: 'updateCase',
           targetId: d.caseId,
@@ -1111,16 +1532,18 @@ export function DataProvider({ children }: { children: ReactNode }) {
       updateSyncStatus('failed');
       throw error;
     }
-  }, [user, hearings, rawCases, recalcNextHearing, queueMutation, updateSyncStatus]);
+  }, [user, workspaceId, storageScope, hearings, rawCases, recalcNextHearing, queueMutation, updateSyncStatus, recordCaseActivity]);
 
   const updateHearing = useCallback(async (id: string, d: Partial<Hearing>): Promise<void> => {
-    if (!user) {
+    if (!user || !workspaceId || !storageScope) {
       throw new Error('Please sign in with Google to update this hearing.');
     }
     const hearing = hearings.find(h => h.id === id);
     if (!hearing) throw new Error('Hearing not found');
 
-    const uid = user.uid;
+    const wsId = workspaceId;
+    const scopeKey = storageScope;
+    const actor = actorRef.current;
     const isoNow = nowISO();
     const updatedHearing = { ...hearing, ...d, id, caseId: hearing.caseId };
     const updatedHearings = [
@@ -1130,7 +1553,7 @@ export function DataProvider({ children }: { children: ReactNode }) {
     const parentCase = rawCases.find(c => c.id === hearing.caseId);
 
     const queueHearingOffline = () => {
-      queueMutation(uid, {
+      queueMutation(scopeKey, {
         mutationId: genId(),
         kind: 'updateHearing',
         targetId: id,
@@ -1141,7 +1564,7 @@ export function DataProvider({ children }: { children: ReactNode }) {
       });
       if (d.completed !== undefined || d.date !== undefined) {
         const nextDate = computeNextDate(hearing.caseId, updatedHearings);
-        queueMutation(uid, {
+        queueMutation(scopeKey, {
           mutationId: genId(),
           kind: 'updateCase',
           targetId: hearing.caseId,
@@ -1162,7 +1585,7 @@ export function DataProvider({ children }: { children: ReactNode }) {
     const onlineMutationId = genId();
     try {
       await runTransaction(db, async (tx) => {
-        const snap = await tx.get(hearingDoc(uid, hearing.caseId, id));
+        const snap = await tx.get(hearingDoc(wsId, hearing.caseId, id));
         if (!snap.exists()) {
           if (hasConflictingHearingChanges(null, d, false, hearing.updatedAt)) {
             throw new HearingConflictDetectedError(null);
@@ -1173,13 +1596,19 @@ export function DataProvider({ children }: { children: ReactNode }) {
         if (hasConflictingHearingChanges(serverH, d, false, hearing.updatedAt)) {
           throw new HearingConflictDetectedError(serverH);
         }
-        tx.update(hearingDoc(uid, hearing.caseId, id), buildCleanHearingPatch(d, serverH));
+        tx.update(hearingDoc(wsId, hearing.caseId, id), buildCleanHearingPatch(d, serverH, actor));
       });
       if (d.completed !== undefined || d.date !== undefined) {
-        await recalcNextHearing(uid, hearing.caseId, updatedHearings);
+        await recalcNextHearing(wsId, hearing.caseId, updatedHearings);
       }
+      void recordCaseActivity(
+        wsId,
+        hearing.caseId,
+        'hearing_updated',
+        d.completed ? `Marked hearing (${hearing.date}) completed` : `Updated hearing (${d.date || hearing.date})`
+      );
       setSyncError(null);
-      updateSyncStatus(loadOutbox(uid).length > 0 ? 'pending' : 'synced');
+      updateSyncStatus(loadOutbox(scopeKey).length > 0 ? 'pending' : 'synced');
     } catch (error) {
       if (error instanceof HearingConflictDetectedError) {
         const baseH: Hearing = error.serverHearing ?? hearing;
@@ -1199,7 +1628,7 @@ export function DataProvider({ children }: { children: ReactNode }) {
         };
         setConflicts(prev => {
           const nextConflicts = [...prev, conflict];
-          saveConflicts(uid, nextConflicts);
+          saveConflicts(scopeKey, nextConflicts);
           return nextConflicts;
         });
         setSyncError('Hearing sync conflict detected. Resolve conflict to finish syncing.');
@@ -1214,22 +1643,23 @@ export function DataProvider({ children }: { children: ReactNode }) {
       updateSyncStatus('failed');
       throw error;
     }
-  }, [user, hearings, rawCases, recalcNextHearing, queueMutation, updateSyncStatus]);
+  }, [user, workspaceId, storageScope, hearings, rawCases, recalcNextHearing, queueMutation, updateSyncStatus, recordCaseActivity]);
 
   const deleteHearing = useCallback(async (caseId: string, id: string): Promise<void> => {
-    if (!user) {
+    if (!user || !workspaceId || !storageScope) {
       throw new Error('Please sign in with Google to delete this hearing.');
     }
     const targetHearing = hearings.find(h => h.caseId === caseId && h.id === id);
 
-    const uid = user.uid;
+    const wsId = workspaceId;
+    const scopeKey = storageScope;
     const isoNow = nowISO();
     const remaining = hearings.filter(h => !(h.caseId === caseId && h.id === id));
     const parentCase = rawCases.find(c => c.id === caseId);
     const baseHearingUpdatedAt = targetHearing?.updatedAt || isoNow;
 
     const queueDeleteOffline = () => {
-      queueMutation(uid, {
+      queueMutation(scopeKey, {
         mutationId: genId(),
         kind: 'deleteHearing',
         targetId: id,
@@ -1237,7 +1667,7 @@ export function DataProvider({ children }: { children: ReactNode }) {
         baseUpdatedAtIso: baseHearingUpdatedAt,
         createdAtIso: isoNow,
       });
-      queueMutation(uid, {
+      queueMutation(scopeKey, {
         mutationId: genId(),
         kind: 'updateCase',
         targetId: caseId,
@@ -1257,17 +1687,18 @@ export function DataProvider({ children }: { children: ReactNode }) {
     const onlineMutationId = genId();
     try {
       await runTransaction(db, async (tx) => {
-        const snap = await tx.get(hearingDoc(uid, caseId, id));
+        const snap = await tx.get(hearingDoc(wsId, caseId, id));
         if (!snap.exists()) return;
         const serverH = docToHearing(id, snap.data() as Record<string, unknown>);
         if (targetHearing && hasConflictingHearingChanges(serverH, {}, true, targetHearing.updatedAt)) {
           throw new HearingConflictDetectedError(serverH);
         }
-        tx.delete(hearingDoc(uid, caseId, id));
+        tx.delete(hearingDoc(wsId, caseId, id));
       });
-      await recalcNextHearing(uid, caseId, remaining);
+      await recalcNextHearing(wsId, caseId, remaining);
+      void recordCaseActivity(wsId, caseId, 'hearing_deleted', `Deleted hearing (${targetHearing?.date || id})`);
       setSyncError(null);
-      updateSyncStatus(loadOutbox(uid).length > 0 ? 'pending' : 'synced');
+      updateSyncStatus(loadOutbox(scopeKey).length > 0 ? 'pending' : 'synced');
     } catch (error) {
       if (error instanceof HearingConflictDetectedError) {
         const conflict: SyncHearingConflict = {
@@ -1286,7 +1717,7 @@ export function DataProvider({ children }: { children: ReactNode }) {
         };
         setConflicts(prev => {
           const nextConflicts = [...prev, conflict];
-          saveConflicts(uid, nextConflicts);
+          saveConflicts(scopeKey, nextConflicts);
           return nextConflicts;
         });
         setSyncError('Hearing deletion conflict detected. Resolve conflict to finish syncing.');
@@ -1301,27 +1732,29 @@ export function DataProvider({ children }: { children: ReactNode }) {
       updateSyncStatus('failed');
       throw error;
     }
-  }, [user, hearings, rawCases, recalcNextHearing, queueMutation, updateSyncStatus]);
+  }, [user, workspaceId, storageScope, hearings, rawCases, recalcNextHearing, queueMutation, updateSyncStatus, recordCaseActivity]);
 
   const resolveConflict = useCallback(async (conflictId: string, strategy: ConflictStrategy): Promise<void> => {
-    const uid = uidRef.current;
-    if (!uid) return;
+    const wsId = workspaceIdRef.current;
+    const scopeKey = storageScopeRef.current;
+    if (!wsId || !scopeKey) return;
+    const actor = actorRef.current;
     const conflict = conflicts.find(c => c.id === conflictId);
     if (!conflict) return;
 
     if (conflict.entityKind === 'hearing') {
       if (strategy === 'keep_server') {
         const next = conflicts.filter(c => c.id !== conflictId);
-        saveConflicts(uid, next);
+        saveConflicts(scopeKey, next);
         setConflicts(next);
-        setSyncStatus(loadOutbox(uid).length > 0 ? 'pending' : 'synced');
+        updateSyncStatus(loadOutbox(scopeKey).length > 0 ? 'pending' : 'synced');
         toast.add({ type: 'success', title: 'Kept Server Hearing', description: `${conflict.caseLabel} hearing kept intact.` });
         return;
       }
 
       if (conflict.isDelete && strategy === 'keep_local') {
         if (isOfflineBrowser()) {
-          queueMutation(uid, {
+          queueMutation(scopeKey, {
             mutationId: genId(),
             kind: 'deleteHearing',
             targetId: conflict.hearingId,
@@ -1331,15 +1764,15 @@ export function DataProvider({ children }: { children: ReactNode }) {
           });
         } else {
           await runTransaction(db, async (tx) => {
-            const snap = await tx.get(hearingDoc(uid, conflict.caseId, conflict.hearingId));
-            if (snap.exists()) tx.delete(hearingDoc(uid, conflict.caseId, conflict.hearingId));
+            const snap = await tx.get(hearingDoc(wsId, conflict.caseId, conflict.hearingId));
+            if (snap.exists()) tx.delete(hearingDoc(wsId, conflict.caseId, conflict.hearingId));
           });
           await recalcNextHearing(
-            uid,
+            wsId,
             conflict.caseId,
             hearings.filter(h => !(h.caseId === conflict.caseId && h.id === conflict.hearingId))
           );
-          setSyncStatus(loadOutbox(uid).length > 0 ? 'pending' : 'synced');
+          updateSyncStatus(loadOutbox(scopeKey).length > 0 ? 'pending' : 'synced');
         }
       } else {
         const baseServerH = conflict.serverHearing ?? conflict.localHearing;
@@ -1350,7 +1783,7 @@ export function DataProvider({ children }: { children: ReactNode }) {
 
         if (isOfflineBrowser()) {
           if (conflict.serverHearing) {
-            queueMutation(uid, {
+            queueMutation(scopeKey, {
               mutationId: genId(),
               kind: 'updateHearing',
               targetId: conflict.hearingId,
@@ -1360,7 +1793,7 @@ export function DataProvider({ children }: { children: ReactNode }) {
               createdAtIso: nowISO(),
             });
           } else {
-            queueMutation(uid, {
+            queueMutation(scopeKey, {
               mutationId: genId(),
               kind: 'addHearing',
               targetId: conflict.hearingId,
@@ -1371,7 +1804,7 @@ export function DataProvider({ children }: { children: ReactNode }) {
           }
         } else {
           await runTransaction(db, async (tx) => {
-            const ref = hearingDoc(uid, conflict.caseId, conflict.hearingId);
+            const ref = hearingDoc(wsId, conflict.caseId, conflict.hearingId);
             const snap = await tx.get(ref);
             if (!snap.exists()) {
               const recreated: Hearing = { ...baseServerH, ...chosenPatch };
@@ -1379,6 +1812,10 @@ export function DataProvider({ children }: { children: ReactNode }) {
                 caseId: conflict.caseId,
                 date: recreated.date,
                 completed: false,
+                createdByUid: actor.uid,
+                createdByName: actor.name,
+                updatedByUid: actor.uid,
+                updatedByName: actor.name,
                 createdAt: serverTimestamp(),
                 updatedAt: serverTimestamp(),
               };
@@ -1387,15 +1824,15 @@ export function DataProvider({ children }: { children: ReactNode }) {
               tx.set(ref, payload);
             } else {
               const latestServerH = docToHearing(conflict.hearingId, snap.data() as Record<string, unknown>);
-              tx.update(ref, buildCleanHearingPatch(chosenPatch, latestServerH));
+              tx.update(ref, buildCleanHearingPatch(chosenPatch, latestServerH, actor));
             }
           });
-          setSyncStatus(loadOutbox(uid).length > 0 ? 'pending' : 'synced');
+          updateSyncStatus(loadOutbox(scopeKey).length > 0 ? 'pending' : 'synced');
         }
       }
 
       const next = conflicts.filter(c => c.id !== conflictId);
-      saveConflicts(uid, next);
+      saveConflicts(scopeKey, next);
       setConflicts(next);
       toast.add({
         type: 'success',
@@ -1407,9 +1844,9 @@ export function DataProvider({ children }: { children: ReactNode }) {
 
     if (strategy === 'keep_server') {
       const next = conflicts.filter(c => c.id !== conflictId);
-      saveConflicts(uid, next);
+      saveConflicts(scopeKey, next);
       setConflicts(next);
-      setSyncStatus(loadOutbox(uid).length > 0 ? 'pending' : 'synced');
+      updateSyncStatus(loadOutbox(scopeKey).length > 0 ? 'pending' : 'synced');
       toast.add({ type: 'success', title: 'Kept Server Version', description: `${conflict.serverCase.clientName} kept intact.` });
       return;
     }
@@ -1418,42 +1855,44 @@ export function DataProvider({ children }: { children: ReactNode }) {
       strategy === 'smart_merge'
         ? mergeConflictingCases(conflict.serverCase, conflict.localCase, conflict.localPatch)
         : conflict.localPatch;
+    const { sharedPatch } = splitCasePatch(chosenPatch);
 
     if (isOfflineBrowser()) {
-      queueMutation(uid, {
+      queueMutation(scopeKey, {
         mutationId: genId(),
         kind: 'updateCase',
         targetId: conflict.caseId,
         baseUpdatedAtIso: conflict.serverCase.updatedAt,
-        patch: chosenPatch,
+        patch: sharedPatch,
         createdAtIso: nowISO(),
       });
     } else {
       await runTransaction(db, async (tx) => {
-        const snap = await tx.get(caseDoc(uid, conflict.caseId));
+        const snap = await tx.get(caseDoc(wsId, conflict.caseId));
         if (!snap.exists()) return;
         const latestServer = docToCase(conflict.caseId, snap.data() as Record<string, unknown>);
         const finalPatch =
           strategy === 'smart_merge'
-            ? mergeConflictingCases(latestServer, conflict.localCase, chosenPatch)
-            : chosenPatch;
-        tx.update(caseDoc(uid, conflict.caseId), buildCleanCasePatch(finalPatch, latestServer));
+            ? mergeConflictingCases(latestServer, conflict.localCase, sharedPatch)
+            : sharedPatch;
+        const { sharedPatch: cleanShared } = splitCasePatch(finalPatch);
+        tx.update(caseDoc(wsId, conflict.caseId), buildCleanCasePatch(cleanShared, latestServer, actor));
       });
-      setSyncStatus(loadOutbox(uid).length > 0 ? 'pending' : 'synced');
+      updateSyncStatus(loadOutbox(scopeKey).length > 0 ? 'pending' : 'synced');
     }
 
     const next = conflicts.filter(c => c.id !== conflictId);
-    saveConflicts(uid, next);
+    saveConflicts(scopeKey, next);
     setConflicts(next);
     toast.add({
       type: 'success',
       title: strategy === 'smart_merge' ? 'Conflict Merged Safely' : 'Local Changes Applied',
       description: `${conflict.serverCase.clientName} updated without losing payment history.`,
     });
-  }, [conflicts, hearings, queueMutation, recalcNextHearing]);
+  }, [conflicts, hearings, queueMutation, recalcNextHearing, updateSyncStatus]);
 
   const restoreBackup = useCallback(async (backup: VerifiedBackup): Promise<RestoreSummary> => {
-    if (!user) {
+    if (!user || !workspaceId || !storageScope) {
       throw new Error('Please sign in with Google to restore a backup.');
     }
     const plan = planBackupRestore({
@@ -1463,32 +1902,37 @@ export function DataProvider({ children }: { children: ReactNode }) {
       backupHearings: backup.hearings,
     });
 
-    const uid = user.uid;
+    const wsId = workspaceId;
+    const scopeKey = storageScope;
+    const isSenior = workspaceRole === 'senior';
+    const actor = actorRef.current;
+
     if (isOfflineBrowser()) {
       const isoNow = nowISO();
       for (const c of plan.casesToAdd) {
-        queueMutation(uid, {
+        queueMutation(scopeKey, {
           mutationId: genId(),
           kind: 'addCase',
           targetId: c.id,
-          payload: c,
+          payload: isSenior ? c : { ...c, fee: undefined, feesPaid: undefined },
           hasInitialHearing: false,
           createdAtIso: isoNow,
         });
       }
       for (const c of plan.casesToUpdate) {
         const existingLocal = rawCases.find(ex => ex.id === c.id);
-        queueMutation(uid, {
+        const sanitized = isSenior ? c : { ...c, fee: undefined, feesPaid: undefined };
+        queueMutation(scopeKey, {
           mutationId: genId(),
           kind: 'updateCase',
           targetId: c.id,
           baseUpdatedAtIso: existingLocal?.updatedAt || c.updatedAt,
-          patch: c,
+          patch: sanitized,
           createdAtIso: isoNow,
         });
       }
       for (const h of plan.hearingsToAdd) {
-        queueMutation(uid, {
+        queueMutation(scopeKey, {
           mutationId: genId(),
           kind: 'addHearing',
           targetId: h.id,
@@ -1499,7 +1943,7 @@ export function DataProvider({ children }: { children: ReactNode }) {
       }
       for (const h of plan.hearingsToUpdate) {
         const existingLocalH = hearings.find(ex => ex.id === h.id);
-        queueMutation(uid, {
+        queueMutation(scopeKey, {
           mutationId: genId(),
           kind: 'updateHearing',
           targetId: h.id,
@@ -1526,6 +1970,9 @@ export function DataProvider({ children }: { children: ReactNode }) {
         court: c.court,
         status: c.status,
         nextHearingDate: c.nextHearingDate || null,
+        updatedByUid: actor.uid,
+        updatedByName: actor.name,
+        updatedByRole: actor.role,
         updatedAt: serverTimestamp(),
         deletedAt: null,
       };
@@ -1535,8 +1982,6 @@ export function DataProvider({ children }: { children: ReactNode }) {
       if (c.oppositeParty) payload.oppositeParty = c.oppositeParty;
       if (c.cnrNumber) payload.cnrNumber = c.cnrNumber;
       if (c.stage) payload.stage = c.stage;
-      if (typeof c.fee === 'number' && Number.isFinite(c.fee)) payload.fee = c.fee;
-      if (typeof c.feesPaid === 'number' && Number.isFinite(c.feesPaid)) payload.feesPaid = c.feesPaid;
       if (c.notes) payload.notes = c.notes;
       return payload;
     };
@@ -1548,41 +1993,57 @@ export function DataProvider({ children }: { children: ReactNode }) {
     let hearingsUpdated = 0;
     let hearingsPreserved = plan.hearingsSkippedNewer;
 
-    // Verify each case against live server state inside a transaction so stale client state never overwrites newer server records.
     for (const c of [...plan.casesToAdd, ...plan.casesToUpdate]) {
+      let wroteCase = false;
       await runTransaction(db, async (tx) => {
-        const ref = caseDoc(uid, c.id);
+        const ref = caseDoc(wsId, c.id);
         const snap = await tx.get(ref);
         if (!snap.exists()) {
           tx.set(ref, {
             ...buildCaseFields(c),
-            ownerId: uid,
+            ownerId: wsId,
             members: {},
             memberIds: [],
+            createdByUid: actor.uid,
+            createdByName: actor.name,
+            createdByRole: actor.role,
             createdAt: serverTimestamp(),
           });
           casesAdded += 1;
+          wroteCase = true;
           return;
         }
         const serverCase = docToCase(c.id, snap.data() as Record<string, unknown>);
         if (serverCase.deletedAt || toMs(c.updatedAt) > toMs(serverCase.updatedAt)) {
           tx.update(ref, buildCaseFields(c));
           casesUpdated += 1;
+          wroteCase = true;
         } else {
           casesPreserved += 1;
         }
       });
+      if (isSenior && wroteCase && (typeof c.fee === 'number' || typeof c.feesPaid === 'number')) {
+        await setDoc(
+          caseFinanceDoc(wsId, c.id),
+          buildFinanceFirestoreDoc(c.id, { fee: c.fee, feesPaid: c.feesPaid }),
+          { merge: true }
+        );
+      }
     }
 
     for (const h of [...plan.hearingsToAdd, ...plan.hearingsToUpdate]) {
       await runTransaction(db, async (tx) => {
-        const ref = hearingDoc(uid, h.caseId, h.id);
+        const ref = hearingDoc(wsId, h.caseId, h.id);
         const snap = await tx.get(ref);
         if (!snap.exists()) {
           const hPayload: Record<string, unknown> = {
             caseId: h.caseId,
             date: h.date,
             completed: false,
+            createdByUid: actor.uid,
+            createdByName: actor.name,
+            updatedByUid: actor.uid,
+            updatedByName: actor.name,
             createdAt: serverTimestamp(),
             updatedAt: serverTimestamp(),
           };
@@ -1597,6 +2058,8 @@ export function DataProvider({ children }: { children: ReactNode }) {
           const hUpdate: Record<string, unknown> = {
             date: h.date,
             completed: h.completed,
+            updatedByUid: actor.uid,
+            updatedByName: actor.name,
             updatedAt: serverTimestamp(),
           };
           if (h.notes) hUpdate.notes = h.notes;
@@ -1608,9 +2071,11 @@ export function DataProvider({ children }: { children: ReactNode }) {
         }
       });
       if (h.completed) {
-        await updateDoc(hearingDoc(uid, h.caseId, h.id), {
+        await updateDoc(hearingDoc(wsId, h.caseId, h.id), {
           completed: true,
           ...(h.result ? { result: h.result } : {}),
+          updatedByUid: actor.uid,
+          updatedByName: actor.name,
           updatedAt: serverTimestamp(),
         });
       }
@@ -1624,7 +2089,32 @@ export function DataProvider({ children }: { children: ReactNode }) {
       hearingsUpdated,
       hearingsPreserved,
     };
-  }, [user, rawCases, hearings, queueMutation]);
+  }, [user, workspaceId, workspaceRole, storageScope, rawCases, hearings, queueMutation]);
+
+  const acceptInvitation = useCallback(async (invite: WorkspaceInvitation): Promise<void> => {
+    if (!user) throw new Error('Please sign in with Google first.');
+    await acceptJuniorInvitation(user, displayName, invite);
+    toast.add({
+      type: 'success',
+      title: 'Workspace Joined',
+      description: `You now have junior advocate access to ${invite.seniorName}'s workspace.`,
+    });
+  }, [user, displayName]);
+
+  const leaveWorkspace = useCallback(async (): Promise<void> => {
+    if (!user) return;
+    await switchToOwnSeniorWorkspace(user, displayName);
+    toast.add({
+      type: 'success',
+      title: 'Switched to Personal Workspace',
+      description: 'You are now viewing your own workspace.',
+    });
+  }, [user, displayName]);
+
+  const getCaseActivity = useCallback(
+    (caseId: string) => baseActivities.filter(a => a.caseId === caseId),
+    [baseActivities]
+  );
 
   // Loading screen
   if (!loaded) return (
@@ -1644,6 +2134,13 @@ export function DataProvider({ children }: { children: ReactNode }) {
       cases: rawCases.filter(c => !c.deletedAt),
       hearings,
       loaded,
+      workspaceId,
+      workspaceRole,
+      workspaceName,
+      incomingInvitations: effectiveInvitations,
+      acceptInvitation,
+      leaveWorkspace,
+      getCaseActivity,
       isOnline,
       justCameOnline,
       syncStatus,
