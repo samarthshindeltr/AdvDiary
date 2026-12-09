@@ -4,6 +4,7 @@ import { useRef, useState } from "react";
 import { Sheet, SheetContent, SheetHeader, SheetTitle, SheetDescription } from "@/components/ui/sheet";
 import { useStore } from "@/lib/store";
 import { toast } from "@/components/ui/toast";
+import { DateCalendarPicker } from "@/components/date-calendar-picker";
 import { normalizeStoredIndianPhone } from "@/lib/phone";
 import {
   CASE_TYPES,
@@ -284,33 +285,32 @@ function EditCaseForm({
               </Field>
             </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-              <Field id="edit-cnrNumber" label="CNR Number" optionalHint error={errors.cnrNumber}>
-                <input
-                  id="edit-cnrNumber"
-                  className={inputCls(errors.cnrNumber)}
-                  maxLength={50}
-                  placeholder="e.g. MHBM010004521024"
-                  value={values.cnrNumber}
-                  onChange={(e) => updateField("cnrNumber", e.target.value.toUpperCase())}
-                />
-              </Field>
+            <Field id="edit-cnrNumber" label="CNR Number" optionalHint error={errors.cnrNumber}>
+              <input
+                id="edit-cnrNumber"
+                className={inputCls(errors.cnrNumber)}
+                maxLength={50}
+                placeholder="e.g. MHBM010004521024"
+                value={values.cnrNumber}
+                onChange={(e) => updateField("cnrNumber", e.target.value.toUpperCase())}
+              />
+            </Field>
 
-              <Field
+            <Field
+              id="edit-nextHearingDate"
+              label="Next Hearing Date"
+              optionalHint
+              error={errors.nextHearingDate}
+            >
+              <DateCalendarPicker
                 id="edit-nextHearingDate"
-                label="Next Hearing Date"
-                optionalHint
-                error={errors.nextHearingDate}
-              >
-                <input
-                  id="edit-nextHearingDate"
-                  type="date"
-                  className={inputCls(errors.nextHearingDate)}
-                  value={values.nextHearingDate}
-                  onChange={(e) => updateField("nextHearingDate", e.target.value)}
-                />
-              </Field>
-            </div>
+                value={values.nextHearingDate}
+                onChange={(nextDate) => updateField("nextHearingDate", nextDate)}
+                placeholder="Tap to open calendar & select date"
+                allowClear
+                hasError={Boolean(errors.nextHearingDate)}
+              />
+            </Field>
 
             <Field id="edit-notes" label="Case Note" optionalHint error={errors.notes}>
               <textarea

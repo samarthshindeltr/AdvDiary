@@ -3,6 +3,7 @@ import { useRef, useState } from 'react';
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription } from '@/components/ui/dialog';
 import { useStore } from '@/lib/store';
 import { toast } from '@/components/ui/toast';
+import { DateCalendarPicker } from '@/components/date-calendar-picker';
 import { format } from 'date-fns';
 import type { Hearing } from '@/lib/types';
 
@@ -90,7 +91,7 @@ function HearingForm({
 
   return (
     <Dialog open onOpenChange={onOpenChange}>
-      <DialogContent className="max-w-[360px] bg-card text-card-foreground border border-border">
+      <DialogContent className="max-w-[400px] max-h-[90vh] overflow-y-auto bg-card text-card-foreground border border-border">
         <DialogHeader>
           <DialogTitle>{isEdit ? 'Edit Hearing' : 'Add Hearing'}</DialogTitle>
           <DialogDescription>
@@ -100,14 +101,19 @@ function HearingForm({
 
         <div className="space-y-4 mt-2">
           <div>
-            <label className="flex items-center gap-1 text-xs font-semibold text-muted-foreground mb-1.5">
+            <label htmlFor="hearing-date-picker" className="flex items-center gap-1 text-xs font-semibold text-muted-foreground mb-1.5">
               <span className="w-[5px] h-[5px] bg-red-status rounded-full" />Date
             </label>
-            <input
-              type="date"
-              className={inputCls(errors.date)}
+            <DateCalendarPicker
+              id="hearing-date-picker"
               value={date}
-              onChange={e => { setDate(e.target.value); setErrors(p => ({ ...p, date: false })); }}
+              onChange={(nextDate) => {
+                setDate(nextDate);
+                setErrors(p => ({ ...p, date: false }));
+              }}
+              placeholder="Tap to open calendar & select date"
+              hasError={Boolean(errors.date)}
+              defaultOpen={!isEdit}
             />
           </div>
 

@@ -7,6 +7,7 @@ export interface DocketItem {
 }
 
 export interface DocketSummary {
+  all: DocketItem[];
   today: DocketItem[];
   tomorrow: DocketItem[];
   upcoming: DocketItem[];
@@ -81,5 +82,107 @@ export function buildDocketSummary(cases: Case[], hearings: Hearing[]): DocketSu
   laterIn7Days.sort(sortByDateThenClient);
   overdue.sort(sortByDateThenClient);
 
-  return { today, tomorrow, upcoming, next7Days, laterIn7Days, overdue };
+  const all = [...overdue, ...today, ...tomorrow, ...upcoming].sort(sortByDateThenClient);
+
+  return { all, today, tomorrow, upcoming, next7Days, laterIn7Days, overdue };
+}
+
+export interface ScheduledDateCase {
+  caseData: Case;
+  hearings: Hearing[];
+}
+
+export interface ScheduledDateIndex {
+  caseIdsByDate: Map<string, Set<string>>;
+  hearingsByDate: Map<string, Hearing[]>;
+  overdueDates: Set<string>;
+}
+
+/**
+ * Index non-deleted cases and hearings by YYYY-MM-DD date string for calendar and PDF views,
+ * ensuring each case is deduplicated per date and soft-deleted cases are excluded.
+ */
+export function buildScheduledDateIndex(cases: Case[], hearings: Hearing[]): ScheduledDateIndex {
+  const activeCasesById = new Map<string, Case>();
+  for (const c of cases) {
+    if (!c.deletedAt) activeCasesById.set(c.id, c);
+  }
+
+  const hearingsByDate = new Map<string, Hearing[]>();
+  const caseIdsByDate = new Map<string, Set<string>>();
+  const overdueDates = new Set<string>();
+  const todayStart = startOfDay(new Date());
+
+  for (const h of hearings) {
+    if (!h.date || !activeCasesById.has(h.caseId)) continue;
+    const list = hearingsByDate.get(h.date) ?? [];
+    list.push(h);
+    hearingsByDate.set(h.date, list);
+
+    const ids = caseIdsByDate.get(h.date) ?? new Set<string>();
+    ids.add(h.caseId);
+    caseIdsByDate.set(h.date, ids);
+
+    if (!h.completed) {
+      try {
+        const parsed = startOfDay(parseISO(h.date));
+        if (!Number.isNaN(parsed.getTime()) && isBefore(parsed, todayStart)) {
+          overdueDates.add(h.date);
+        }
+      } catch {
+        // Ignore malformed legacy date strings
+      }
+    }
+  }
+
+  for (const c of activeCasesById.values()) {
+    if (!c.nextHearingDate) continue;
+    const ids = caseIdsByDate.get(c.nextHearingDate) ?? new Set<string>();
+    ids.add(c.id);
+    caseIdsByDate.set(c.nextHearingDate, ids);
+
+    if (c.status !== "Closed") {
+      try {
+        const parsed = startOfDay(parseISO(c.nextHearingDate));
+        if (!Number.isNaN(parsed.getTime()) && isBefore(parsed, todayStart)) {
+          overdueDates.add(c.nextHearingDate);
+        }
+      } catch {
+        // Ignore malformed legacy date strings
+      }
+    }
+  }
+
+  return { caseIdsByDate, hearingsByDate, overdueDates };
+}
+
+/** Return all non-deleted cases scheduled on a specific YYYY-MM-DD date without mixing other dates. */
+export function getScheduledCasesForDate(
+  cases: Case[],
+  hearings: Hearing[],
+  dateKey: string
+): ScheduledDateCase[] {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(dateKey)) return [];
+  const { caseIdsByDate, hearingsByDate } = buildScheduledDateIndex(cases, hearings);
+  const activeCasesById = new Map<string, Case>();
+  for (const c of cases) {
+    if (!c.deletedAt) activeCasesById.set(c.id, c);
+  }
+
+  const caseIds = caseIdsByDate.get(dateKey);
+  if (!caseIds || caseIds.size === 0) return [];
+
+  const dateHearings = hearingsByDate.get(dateKey) ?? [];
+  return [...caseIds]
+    .flatMap((caseId) => {
+      const caseData = activeCasesById.get(caseId);
+      if (!caseData) return [];
+      return [
+        {
+          caseData,
+          hearings: dateHearings.filter((h) => h.caseId === caseId),
+        },
+      ];
+    })
+    .sort((a, b) => a.caseData.clientName.localeCompare(b.caseData.clientName));
 }

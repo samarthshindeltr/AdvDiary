@@ -1,15 +1,15 @@
 "use client";
 import Image from 'next/image';
 import Link from 'next/link';
-import { useMemo } from 'react';
+import { useMemo, useState } from 'react';
 import { useStore } from '@/lib/store';
 import { useAuth } from '@/lib/auth';
 import { buildDocketSummary } from '@/lib/docket';
-import { CaseCard } from '@/components/case-card';
+import { ConfirmDialog } from '@/components/confirm-dialog';
 import { SummaryCard } from '@/components/summary-card';
 import { useTheme } from '@/components/theme-watcher';
 import {
-  Plus, ArrowRight, CalendarClock, User, Settings,
+  Plus, CalendarClock, User, Settings,
   Sun, Moon, LogIn, LogOut, RotateCcw, ShieldCheck,
 } from 'lucide-react';
 import { format } from 'date-fns';
@@ -18,6 +18,7 @@ export default function HomePage() {
   const { cases, hearings, isGuestMode, resetGuestSampleData } = useStore();
   const { user, isGuest, displayName, photoURL, signInWithGoogle, logout } = useAuth();
   const { isDark, setDark } = useTheme();
+  const [confirmResetOpen, setConfirmResetOpen] = useState(false);
 
   const docket = useMemo(
     () => buildDocketSummary(cases, hearings),
@@ -120,7 +121,7 @@ export default function HomePage() {
             </Link>
 
             <Link
-              href="/today#tomorrow"
+              href="/tomorrow"
               className="surface-card kpi-card p-4 flex items-center gap-3 hover:border-navy-700/40"
             >
               <span className="flex size-10 shrink-0 items-center justify-center rounded-xl bg-sky-500/15 text-sky-600 dark:text-sky-400">
@@ -160,39 +161,6 @@ export default function HomePage() {
               </div>
             </Link>
           </div>
-        </section>
-
-        {/* Next 7 Days Hearings */}
-        <section aria-label="Next 7 days hearings">
-          <div className="flex items-center justify-between mb-3">
-            <div className="flex items-center gap-2">
-              <h2 className="text-[11px] font-bold text-muted-foreground uppercase tracking-[0.12em]">
-                Next 7 Days Hearings
-              </h2>
-              <span className="rounded-full bg-muted px-2 py-0.5 text-[11px] font-semibold text-muted-foreground">
-                {docket.next7Days.length}
-              </span>
-            </div>
-            <Link
-              href="/today"
-              className="inline-flex items-center gap-1 text-xs font-semibold text-navy-700 dark:text-sky-400 hover:underline"
-            >
-              Open Today <ArrowRight className="size-3.5" />
-            </Link>
-          </div>
-
-          {docket.next7Days.length > 0 ? (
-            <div className="motion-stagger grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3">
-              {docket.next7Days.slice(0, 6).map(({ c, date }) => (
-                <CaseCard key={`${c.id}-${date}`} caseData={c} hearingDate={date} />
-              ))}
-            </div>
-          ) : (
-            <div className="surface-card p-8 text-center text-muted-foreground">
-              <div className="text-sm font-semibold text-foreground">No hearings in the next 7 days</div>
-              <p className="mt-1 text-xs">Add a case or schedule a hearing date to see upcoming appearances here.</p>
-            </div>
-          )}
         </section>
 
         {/* Secondary Workspace Controls: Theme Selection & Account */}
@@ -271,7 +239,7 @@ export default function HomePage() {
                   {isGuestMode && (
                     <button
                       type="button"
-                      onClick={resetGuestSampleData}
+                      onClick={() => setConfirmResetOpen(true)}
                       className="inline-flex min-h-10 items-center justify-center gap-1.5 rounded-xl border border-border bg-background px-3 text-xs font-semibold text-foreground transition-colors hover:bg-muted"
                     >
                       <RotateCcw className="size-3.5" />
@@ -293,6 +261,19 @@ export default function HomePage() {
           </div>
         </section>
       </div>
+
+      <ConfirmDialog
+        open={confirmResetOpen}
+        onOpenChange={setConfirmResetOpen}
+        title="Reset local sample cases?"
+        description="This replaces only the local Guest Mode cases stored in this browser with the default sample cases. Signed-in Cloud Firestore data is not affected."
+        confirmLabel="Reset Sample Cases"
+        destructive
+        onConfirm={() => {
+          resetGuestSampleData();
+          setConfirmResetOpen(false);
+        }}
+      />
     </div>
   );
 }

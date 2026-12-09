@@ -7,6 +7,8 @@ import { BottomNav } from "@/components/bottom-nav";
 import { Toaster } from "@/components/ui/toast";
 import { AuthGate } from "@/components/auth-gate";
 import { ThemeWatcher } from "@/components/theme-watcher";
+import { ReminderProvider } from "@/components/reminder-context";
+import { SyncStatusBanner } from "@/components/sync-status-banner";
 
 const inter = Inter({ variable: "--font-sans", subsets: ["latin"] });
 const notoSansDevanagari = Noto_Sans_Devanagari({
@@ -52,14 +54,17 @@ export default function RootLayout({ children }: Readonly<{ children: React.Reac
           <AuthGate>
             <Toaster>
               <DataProvider>
-                <div className="min-h-screen bg-background text-foreground lg:flex">
-                  <BottomNav />
-                  <main className="w-full min-w-0 flex-1 app-main lg:ml-64 lg:px-8 lg:py-8 lg:pb-8">
-                    <div className="mx-auto w-full max-w-[1280px]">
-                      {children}
-                    </div>
-                  </main>
-                </div>
+                <ReminderProvider>
+                  <div className="min-h-screen bg-background text-foreground lg:flex">
+                    <BottomNav />
+                    <main className="w-full min-w-0 flex-1 app-main lg:ml-64 lg:px-8 lg:py-8 lg:pb-8">
+                      <div className="mx-auto w-full max-w-[1280px]">
+                        <SyncStatusBanner />
+                        {children}
+                      </div>
+                    </main>
+                  </div>
+                </ReminderProvider>
               </DataProvider>
             </Toaster>
           </AuthGate>

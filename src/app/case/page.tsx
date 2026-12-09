@@ -4,6 +4,7 @@ import { useRouter } from 'next/navigation';
 import { useStore } from '@/lib/store';
 import { useAuth } from '@/lib/auth';
 import { AddHearingDialog } from '@/components/add-hearing-dialog';
+import { ConfirmDialog } from '@/components/confirm-dialog';
 import { EditCaseSheet } from '@/components/edit-case-sheet';
 import { toast } from '@/components/ui/toast';
 import {
@@ -48,6 +49,8 @@ export default function CaseDetailPage() {
   const [markDoneId, setMarkDoneId] = useState<string | null>(null);
   const [markDoneResult, setMarkDoneResult] = useState('');
   const [actionLoading, setActionLoading] = useState<string | null>(null);
+  const [confirmDeleteCaseOpen, setConfirmDeleteCaseOpen] = useState(false);
+  const [confirmDeleteHearingId, setConfirmDeleteHearingId] = useState<string | null>(null);
   const initialHearingAttempts = useRef(new Set<string>());
 
   const caseData = getCase(id);
@@ -112,10 +115,10 @@ export default function CaseDetailPage() {
   };
 
   const handleDeleteHearing = async (hId: string) => {
-    if (!confirm('Delete this hearing? This cannot be undone.')) return;
     setActionLoading(hId + '_del');
     try {
       await deleteHearing(id, hId);
+      setConfirmDeleteHearingId(null);
       toast.add({ type: 'success', title: 'Hearing Deleted' });
     } catch {
       toast.add({ type: 'error', title: 'Failed to delete' });
@@ -138,10 +141,10 @@ export default function CaseDetailPage() {
   };
 
   const handleDeleteCase = async () => {
-    if (!confirm('Delete this case and all its hearings? This cannot be undone.')) return;
     setActionLoading('delete');
     try {
       await deleteCase(id);
+      setConfirmDeleteCaseOpen(false);
       toast.add({ type: 'success', title: 'Case Deleted' });
       router.replace('/cases');
     } catch {
@@ -193,7 +196,7 @@ export default function CaseDetailPage() {
               <Edit3 className="w-3.5 h-3.5" />Edit
             </button>
             <button
-              onClick={handleDeleteCase}
+              onClick={() => setConfirmDeleteCaseOpen(true)}
               disabled={actionLoading === 'delete'}
               className="flex items-center gap-1 px-3 py-1.5 bg-red-600/35 rounded-full text-xs font-medium text-red-100 hover:bg-red-600/55 transition-colors disabled:opacity-50"
             >
@@ -329,7 +332,7 @@ export default function CaseDetailPage() {
                             <Pencil className="w-3.5 h-3.5" />
                           </button>
                           <button
-                            onClick={() => handleDeleteHearing(h.id)}
+                            onClick={() => setConfirmDeleteHearingId(h.id)}
                             disabled={actionLoading === h.id + '_del'}
                             className="p-1 rounded-full hover:bg-red-50 dark:hover:bg-red-950/40 transition-colors text-red-status disabled:opacity-50"
                             title="Delete hearing"
@@ -498,6 +501,26 @@ export default function CaseDetailPage() {
         open={editCaseOpen}
         onOpenChange={setEditCaseOpen}
         caseData={caseData}
+      />
+      <ConfirmDialog
+        open={confirmDeleteCaseOpen}
+        onOpenChange={setConfirmDeleteCaseOpen}
+        title="Delete this case?"
+        description={`Are you sure you want to remove "${caseData.clientName}" (${caseData.caseNumber}) and its scheduled hearings from your active docket?`}
+        confirmLabel="Delete Case"
+        destructive
+        loading={actionLoading === 'delete'}
+        onConfirm={handleDeleteCase}
+      />
+      <ConfirmDialog
+        open={Boolean(confirmDeleteHearingId)}
+        onOpenChange={(open) => { if (!open) setConfirmDeleteHearingId(null); }}
+        title="Delete this hearing?"
+        description="This permanently removes the selected hearing entry from this case."
+        confirmLabel="Delete Hearing"
+        destructive
+        loading={Boolean(confirmDeleteHearingId && actionLoading === confirmDeleteHearingId + '_del')}
+        onConfirm={() => { if (confirmDeleteHearingId) return handleDeleteHearing(confirmDeleteHearingId); }}
       />
     </div>
   );

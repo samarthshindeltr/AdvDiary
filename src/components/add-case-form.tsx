@@ -3,6 +3,7 @@
 import { useRef, useState } from "react";
 import { useStore } from "@/lib/store";
 import { toast } from "@/components/ui/toast";
+import { DateCalendarPicker } from "@/components/date-calendar-picker";
 import {
   CASE_TYPES,
   STAGES,
@@ -308,35 +309,33 @@ export function AddCaseForm({
           </Field>
         </div>
 
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-          <Field id={`${idPrefix}-cnrNumber`} label="CNR Number" optionalHint error={errors.cnrNumber}>
-            <input
-              id={`${idPrefix}-cnrNumber`}
-              className={inputCls(errors.cnrNumber)}
-              maxLength={50}
-              placeholder="e.g. MHBM010004521024"
-              value={values.cnrNumber}
-              onChange={(e) => updateField("cnrNumber", e.target.value.toUpperCase())}
-              aria-invalid={Boolean(errors.cnrNumber)}
-            />
-          </Field>
+        <Field id={`${idPrefix}-cnrNumber`} label="CNR Number" optionalHint error={errors.cnrNumber}>
+          <input
+            id={`${idPrefix}-cnrNumber`}
+            className={inputCls(errors.cnrNumber)}
+            maxLength={50}
+            placeholder="e.g. MHBM010004521024"
+            value={values.cnrNumber}
+            onChange={(e) => updateField("cnrNumber", e.target.value.toUpperCase())}
+            aria-invalid={Boolean(errors.cnrNumber)}
+          />
+        </Field>
 
-          <Field
+        <Field
+          id={`${idPrefix}-nextHearingDate`}
+          label="Next Hearing Date"
+          optionalHint
+          error={errors.nextHearingDate}
+        >
+          <DateCalendarPicker
             id={`${idPrefix}-nextHearingDate`}
-            label="Next Hearing Date"
-            optionalHint
-            error={errors.nextHearingDate}
-          >
-            <input
-              id={`${idPrefix}-nextHearingDate`}
-              type="date"
-              className={inputCls(errors.nextHearingDate)}
-              value={values.nextHearingDate}
-              onChange={(e) => updateField("nextHearingDate", e.target.value)}
-              aria-invalid={Boolean(errors.nextHearingDate)}
-            />
-          </Field>
-        </div>
+            value={values.nextHearingDate}
+            onChange={(nextDate) => updateField("nextHearingDate", nextDate)}
+            placeholder="Tap to open calendar & select date"
+            allowClear
+            hasError={Boolean(errors.nextHearingDate)}
+          />
+        </Field>
 
         <Field id={`${idPrefix}-notes`} label="Case Note" optionalHint error={errors.notes}>
           <textarea

@@ -5,11 +5,27 @@ import { useState, useEffect, useRef } from 'react';
 import { useStore } from '@/lib/store';
 import { useAuth } from '@/lib/auth';
 import { useTheme } from '@/components/theme-watcher';
-import { User, Moon, Sun, LogOut, LogIn, ShieldCheck, Pencil, Check, X, Camera, Trash2, RotateCcw, ArrowLeft } from 'lucide-react';
+import {
+  User, Moon, Sun, LogOut, LogIn, ShieldCheck, Pencil, Check, X,
+  Camera, Trash2, RotateCcw, ArrowLeft, Download, Upload, Database, AlertTriangle,
+} from 'lucide-react';
 import { toast } from '@/components/ui/toast';
+import { ConfirmDialog } from '@/components/confirm-dialog';
+import { NotificationSettingsCard } from '@/components/notification-settings-card';
+import {
+  buildBackupFile,
+  getBackupReminderInfo,
+  parseAndVerifyBackupFile,
+  planBackupRestore,
+  recordBackupCompleted,
+  type BackupReminderInfo,
+  type RestorePlan,
+  type VerifiedBackup,
+} from '@/lib/backup';
+import { downloadBlobFile } from '@/lib/pdf';
 
 export default function ProfilePage() {
-  const { cases, hearings, isGuestMode, resetGuestSampleData } = useStore();
+  const { cases, hearings, isGuestMode, resetGuestSampleData, restoreBackup } = useStore();
   const { user, isGuest, displayName, photoURL, profileError, authError, signInWithGoogle, updateDisplayName, updateProfilePhoto, logout } = useAuth();
   const { isDark, toggleTheme } = useTheme();
   const [loggingOut, setLoggingOut] = useState(false);
@@ -19,7 +35,13 @@ export default function ProfilePage() {
   const [photoFile, setPhotoFile] = useState<File | null>(null);
   const [photoPreview, setPhotoPreview] = useState<string | null>(null);
   const [savingPhoto, setSavingPhoto] = useState(false);
+  const [confirmResetOpen, setConfirmResetOpen] = useState(false);
+  const [exportingBackup, setExportingBackup] = useState(false);
+  const [restoringBackup, setRestoringBackup] = useState(false);
+  const [pendingRestore, setPendingRestore] = useState<{ backup: VerifiedBackup; plan: RestorePlan } | null>(null);
+  const [backupReminder, setBackupReminder] = useState<BackupReminderInfo>(() => getBackupReminderInfo());
   const photoInputRef = useRef<HTMLInputElement>(null);
+  const backupInputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
     return () => {
@@ -119,6 +141,76 @@ export default function ProfilePage() {
       });
     } finally {
       setSavingPhoto(false);
+    }
+  };
+
+  const handleExportBackup = async () => {
+    if (exportingBackup) return;
+    setExportingBackup(true);
+    try {
+      const accountLabel = user?.email || displayName || 'Local Guest Mode';
+      const { json, filename, counts } = await buildBackupFile({ cases, hearings, accountLabel });
+      const blob = new Blob([json], { type: 'application/json' });
+      downloadBlobFile(blob, filename);
+      setBackupReminder(recordBackupCompleted(counts.cases));
+      toast.add({
+        type: 'success',
+        title: 'Backup Downloaded',
+        description: `${filename} (${counts.cases} cases, ${counts.hearings} hearings)`,
+      });
+    } catch (error: unknown) {
+      toast.add({
+        type: 'error',
+        title: 'Backup failed',
+        description: error instanceof Error ? error.message : 'Please try again.',
+      });
+    } finally {
+      setExportingBackup(false);
+    }
+  };
+
+  const handleBackupFileSelected = async (event: React.ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0];
+    event.target.value = '';
+    if (!file) return;
+    try {
+      const text = await file.text();
+      const backup = await parseAndVerifyBackupFile(text);
+      const plan = planBackupRestore({
+        existingCases: cases,
+        existingHearings: hearings,
+        backupCases: backup.cases,
+        backupHearings: backup.hearings,
+      });
+      setPendingRestore({ backup, plan });
+    } catch (error: unknown) {
+      toast.add({
+        type: 'error',
+        title: 'Invalid backup file',
+        description: error instanceof Error ? error.message : 'Could not parse backup JSON.',
+      });
+    }
+  };
+
+  const handleConfirmRestore = async () => {
+    if (!pendingRestore || restoringBackup) return;
+    setRestoringBackup(true);
+    try {
+      const summary = await restoreBackup(pendingRestore.backup);
+      setPendingRestore(null);
+      toast.add({
+        type: 'success',
+        title: 'Backup Restored Safely',
+        description: `${summary.casesAdded} added, ${summary.casesUpdated} updated, ${summary.casesPreserved} newer existing preserved.`,
+      });
+    } catch (error: unknown) {
+      toast.add({
+        type: 'error',
+        title: 'Restore failed',
+        description: error instanceof Error ? error.message : 'Could not restore records.',
+      });
+    } finally {
+      setRestoringBackup(false);
     }
   };
 
@@ -273,7 +365,7 @@ export default function ProfilePage() {
 
             {isGuestMode ? (
               <button
-                onClick={resetGuestSampleData}
+                onClick={() => setConfirmResetOpen(true)}
                 className="flex items-center gap-3 w-full px-4 py-3.5 hover:bg-muted/50 transition-colors"
               >
                 <RotateCcw className="w-5 h-5 text-navy-700 dark:text-slate-300" />
@@ -304,8 +396,157 @@ export default function ProfilePage() {
             <StatCard label="Total Hearings" value={totalHearings} />
             <StatCard label="Completed Hearings" value={completedHearings} />
           </div>
+
+          <NotificationSettingsCard />
+
+          {/* Data Protection & Verified Backup/Restore */}
+          <div id="backup" className="surface-card p-5 space-y-4">
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-center gap-2.5">
+                <span className="flex size-9 shrink-0 items-center justify-center rounded-xl bg-navy-900/10 text-navy-900 dark:bg-navy-600/30 dark:text-sky-300">
+                  <Database className="size-4" />
+                </span>
+                <div>
+                  <h2 className="text-sm font-bold text-card-foreground">Data Protection &amp; Backups</h2>
+                  <p className="text-xs text-muted-foreground">
+                    {isGuest
+                      ? 'Currently using local browser storage'
+                      : 'Cloud Firestore database — independent of website hosting'}
+                  </p>
+                </div>
+              </div>
+              <span
+                className={`rounded-full px-2.5 py-0.5 text-[10px] font-semibold ${
+                  backupReminder.isDue
+                    ? 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
+                    : 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                }`}
+              >
+                {backupReminder.isDue ? 'Backup Due' : 'Up to Date'}
+              </span>
+            </div>
+
+            {isGuest && (
+              <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 p-3 text-xs text-amber-800 dark:text-amber-200 flex items-start gap-2">
+                <AlertTriangle className="size-4 shrink-0 mt-0.5" />
+                <span>
+                  Local Guest Mode records live only in this browser. Sign in with Google for automatic Firebase synchronization across devices, or download regular JSON backups below.
+                </span>
+              </div>
+            )}
+
+            <div className="rounded-xl border border-border bg-background p-3 text-xs space-y-1">
+              <div className="flex justify-between gap-2">
+                <span className="text-muted-foreground">Last verified export</span>
+                <span className="font-semibold text-foreground">
+                  {backupReminder.lastBackupAt
+                    ? new Date(backupReminder.lastBackupAt).toLocaleDateString()
+                    : 'Not yet exported'}
+                </span>
+              </div>
+              <div className="flex justify-between gap-2">
+                <span className="text-muted-foreground">Protected records</span>
+                <span className="font-semibold text-foreground">
+                  {cases.length} cases · {hearings.length} hearings
+                </span>
+              </div>
+            </div>
+
+            <input
+              ref={backupInputRef}
+              type="file"
+              accept="application/json,.json"
+              onChange={handleBackupFileSelected}
+              className="sr-only"
+              aria-label="Choose AdvDiary backup JSON file"
+            />
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+              <button
+                type="button"
+                onClick={handleExportBackup}
+                disabled={exportingBackup}
+                className="inline-flex min-h-10 items-center justify-center gap-2 rounded-xl bg-navy-900 dark:bg-navy-600 px-3.5 text-xs font-semibold text-white hover:bg-navy-800 dark:hover:bg-navy-700 transition-colors disabled:opacity-60"
+              >
+                <Download className="size-3.5" />
+                {exportingBackup ? 'Exporting…' : 'Export Verified Backup'}
+              </button>
+
+              <button
+                type="button"
+                onClick={() => backupInputRef.current?.click()}
+                disabled={restoringBackup}
+                className="inline-flex min-h-10 items-center justify-center gap-2 rounded-xl border border-border bg-background px-3.5 text-xs font-semibold text-foreground hover:bg-muted transition-colors disabled:opacity-60"
+              >
+                <Upload className="size-3.5" />
+                Restore Backup (.json)
+              </button>
+            </div>
+
+            <p className="text-[11px] leading-relaxed text-muted-foreground">
+              Exports include client details, case notes, fee history, and hearings with a SHA-256 checksum. Restoring performs a conflict-safe merge that preserves newer existing records. Server-side automated Cloud Firestore scheduled backups require upgrading Firebase to the paid Blaze plan.
+            </p>
+          </div>
         </div>
       </div>
+
+      <ConfirmDialog
+        open={confirmResetOpen}
+        onOpenChange={setConfirmResetOpen}
+        title="Reset local sample cases?"
+        description="This replaces only the local Guest Mode cases stored in this browser with the default sample dataset. Cloud Firestore data is untouched."
+        confirmLabel="Reset Sample Cases"
+        destructive
+        onConfirm={() => {
+          resetGuestSampleData();
+          setConfirmResetOpen(false);
+        }}
+      />
+
+      <ConfirmDialog
+        open={Boolean(pendingRestore)}
+        onOpenChange={(open) => { if (!open && !restoringBackup) setPendingRestore(null); }}
+        title="Confirm Safe Backup Restore"
+        description={
+          pendingRestore
+            ? `Review before merging backup exported on ${new Date(pendingRestore.backup.exportedAt).toLocaleString()} (${
+                pendingRestore.backup.checksumVerified ? 'SHA-256 checksum verified' : 'schema verified'
+              }). Newer existing records will NOT be overwritten.`
+            : ''
+        }
+        confirmLabel="Merge & Restore"
+        loading={restoringBackup}
+        onConfirm={handleConfirmRestore}
+      >
+        {pendingRestore && (
+          <div className="rounded-xl border border-border bg-background p-3 text-xs space-y-1.5">
+            <div className="flex justify-between">
+              <span className="text-muted-foreground">New cases to add</span>
+              <span className="font-semibold text-emerald-600 dark:text-emerald-400">
+                +{pendingRestore.plan.casesToAdd.length}
+              </span>
+            </div>
+            <div className="flex justify-between">
+              <span className="text-muted-foreground">Older/deleted cases to restore</span>
+              <span className="font-semibold text-foreground">
+                {pendingRestore.plan.casesToUpdate.length}
+              </span>
+            </div>
+            <div className="flex justify-between">
+              <span className="text-muted-foreground">Newer existing cases preserved</span>
+              <span className="font-semibold text-navy-700 dark:text-sky-400">
+                {pendingRestore.plan.casesSkippedNewer}
+              </span>
+            </div>
+            <div className="flex justify-between border-t border-border pt-1.5">
+              <span className="text-muted-foreground">Hearings to add / update</span>
+              <span className="font-semibold text-foreground">
+                +{pendingRestore.plan.hearingsToAdd.length} / {pendingRestore.plan.hearingsToUpdate.length}
+              </span>
+            </div>
+          </div>
+        )}
+      </ConfirmDialog>
     </div>
   );
 }
