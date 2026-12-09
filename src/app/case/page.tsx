@@ -8,7 +8,7 @@ import { EditCaseSheet } from '@/components/edit-case-sheet';
 import { toast } from '@/components/ui/toast';
 import {
   ArrowLeft, Phone, MessageCircle, Check, Plus, Edit3,
-  Trash2, RotateCcw, CheckCircle, Pencil
+  Trash2, RotateCcw, CheckCircle, Pencil,
 } from 'lucide-react';
 import { format, parseISO, isToday, isBefore, startOfDay } from 'date-fns';
 import type { Hearing } from '@/lib/types';
@@ -26,6 +26,11 @@ function getCaseIdFromLocation() {
 
 function getServerCaseId() {
   return '';
+}
+
+function toWhatsAppDigits(phone: string): string {
+  const digits = phone.replace(/[^0-9]/g, '');
+  return digits.length === 10 ? `91${digits}` : digits;
 }
 
 export default function CaseDetailPage() {
@@ -80,9 +85,12 @@ export default function CaseDetailPage() {
         <div className="text-center">
           <div className="text-4xl mb-3">📁</div>
           <div className="text-sm font-medium">Case not found</div>
-          <button onClick={() => router.back()} className="mt-3 text-navy-700 text-sm font-medium underline">
-            Go back
-          </button>
+            <button
+              onClick={() => router.back()}
+              className="mt-3 text-navy-700 dark:text-sky-400 text-sm font-medium underline"
+            >
+              Go back
+            </button>
         </div>
       </div>
     );
@@ -169,25 +177,25 @@ export default function CaseDetailPage() {
   return (
     <div className="page-enter pb-8">
       {/* Header */}
-      <div className="bg-navy-900 px-4 pt-5 pb-5 text-white">
+      <div className="bg-gradient-to-br from-[#0B2A5B] via-[#0F3573] to-[#1649A0] px-4 pt-5 pb-6 text-white lg:rounded-2xl lg:px-6 lg:shadow-[0_12px_30px_rgba(11,42,91,0.25)]">
         <div className="flex items-center justify-between mb-4">
           <button
             onClick={() => router.back()}
-            className="flex items-center gap-1.5 text-[13px] text-white/65 hover:text-white/90 transition-colors"
+            className="flex items-center gap-1.5 text-[13px] text-white/75 hover:text-white transition-colors"
           >
             <ArrowLeft className="w-4 h-4" />Back
           </button>
           <div className="flex items-center gap-2">
             <button
               onClick={() => setEditCaseOpen(true)}
-              className="flex items-center gap-1 px-2.5 py-1.5 bg-white/15 rounded-full text-xs font-medium hover:bg-white/25 transition-colors"
+              className="flex items-center gap-1 px-3 py-1.5 bg-white/15 rounded-full text-xs font-medium hover:bg-white/25 transition-colors"
             >
               <Edit3 className="w-3.5 h-3.5" />Edit
             </button>
             <button
               onClick={handleDeleteCase}
               disabled={actionLoading === 'delete'}
-              className="flex items-center gap-1 px-2.5 py-1.5 bg-red-600/30 rounded-full text-xs font-medium text-red-200 hover:bg-red-600/50 transition-colors disabled:opacity-50"
+              className="flex items-center gap-1 px-3 py-1.5 bg-red-600/35 rounded-full text-xs font-medium text-red-100 hover:bg-red-600/55 transition-colors disabled:opacity-50"
             >
               <Trash2 className="w-3.5 h-3.5" />Delete
             </button>
@@ -195,11 +203,12 @@ export default function CaseDetailPage() {
         </div>
 
         <div className="inline-flex items-center gap-1.5 bg-white/15 px-2.5 py-1 rounded-full text-[11px] font-semibold mb-2.5">
-          <span className={`w-1.5 h-1.5 rounded-full ${caseData.status === 'Active' ? 'bg-amber-400' : 'bg-slate-400'}`} />
+          <span className={`w-1.5 h-1.5 rounded-full ${caseData.status === 'Active' ? 'bg-amber-400' : 'bg-slate-300'}`} />
           {caseData.status}
         </div>
-        <h1 className="text-[22px] font-bold mb-1">{caseData.clientName}</h1>
-        <div className="text-[13px] text-white/65 leading-relaxed">
+
+        <h1 className="text-[22px] sm:text-2xl font-bold mb-1">{caseData.clientName}</h1>
+        <div className="text-[13px] text-white/75 leading-relaxed">
           {caseData.caseNumber}&nbsp;·&nbsp;{caseData.court}
           {caseData.oppositeParty && <><br />vs. {caseData.oppositeParty}</>}
         </div>
@@ -207,20 +216,20 @@ export default function CaseDetailPage() {
         {tags.length > 0 && (
           <div className="flex gap-2 mt-3 flex-wrap">
             {tags.map((t, i) => (
-              <span key={i} className="bg-white/12 px-2.5 py-1 rounded-full text-[11px] text-white/80">{t}</span>
+              <span key={i} className="bg-white/12 px-2.5 py-1 rounded-full text-[11px] text-white/85">{t}</span>
             ))}
           </div>
         )}
 
         {/* Actions row */}
-        <div className="flex gap-2 mt-3 flex-wrap">
+        <div className="flex gap-2 mt-4 flex-wrap">
           {caseData.clientPhone && (
             <>
               <a href={`tel:${caseData.clientPhone}`}
                 className="flex items-center gap-1.5 px-3 py-1.5 bg-white/15 rounded-full text-xs font-medium hover:bg-white/25 transition-colors">
                 <Phone className="w-3 h-3" />Call
               </a>
-              <a href={`https://wa.me/${caseData.clientPhone.replace(/[^0-9]/g, '')}`} target="_blank"
+              <a href={`https://wa.me/${toWhatsAppDigits(caseData.clientPhone)}`} target="_blank" rel="noopener noreferrer"
                 className="flex items-center gap-1.5 px-3 py-1.5 bg-white/15 rounded-full text-xs font-medium hover:bg-white/25 transition-colors">
                 <MessageCircle className="w-3 h-3" />WhatsApp
               </a>
@@ -232,7 +241,7 @@ export default function CaseDetailPage() {
             className={`flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-medium transition-colors disabled:opacity-50 ${
               caseData.status === 'Active'
                 ? 'bg-white/15 text-white hover:bg-white/25'
-                : 'bg-green-600/30 text-green-200 hover:bg-green-600/50'
+                : 'bg-green-600/35 text-green-100 hover:bg-green-600/55'
             }`}
           >
             {caseData.status === 'Active'
@@ -243,214 +252,235 @@ export default function CaseDetailPage() {
         </div>
       </div>
 
-      {/* Tabs */}
-      <div className="flex bg-card border-b border-border px-4 gap-1">
-        {(['hearings', 'notes', 'info'] as Tab[]).map(t => (
-          <button key={t} onClick={() => setTab(t)}
-            className={`px-3.5 py-3 text-[13px] font-medium border-b-2 transition-colors capitalize ${
-              tab === t
-                ? 'text-navy-900 dark:text-white border-navy-900 dark:border-white font-semibold'
-                : 'text-muted-foreground border-transparent'
-            }`}>
-            {t === 'info' ? 'Info' : t}
-          </button>
-        ))}
-      </div>
+      {/* Main Content Grid */}
+      <div className="lg:mt-6 lg:grid lg:grid-cols-[1fr_320px] lg:gap-6 lg:items-start">
+        <div>
+          {/* Tabs */}
+          <div className="flex bg-card border-b border-border px-4 mt-3 lg:mt-0 lg:rounded-t-2xl lg:border lg:border-b-0 gap-1">
+            {(['hearings', 'notes', 'info'] as Tab[]).map(t => (
+              <button key={t} onClick={() => setTab(t)}
+                className={`px-3.5 py-3 text-[13px] font-medium border-b-2 transition-colors capitalize ${
+                  tab === t
+                    ? 'text-navy-900 dark:text-sky-400 border-navy-900 dark:border-sky-400 font-semibold'
+                    : 'text-muted-foreground border-transparent hover:text-foreground'
+                }`}>
+                {t === 'info' ? 'Info' : t}
+              </button>
+            ))}
+          </div>
 
-      {/* Tab Content */}
-      <div className="px-4 py-3 pb-4">
+          {/* Tab Content */}
+          <div className="px-4 py-4 pb-4 lg:surface-card lg:rounded-t-none lg:border-t-0">
+            {/* ── HEARINGS TAB ── */}
+            {tab === 'hearings' && (
+              <>
+                <button
+                  onClick={() => setAddHearingOpen(true)}
+                  className="flex items-center gap-1.5 px-3.5 py-2 bg-navy-900 dark:bg-navy-600 text-white rounded-full text-xs font-semibold mb-4 hover:bg-navy-800 dark:hover:bg-navy-700 active:scale-[0.98] transition-all"
+                >
+                  <Plus className="w-3.5 h-3.5" />Add Hearing
+                </button>
 
-        {/* ── HEARINGS TAB ── */}
-        {tab === 'hearings' && (
-          <>
-            <button
-              onClick={() => setAddHearingOpen(true)}
-              className="flex items-center gap-1.5 px-3.5 py-2 bg-navy-900 dark:bg-white text-white dark:text-navy-900 rounded-full text-xs font-semibold mb-4 hover:bg-navy-800 dark:hover:bg-slate-200 transition-colors"
-            >
-              <Plus className="w-3.5 h-3.5" />Add Hearing
-            </button>
-
-            {caseHearings.length === 0 ? (
-              <div className="text-center py-12 text-muted-foreground">
-                <div className="text-3xl mb-2">📅</div>
-                <div className="text-sm">No hearings yet</div>
-                <div className="text-xs mt-1">Tap &quot;Add Hearing&quot; to schedule one</div>
-              </div>
-            ) : caseHearings.map(h => {
-              const hDate = parseISO(h.date);
-              const isOverdue = !h.completed && isBefore(hDate, startOfDay(new Date()));
-              const isTodayH = isToday(hDate);
-              const chipColor = h.completed
-                ? 'bg-slate-100 dark:bg-slate-800 text-slate-500'
-                : isTodayH
-                  ? 'bg-amber-50 dark:bg-amber-900/30 text-amber-700 dark:text-amber-300'
-                  : isOverdue
-                    ? 'bg-red-50 dark:bg-red-900/30 text-red-700 dark:text-red-300'
-                    : 'bg-emerald-50 dark:bg-emerald-900/30 text-emerald-700 dark:text-emerald-300';
-              const chipLabel = h.completed ? 'Completed'
-                : isTodayH ? 'Due today'
-                : isOverdue ? 'Overdue'
-                : 'Upcoming';
-
-              return (
-                <div key={h.id}
-                  className={`bg-card rounded-[14px] shadow-[0_1px_4px_rgba(11,42,91,0.08),0_0_0_1px_rgba(11,42,91,0.06)] dark:shadow-[0_1px_4px_rgba(0,0,0,0.4),0_0_0_1px_rgba(255,255,255,0.06)] p-3.5 mb-2.5 ${
-                    !h.completed && (isTodayH || isOverdue) ? 'border-l-[3px] border-l-amber-status pl-3' : ''
-                  }`}>
-                  <div className="flex justify-between items-start mb-2">
-                    <div>
-                      <div className="text-[13px] font-semibold text-card-foreground">
-                        {isTodayH ? 'Today — ' : ''}{format(hDate, 'd MMM yyyy')}
-                      </div>
-                      {h.time && <div className="text-xs text-muted-foreground">{h.time}</div>}
-                    </div>
-                    <div className="flex items-center gap-1.5">
-                      <span className={`px-2 py-0.5 rounded-full text-[11px] font-semibold ${chipColor}`}>
-                        {chipLabel}
-                      </span>
-                      {/* Edit hearing */}
-                      <button
-                        onClick={() => { setEditHearing(h); setAddHearingOpen(true); }}
-                        className="p-1 rounded-full hover:bg-muted transition-colors text-muted-foreground"
-                        title="Edit hearing"
-                      >
-                        <Pencil className="w-3.5 h-3.5" />
-                      </button>
-                      {/* Delete hearing */}
-                      <button
-                        onClick={() => handleDeleteHearing(h.id)}
-                        disabled={actionLoading === h.id + '_del'}
-                        className="p-1 rounded-full hover:bg-red-50 dark:hover:bg-red-900/20 transition-colors text-red-status disabled:opacity-50"
-                        title="Delete hearing"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                      </button>
-                    </div>
+                {caseHearings.length === 0 ? (
+                  <div className="text-center py-12 text-muted-foreground">
+                    <div className="text-3xl mb-2">📅</div>
+                    <div className="text-sm font-medium text-foreground">No hearings yet</div>
+                    <div className="text-xs mt-1">Tap &quot;Add Hearing&quot; to schedule one</div>
                   </div>
+                ) : <div className="motion-stagger space-y-2.5">{caseHearings.map(h => {
+                  const hDate = parseISO(h.date);
+                  const isOverdue = !h.completed && isBefore(hDate, startOfDay(new Date()));
+                  const isTodayH = isToday(hDate);
+                  const chipColor = h.completed
+                    ? 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
+                    : isTodayH
+                      ? 'bg-amber-50 dark:bg-amber-950/60 text-amber-700 dark:text-amber-300'
+                      : isOverdue
+                        ? 'bg-red-50 dark:bg-red-950/60 text-red-700 dark:text-red-300'
+                        : 'bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300';
+                  const chipLabel = h.completed ? 'Completed'
+                    : isTodayH ? 'Due today'
+                    : isOverdue ? 'Overdue'
+                    : 'Upcoming';
 
-                  {h.notes && <div className="text-[13px] text-muted-foreground leading-relaxed">{h.notes}</div>}
-                  {h.result && (
-                    <div className="mt-2 pt-2 border-t border-border text-xs text-muted-foreground">
-                      Result: {h.result}
-                    </div>
-                  )}
-
-                  {/* Mark Done — shows result input */}
-                  {!h.completed && (
-                    <div className="mt-2.5">
-                      {markDoneId === h.id ? (
-                        <div className="space-y-2">
-                          <input
-                            className={`${inputCls} text-xs py-2`}
-                            placeholder="Result / outcome (optional)"
-                            value={markDoneResult}
-                            onChange={e => setMarkDoneResult(e.target.value)}
-                            autoFocus
-                          />
-                          <div className="flex gap-2">
-                            <button
-                              onClick={() => handleMarkDone(h.id)}
-                              disabled={actionLoading === h.id}
-                              className="flex items-center gap-1.5 px-3 py-1.5 bg-navy-900 dark:bg-white text-white dark:text-navy-900 rounded-full text-xs font-semibold hover:bg-navy-800 dark:hover:bg-slate-200 transition-colors disabled:opacity-60"
-                            >
-                              <Check className="w-3 h-3" />
-                              {actionLoading === h.id ? 'Saving…' : 'Confirm Done'}
-                            </button>
-                            <button
-                              onClick={() => { setMarkDoneId(null); setMarkDoneResult(''); }}
-                              className="px-3 py-1.5 text-xs text-muted-foreground hover:text-foreground"
-                            >
-                              Cancel
-                            </button>
+                  return (
+                    <div key={h.id}
+                      className={`surface-card p-3.5 ${
+                        !h.completed && (isTodayH || isOverdue) ? 'border-l-[3px] border-l-amber-status pl-3' : ''
+                      }`}>
+                      <div className="flex justify-between items-start mb-2">
+                        <div>
+                          <div className="text-[13px] font-semibold text-card-foreground">
+                            {isTodayH ? 'Today — ' : ''}{format(hDate, 'd MMM yyyy')}
                           </div>
                         </div>
-                      ) : (
-                        <button
-                          onClick={() => setMarkDoneId(h.id)}
-                          className="flex items-center gap-1.5 px-3 py-1.5 bg-navy-900 dark:bg-white text-white dark:text-navy-900 rounded-full text-xs font-semibold hover:bg-navy-800 dark:hover:bg-slate-200 transition-colors"
-                        >
-                          <Check className="w-3.5 h-3.5" />Mark Done
-                        </button>
+                        <div className="flex items-center gap-1.5">
+                          <span className={`px-2 py-0.5 rounded-full text-[11px] font-semibold ${chipColor}`}>
+                            {chipLabel}
+                          </span>
+                          <button
+                            onClick={() => { setEditHearing(h); setAddHearingOpen(true); }}
+                            className="p-1 rounded-full hover:bg-muted transition-colors text-muted-foreground"
+                            title="Edit hearing"
+                          >
+                            <Pencil className="w-3.5 h-3.5" />
+                          </button>
+                          <button
+                            onClick={() => handleDeleteHearing(h.id)}
+                            disabled={actionLoading === h.id + '_del'}
+                            className="p-1 rounded-full hover:bg-red-50 dark:hover:bg-red-950/40 transition-colors text-red-status disabled:opacity-50"
+                            title="Delete hearing"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      </div>
+
+                      {h.notes && <div className="text-[13px] text-muted-foreground leading-relaxed">{h.notes}</div>}
+                      {h.result && (
+                        <div className="mt-2 pt-2 border-t border-border text-xs text-muted-foreground">
+                          Result: {h.result}
+                        </div>
+                      )}
+
+                      {!h.completed && (
+                        <div className="mt-2.5">
+                          {markDoneId === h.id ? (
+                            <div className="space-y-2">
+                              <input
+                                className={`${inputCls} text-xs py-2`}
+                                placeholder="Result / outcome (optional)"
+                                value={markDoneResult}
+                                onChange={e => setMarkDoneResult(e.target.value)}
+                                autoFocus
+                              />
+                              <div className="flex gap-2">
+                                <button
+                                  onClick={() => handleMarkDone(h.id)}
+                                  disabled={actionLoading === h.id}
+                                  className="flex items-center gap-1.5 px-3 py-1.5 bg-navy-900 dark:bg-navy-600 text-white rounded-full text-xs font-semibold hover:bg-navy-800 dark:hover:bg-navy-700 transition-colors disabled:opacity-60"
+                                >
+                                  <Check className="w-3 h-3" />
+                                  {actionLoading === h.id ? 'Saving…' : 'Confirm Done'}
+                                </button>
+                                <button
+                                  onClick={() => { setMarkDoneId(null); setMarkDoneResult(''); }}
+                                  className="px-3 py-1.5 text-xs text-muted-foreground hover:text-foreground"
+                                >
+                                  Cancel
+                                </button>
+                              </div>
+                            </div>
+                          ) : (
+                            <button
+                              onClick={() => setMarkDoneId(h.id)}
+                              className="flex items-center gap-1.5 px-3 py-1.5 bg-navy-900 dark:bg-navy-600 text-white rounded-full text-xs font-semibold hover:bg-navy-800 dark:hover:bg-navy-700 transition-colors"
+                            >
+                              <Check className="w-3.5 h-3.5" />Mark Done
+                            </button>
+                          )}
+                        </div>
                       )}
                     </div>
-                  )}
-                </div>
-              );
-            })}
-          </>
-        )}
+                  );
+                })}</div>}
+              </>
+            )}
 
-        {/* ── NOTES TAB ── */}
-        {tab === 'notes' && (
-          <div>
-            {editingNotes ? (
+            {/* ── NOTES TAB ── */}
+            {tab === 'notes' && (
               <div>
-                <textarea
-                  className="w-full px-3.5 py-2.5 border-[1.5px] border-border rounded-[10px] text-[14px] bg-card text-card-foreground outline-none focus:border-navy-700 resize-none min-h-[200px]"
-                  value={notesText}
-                  onChange={e => setNotesText(e.target.value)}
-                  autoFocus
-                  placeholder="Write case notes here…"
-                />
-                <div className="flex gap-2 mt-3">
-                  <button
-                    onClick={handleSaveNotes}
-                    disabled={actionLoading === 'notes'}
-                    className="flex items-center gap-1.5 px-4 py-2 bg-navy-900 dark:bg-white text-white dark:text-navy-900 rounded-full text-xs font-semibold hover:bg-navy-800 dark:hover:bg-slate-200 transition-colors disabled:opacity-60"
-                  >
-                    {actionLoading === 'notes' ? 'Saving…' : 'Save Notes'}
-                  </button>
-                  <button
-                    onClick={() => setEditingNotes(false)}
-                    className="px-4 py-2 text-xs font-medium text-muted-foreground hover:text-foreground transition-colors"
-                  >
-                    Cancel
-                  </button>
-                </div>
-              </div>
-            ) : (
-              <div>
-                <button
-                  onClick={startEditNotes}
-                  className="flex items-center gap-1.5 px-3.5 py-2 bg-navy-900 dark:bg-white text-white dark:text-navy-900 rounded-full text-xs font-semibold mb-4 hover:bg-navy-800 dark:hover:bg-slate-200 transition-colors"
-                >
-                  <Edit3 className="w-3.5 h-3.5" />Edit Notes
-                </button>
-                {caseData.notes ? (
-                  <div className="bg-card rounded-[14px] shadow-[0_1px_4px_rgba(11,42,91,0.08),0_0_0_1px_rgba(11,42,91,0.06)] dark:shadow-[0_1px_4px_rgba(0,0,0,0.4),0_0_0_1px_rgba(255,255,255,0.06)] p-4 text-[14px] text-card-foreground leading-relaxed whitespace-pre-wrap">
-                    {caseData.notes}
+                {editingNotes ? (
+                  <div>
+                    <textarea
+                      className="w-full px-3.5 py-2.5 border-[1.5px] border-border rounded-[10px] text-[14px] bg-card text-card-foreground outline-none focus:border-navy-700 resize-none min-h-[200px]"
+                      value={notesText}
+                      onChange={e => setNotesText(e.target.value)}
+                      autoFocus
+                      placeholder="Write case notes here…"
+                    />
+                    <div className="flex gap-2 mt-3">
+                      <button
+                        onClick={handleSaveNotes}
+                        disabled={actionLoading === 'notes'}
+                        className="flex items-center gap-1.5 px-4 py-2 bg-navy-900 dark:bg-navy-600 text-white rounded-full text-xs font-semibold hover:bg-navy-800 dark:hover:bg-navy-700 transition-colors disabled:opacity-60"
+                      >
+                        {actionLoading === 'notes' ? 'Saving…' : 'Save Notes'}
+                      </button>
+                      <button
+                        onClick={() => setEditingNotes(false)}
+                        className="px-4 py-2 text-xs font-medium text-muted-foreground hover:text-foreground transition-colors"
+                      >
+                        Cancel
+                      </button>
+                    </div>
                   </div>
                 ) : (
-                  <div className="text-center py-12 text-muted-foreground">
-                    <div className="text-3xl mb-2">📝</div>
-                    <div className="text-sm">No notes yet</div>
-                    <div className="text-xs mt-1">Tap &quot;Edit Notes&quot; to add some</div>
+                  <div>
+                    <button
+                      onClick={startEditNotes}
+                      className="flex items-center gap-1.5 px-3.5 py-2 bg-navy-900 dark:bg-navy-600 text-white rounded-full text-xs font-semibold mb-4 hover:bg-navy-800 dark:hover:bg-navy-700 transition-colors"
+                    >
+                      <Edit3 className="w-3.5 h-3.5" />Edit Notes
+                    </button>
+                    {caseData.notes ? (
+                      <div className="surface-card p-4 text-[14px] text-card-foreground leading-relaxed whitespace-pre-wrap">
+                        {caseData.notes}
+                      </div>
+                    ) : (
+                      <div className="text-center py-12 text-muted-foreground">
+                        <div className="text-3xl mb-2">📝</div>
+                        <div className="text-sm font-medium text-foreground">No notes yet</div>
+                        <div className="text-xs mt-1">Tap &quot;Edit Notes&quot; to add some</div>
+                      </div>
+                    )}
                   </div>
                 )}
               </div>
             )}
-          </div>
-        )}
 
-        {/* ── INFO TAB ── */}
-        {tab === 'info' && (
-          <div className="space-y-3">
-            <InfoRow label="Status" value={caseData.status} />
-            <InfoRow label="Case Number" value={caseData.caseNumber} />
-            <InfoRow label="Court" value={caseData.court} />
-            {caseData.oppositeParty && <InfoRow label="Opposite Party" value={caseData.oppositeParty} />}
-            {caseData.caseType && <InfoRow label="Case Type" value={caseData.caseType} />}
-            {caseData.stage && <InfoRow label="Stage" value={caseData.stage} />}
-            {caseData.cnrNumber && <InfoRow label="CNR Number" value={caseData.cnrNumber} />}
-            {caseData.clientPhone && <InfoRow label="Client Phone" value={caseData.clientPhone} />}
-            {caseData.nextHearingDate && (
-              <InfoRow label="Next Hearing"
-                value={format(parseISO(caseData.nextHearingDate), 'd MMM yyyy')} />
+            {/* ── INFO TAB ── */}
+            {tab === 'info' && (
+              <div className="space-y-2.5">
+                <InfoRow label="Status" value={caseData.status} />
+                <InfoRow label="Case Number" value={caseData.caseNumber} />
+                <InfoRow label="Court" value={caseData.court} />
+                {caseData.oppositeParty && <InfoRow label="Opposite Party" value={caseData.oppositeParty} />}
+                {caseData.caseType && <InfoRow label="Case Type" value={caseData.caseType} />}
+                {caseData.stage && <InfoRow label="Stage" value={caseData.stage} />}
+                {caseData.cnrNumber && <InfoRow label="CNR Number" value={caseData.cnrNumber} />}
+                {caseData.clientPhone && <InfoRow label="Client Phone" value={caseData.clientPhone} />}
+                {caseData.nextHearingDate && (
+                  <InfoRow label="Next Hearing"
+                    value={format(parseISO(caseData.nextHearingDate), 'd MMM yyyy')} />
+                )}
+                <InfoRow label="Owner" value={displayName || user?.displayName || 'You'} />
+                <InfoRow label="Created" value={format(parseISO(caseData.createdAt), 'd MMM yyyy')} />
+              </div>
             )}
-            <InfoRow label="Owner" value={displayName || user?.displayName || 'You'} />
-            <InfoRow label="Created" value={format(parseISO(caseData.createdAt), 'd MMM yyyy')} />
           </div>
-        )}
+        </div>
+
+        {/* Desktop Sidebar */}
+        <aside className="hidden lg:block space-y-4">
+          <div className="surface-card p-4 space-y-2.5">
+            <h3 className="text-xs font-bold uppercase tracking-wider text-muted-foreground">Quick Summary</h3>
+            <div className="flex justify-between text-xs py-1 border-b border-border/60">
+              <span className="text-muted-foreground">Hearings</span>
+              <span className="font-semibold text-foreground">{caseHearings.length}</span>
+            </div>
+            <div className="flex justify-between text-xs py-1 border-b border-border/60">
+              <span className="text-muted-foreground">Next Date</span>
+              <span className="font-semibold text-foreground">
+                {caseData.nextHearingDate ? format(parseISO(caseData.nextHearingDate), 'd MMM yyyy') : 'Not scheduled'}
+              </span>
+            </div>
+            <div className="flex justify-between text-xs py-1">
+              <span className="text-muted-foreground">Created</span>
+              <span className="font-semibold text-foreground">{format(parseISO(caseData.createdAt), 'd MMM yyyy')}</span>
+            </div>
+          </div>
+        </aside>
       </div>
 
       {/* Dialogs */}
@@ -471,7 +501,7 @@ export default function CaseDetailPage() {
 
 function InfoRow({ label, value }: { label: string; value: string }) {
   return (
-    <div className="bg-card rounded-[14px] shadow-[0_1px_4px_rgba(11,42,91,0.08),0_0_0_1px_rgba(11,42,91,0.06)] dark:shadow-[0_1px_4px_rgba(0,0,0,0.4),0_0_0_1px_rgba(255,255,255,0.06)] px-4 py-3 flex justify-between items-center">
+    <div className="surface-card px-4 py-3 flex justify-between items-center">
       <span className="text-xs font-semibold text-muted-foreground">{label}</span>
       <span className="text-sm text-card-foreground font-medium text-right max-w-[60%] break-words">{value}</span>
     </div>

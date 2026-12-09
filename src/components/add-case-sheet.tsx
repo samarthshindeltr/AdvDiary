@@ -54,7 +54,8 @@ export function AddCaseSheet({
   const reset = () => {
     setClientName(''); setCaseNumber(''); setCourt('');
     setClientPhone(''); setCaseType(''); setOppositeParty('');
-    setCnrNumber(''); setStage(''); setNextHearingDate(''); setNotes('');
+    setCnrNumber(''); setStage('');
+    setNextHearingDate(''); setNotes('');
     setErrors({});
   };
 
@@ -110,15 +111,14 @@ export function AddCaseSheet({
 
   return (
     <Sheet open={open} onOpenChange={(v) => { if (!v) reset(); onOpenChange(v); }}>
-      <SheetContent side="bottom" className="rounded-t-[20px] max-h-[92vh] p-0" showCloseButton={false}>
+      <SheetContent side="bottom" className="rounded-t-[20px] max-h-[92vh] p-0 sm:max-w-xl sm:mx-auto" showCloseButton={false}>
         <div className="w-9 h-1 bg-border rounded-full mx-auto mt-3" />
         <SheetHeader className="px-5 pt-4 pb-3 border-b border-border">
           <SheetTitle className="text-[17px] font-bold">New Case</SheetTitle>
-          <SheetDescription>Fill in the required details below</SheetDescription>
+          <SheetDescription>Fill in the case and hearing details below</SheetDescription>
         </SheetHeader>
 
         <div className="overflow-y-auto max-h-[68vh] px-5 py-4 no-scrollbar space-y-4">
-          {/* Required */}
           <Field label="Client Name" required>
             <input
               className={inputCls(errors.clientName)}
@@ -140,25 +140,27 @@ export function AddCaseSheet({
             />
           </Field>
 
-          <Field label="Case Number" required>
-            <input
-              className={inputCls(errors.caseNumber)}
-              maxLength={100}
-              placeholder="e.g. CWP/4521/2024"
-              value={caseNumber}
-              onChange={e => { setCaseNumber(e.target.value); setErrors(p => ({ ...p, caseNumber: false })); }}
-            />
-          </Field>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <Field label="Case Number" required>
+              <input
+                className={inputCls(errors.caseNumber)}
+                maxLength={100}
+                placeholder="e.g. CWP/4521/2024"
+                value={caseNumber}
+                onChange={e => { setCaseNumber(e.target.value); setErrors(p => ({ ...p, caseNumber: false })); }}
+              />
+            </Field>
 
-          <Field label="Court Name" required>
-            <input
-              className={inputCls(errors.court)}
-              maxLength={200}
-              placeholder="e.g. High Court, Bombay"
-              value={court}
-              onChange={e => { setCourt(e.target.value); setErrors(p => ({ ...p, court: false })); }}
-            />
-          </Field>
+            <Field label="Court Name" required>
+              <input
+                className={inputCls(errors.court)}
+                maxLength={200}
+                placeholder="e.g. High Court, Bombay"
+                value={court}
+                onChange={e => { setCourt(e.target.value); setErrors(p => ({ ...p, court: false })); }}
+              />
+            </Field>
+          </div>
 
           <Field label="Opposite Party">
             <input
@@ -170,7 +172,6 @@ export function AddCaseSheet({
             />
           </Field>
 
-          {/* Row: Case Type + Stage */}
           <div className="grid grid-cols-2 gap-3">
             <Field label="Case Type">
               <select className={selectCls} value={caseType} onChange={e => setCaseType(e.target.value)}>
@@ -186,24 +187,26 @@ export function AddCaseSheet({
             </Field>
           </div>
 
-          <Field label="CNR Number">
-            <input
-              className={inputCls()}
-              maxLength={50}
-              placeholder="e.g. MHBM010004521024"
-              value={cnrNumber}
-              onChange={e => setCnrNumber(e.target.value)}
-            />
-          </Field>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <Field label="CNR Number">
+              <input
+                className={inputCls()}
+                maxLength={50}
+                placeholder="e.g. MHBM010004521024"
+                value={cnrNumber}
+                onChange={e => setCnrNumber(e.target.value)}
+              />
+            </Field>
 
-          <Field label="Next Hearing Date">
-            <input
-              type="date"
-              className={inputCls()}
-              value={nextHearingDate}
-              onChange={e => setNextHearingDate(e.target.value)}
-            />
-          </Field>
+            <Field label="Next Hearing Date">
+              <input
+                type="date"
+                className={inputCls()}
+                value={nextHearingDate}
+                onChange={e => setNextHearingDate(e.target.value)}
+              />
+            </Field>
+          </div>
 
           <Field label="Case Notes">
             <textarea
@@ -221,7 +224,7 @@ export function AddCaseSheet({
           <button
             onClick={handleSave}
             disabled={saving}
-            className="w-full py-3.5 bg-navy-900 dark:bg-white text-white dark:text-navy-900 rounded-xl text-[15px] font-semibold hover:bg-navy-800 dark:hover:bg-slate-200 transition-colors disabled:opacity-60"
+            className="w-full py-3.5 bg-navy-900 dark:bg-navy-600 text-white rounded-xl text-[15px] font-semibold hover:bg-navy-800 dark:hover:bg-navy-700 active:scale-[0.99] transition-all disabled:opacity-60"
           >
             {saving ? 'Saving…' : 'Save Case'}
           </button>

@@ -9,6 +9,8 @@ export interface Case {
   oppositeParty?: string;
   cnrNumber?: string;
   stage?: string;
+  fee?: number;
+  feesPaid?: number;
   notes?: string;
   nextHearingDate?: string | null;
   ownerId: string;
@@ -23,7 +25,6 @@ export interface Hearing {
   id: string;
   caseId: string;
   date: string;
-  time?: string;
   notes?: string;
   result?: string;
   completed: boolean;

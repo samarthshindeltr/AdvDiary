@@ -1,13 +1,22 @@
 "use client";
 import { useState, useMemo } from 'react';
-import { format } from 'date-fns';
+import { useRouter } from 'next/navigation';
+import { format, parseISO } from 'date-fns';
 import { useStore } from '@/lib/store';
-import { CaseCard } from '@/components/case-card';
+import { CaseCard, getCardType } from '@/components/case-card';
 import { AddCaseSheet } from '@/components/add-case-sheet';
-import { Plus, Search } from 'lucide-react';
+import {
+  Plus, Search, Phone, MessageCircle, ChevronRight,
+} from 'lucide-react';
+
+function toWhatsAppDigits(phone: string): string {
+  const digits = phone.replace(/[^0-9]/g, '');
+  return digits.length === 10 ? `91${digits}` : digits;
+}
 
 export default function CasesPage() {
   const { cases } = useStore();
+  const router = useRouter();
   const [search, setSearch] = useState('');
   const [filter, setFilter] = useState<'all' | 'active' | 'closed'>('all');
   const [addOpen, setAddOpen] = useState(false);
@@ -51,44 +60,194 @@ export default function CasesPage() {
 
   return (
     <div className="page-enter">
-      <div className="px-4 pt-5 pb-3">
-        <h1 className="text-xl font-bold text-foreground">Cases</h1>
-        <p className="text-[13px] text-muted-foreground mt-0.5">{cases.length} total cases</p>
+      {/* Header (sticky on desktop so New Case stays accessible while scrolling) */}
+      <div className="px-4 pt-5 pb-4 lg:sticky lg:top-3 lg:z-30 lg:mb-5 lg:rounded-2xl lg:border lg:border-border lg:bg-card/90 lg:px-5 lg:py-3.5 lg:shadow-sm lg:backdrop-blur-md flex items-center justify-between gap-4">
+        <div>
+          <h1 className="text-xl sm:text-2xl font-bold text-foreground tracking-tight">Case Register</h1>
+          <p className="text-[13px] text-muted-foreground mt-0.5">{cases.length} total client cases</p>
+        </div>
+        <button
+          onClick={() => setAddOpen(true)}
+          className="hidden lg:inline-flex items-center gap-2 rounded-xl bg-navy-900 dark:bg-navy-600 px-4 py-2.5 text-xs font-semibold text-white shadow-sm transition-all hover:bg-navy-800 dark:hover:bg-navy-700 active:scale-[0.98]"
+        >
+          <Plus className="size-4" strokeWidth={2.5} />
+          New Case
+        </button>
       </div>
 
-      {/* Search */}
-      <div className="px-4 mb-3">
-        <div className="relative">
-          <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-muted-foreground" />
-          <input className="w-full pl-9 pr-3 py-2.5 bg-card border border-border rounded-xl text-sm placeholder:text-muted-foreground outline-none focus:border-navy-700 transition-colors" placeholder="Search name, phone, case no., opposite party, CNR…" value={search} onChange={e => setSearch(e.target.value)} />
+      {/* Search & Filters */}
+      <div className="px-4 lg:px-0 mb-4">
+        <div className="surface-card p-3 flex flex-col gap-3 md:flex-row md:items-center md:justify-between">
+          <div className="relative flex-1">
+            <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-muted-foreground" />
+            <input
+              className="w-full pl-9 pr-3 py-2 bg-background border border-border rounded-xl text-sm placeholder:text-muted-foreground outline-none focus:border-navy-700 transition-colors"
+              placeholder="Search name, phone, case no., opposite party, CNR…"
+              value={search}
+              onChange={e => setSearch(e.target.value)}
+            />
+          </div>
+
+          <div className="flex gap-1.5">
+            {tabs.map(t => (
+              <button
+                key={t.key}
+                onClick={() => setFilter(t.key)}
+                className={`min-h-9 px-3 rounded-lg text-xs font-semibold whitespace-nowrap transition-colors ${
+                  filter === t.key
+                    ? 'bg-navy-900 text-white dark:bg-navy-600 dark:text-white'
+                    : 'bg-muted text-muted-foreground hover:bg-border'
+                }`}
+              >
+                {t.label} ({t.count})
+              </button>
+            ))}
+          </div>
         </div>
       </div>
 
-      {/* Filter Tabs */}
-      <div className="flex gap-2 px-4 mb-4">
-        {tabs.map(t => (
-          <button key={t.key} onClick={() => setFilter(t.key)}
-            className={`min-h-10 px-3 rounded-full text-xs font-semibold whitespace-nowrap transition-colors ${filter === t.key ? 'bg-navy-900 text-white dark:bg-white dark:text-navy-900' : 'bg-muted text-muted-foreground hover:bg-border'}`}>
-            {t.label} ({t.count})
-          </button>
-        ))}
-      </div>
+      {/* Desktop Case Table */}
+      <div className="hidden md:block px-4 lg:px-0 pb-6">
+        {filtered.length > 0 ? (
+          <div className="surface-card overflow-hidden">
+            <div className="overflow-x-auto">
+              <table className="w-full border-collapse text-left">
+                <thead>
+                  <tr className="border-b border-border bg-muted/50 text-[11px] font-bold uppercase tracking-wider text-muted-foreground">
+                    <th className="py-3.5 pl-4 pr-3">Client</th>
+                    <th className="px-3 py-3.5">Case &amp; Court</th>
+                    <th className="hidden lg:table-cell px-3 py-3.5">Type / Stage</th>
+                    <th className="px-3 py-3.5">Next Hearing</th>
+                    <th className="px-3 py-3.5">Status</th>
+                    <th className="py-3.5 pl-3 pr-4 text-right">Actions</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-border text-sm">
+                  {filtered.map(c => {
+                    const cardType = getCardType(c);
+                    const nextDateLabel = c.nextHearingDate
+                      ? (() => {
+                          try {
+                            return format(parseISO(c.nextHearingDate), 'd MMM yyyy');
+                          } catch {
+                            return c.nextHearingDate;
+                          }
+                        })()
+                      : 'Not scheduled';
 
-      {/* Case List */}
-      <div className="motion-stagger px-4 pb-4">
-        {filtered.length > 0 ? filtered.map(c => <CaseCard key={c.id} caseData={c} showActions={false} />) : (
-          <div className="text-center py-16 text-muted-foreground">
+                    return (
+                      <tr
+                        key={c.id}
+                        onClick={() => router.push(`/case/?id=${encodeURIComponent(c.id)}`)}
+                        className="table-row-interactive cursor-pointer hover:bg-muted/45"
+                      >
+                        <td className="py-3.5 pl-4 pr-3 align-middle">
+                          <div className="font-semibold text-foreground">{c.clientName}</div>
+                          {c.oppositeParty && (
+                            <div className="text-xs text-muted-foreground truncate max-w-[200px]">vs. {c.oppositeParty}</div>
+                          )}
+                        </td>
+                        <td className="px-3 py-3.5 align-middle">
+                          <div className="font-medium text-foreground">{c.caseNumber}</div>
+                          <div className="text-xs text-muted-foreground truncate max-w-[220px]">{c.court}</div>
+                        </td>
+                        <td className="hidden lg:table-cell px-3 py-3.5 align-middle">
+                          <div className="flex flex-wrap gap-1">
+                            {c.caseType && (
+                              <span className="rounded-md bg-muted px-2 py-0.5 text-[11px] font-medium text-foreground">
+                                {c.caseType}
+                              </span>
+                            )}
+                            {c.stage && (
+                              <span className="rounded-md border border-border px-2 py-0.5 text-[11px] text-muted-foreground">
+                                {c.stage}
+                              </span>
+                            )}
+                            {!c.caseType && !c.stage && (
+                              <span className="text-xs text-muted-foreground">—</span>
+                            )}
+                          </div>
+                        </td>
+                        <td className="px-3 py-3.5 align-middle whitespace-nowrap">
+                          <div className={`text-xs font-semibold ${
+                            cardType === 'overdue'
+                              ? 'text-red-status'
+                              : cardType === 'today'
+                                ? 'text-amber-600 dark:text-amber-400'
+                                : 'text-foreground'
+                          }`}>
+                            {nextDateLabel}
+                          </div>
+                        </td>
+                        <td className="px-3 py-3.5 align-middle">
+                          <span className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[11px] font-semibold ${
+                            c.status === 'Closed'
+                              ? 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
+                              : 'bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300'
+                          }`}>
+                            <span className="size-1.5 rounded-full bg-current" />
+                            {c.status}
+                          </span>
+                        </td>
+                        <td className="py-3.5 pl-3 pr-4 align-middle text-right">
+                          <div className="inline-flex items-center gap-1" onClick={e => e.stopPropagation()}>
+                            {c.clientPhone && (
+                              <>
+                                <a
+                                  href={`tel:${c.clientPhone}`}
+                                  title={`Call ${c.clientName}`}
+                                  className="inline-flex size-8 items-center justify-center rounded-lg border border-border text-muted-foreground transition-colors hover:border-green-status hover:text-green-status"
+                                >
+                                  <Phone className="size-3.5" />
+                                </a>
+                                <a
+                                  href={`https://wa.me/${toWhatsAppDigits(c.clientPhone)}`}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  title={`WhatsApp ${c.clientName}`}
+                                  className="inline-flex size-8 items-center justify-center rounded-lg border border-border text-muted-foreground transition-colors hover:border-[#25D366] hover:text-[#25D366]"
+                                >
+                                  <MessageCircle className="size-3.5" />
+                                </a>
+                              </>
+                            )}
+                            <button
+                              type="button"
+                              onClick={() => router.push(`/case/?id=${encodeURIComponent(c.id)}`)}
+                              title="Open case"
+                              className="inline-flex size-8 items-center justify-center rounded-lg border border-border text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+                            >
+                              <ChevronRight className="size-4" />
+                            </button>
+                          </div>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        ) : (
+          <div className="surface-card text-center py-16 text-muted-foreground">
             <div className="text-4xl mb-3">🔍</div>
-            <div className="text-sm font-medium">No cases found</div>
-            <div className="text-xs mt-1">{search ? 'Try a different search' : 'Tap + to add your first case'}</div>
+            <div className="text-sm font-medium text-foreground">No cases found</div>
+            <div className="text-xs mt-1">{search ? 'Try a different search or filter' : 'Click "New Case" to add your first case'}</div>
           </div>
         )}
       </div>
 
-      {/* FAB */}
-      <button onClick={() => setAddOpen(true)} aria-label="Add case" className="app-fab fab-enter fixed w-[52px] h-[52px] bg-gold-500 rounded-2xl flex items-center justify-center shadow-[0_4px_16px_rgba(217,119,6,0.4)] transition-transform z-30">
-        <Plus className="w-6 h-6 text-white" strokeWidth={2.5} />
-      </button>
+      {/* Mobile Case List */}
+      <div className="md:hidden motion-stagger space-y-2.5 px-4 pb-6">
+        {filtered.length > 0 ? filtered.map(c => <CaseCard key={c.id} caseData={c} showActions={false} />) : (
+          <div className="surface-card text-center py-16 text-muted-foreground">
+            <div className="text-4xl mb-3">🔍</div>
+            <div className="text-sm font-medium text-foreground">No cases found</div>
+            <div className="text-xs mt-1">{search ? 'Try a different search or filter' : 'Tap + to add your first case'}</div>
+          </div>
+        )}
+      </div>
+
       <AddCaseSheet open={addOpen} onOpenChange={setAddOpen} />
     </div>
   );

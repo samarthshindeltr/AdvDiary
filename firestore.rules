@@ -39,6 +39,12 @@ service cloud.firestore {
         || (data[field] is string && data[field].matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$'));
     }
 
+    function validFeeOrNull(data, field) {
+      return !(field in data)
+        || data[field] == null
+        || ((data[field] is int || data[field] is float) && data[field] >= 0 && data[field] <= 1000000000);
+    }
+
     function validDeletedAt(data) {
       return !('deletedAt' in data)
         || data.deletedAt == null
@@ -94,7 +100,8 @@ service cloud.firestore {
           && hasOnlyFields(request.resource.data, [
             'clientName', 'caseNumber', 'court', 'status', 'nextHearingDate',
             'ownerId', 'members', 'memberIds', 'createdAt', 'updatedAt', 'deletedAt',
-            'clientPhone', 'caseType', 'oppositeParty', 'cnrNumber', 'stage', 'notes'
+            'clientPhone', 'caseType', 'oppositeParty', 'cnrNumber', 'stage', 'notes',
+            'fee', 'feesPaid'
           ])
           // Required fields — type and length validation
           && validStr(request.resource.data.clientName, 200)
@@ -116,6 +123,8 @@ service cloud.firestore {
           && validOptStr(request.resource.data, 'cnrNumber', 50)
           && validOptStr(request.resource.data, 'stage', 100)
           && validOptStr(request.resource.data, 'notes', 5000)
+          && validFeeOrNull(request.resource.data, 'fee')
+          && validFeeOrNull(request.resource.data, 'feesPaid')
           && validDateOrNull(request.resource.data, 'nextHearingDate');
 
         // Update a case — owner can change anything except ownership
@@ -123,14 +132,15 @@ service cloud.firestore {
           && hasOnlyFields(request.resource.data, [
             'clientName', 'caseNumber', 'court', 'status', 'nextHearingDate',
             'ownerId', 'members', 'memberIds', 'createdAt', 'updatedAt', 'deletedAt',
-            'clientPhone', 'caseType', 'oppositeParty', 'cnrNumber', 'stage', 'notes'
+            'clientPhone', 'caseType', 'oppositeParty', 'cnrNumber', 'stage', 'notes',
+            'fee', 'feesPaid'
           ])
           && !request.resource.data.diff(resource.data)
               .affectedKeys().hasAny(['ownerId', 'members', 'memberIds', 'createdAt'])
           && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
             'clientName', 'caseNumber', 'court', 'status', 'nextHearingDate',
             'updatedAt', 'deletedAt', 'clientPhone', 'caseType', 'oppositeParty',
-            'cnrNumber', 'stage', 'notes'
+            'cnrNumber', 'stage', 'notes', 'fee', 'feesPaid'
           ])
           && request.resource.data.updatedAt == request.time
           // Validate required fields remain valid on update too
@@ -144,6 +154,8 @@ service cloud.firestore {
             && validOptStr(request.resource.data, 'cnrNumber', 50)
             && validOptStr(request.resource.data, 'stage', 100)
             && validOptStr(request.resource.data, 'notes', 5000)
+            && validFeeOrNull(request.resource.data, 'fee')
+            && validFeeOrNull(request.resource.data, 'feesPaid')
             && validDateOrNull(request.resource.data, 'nextHearingDate')
             && validDeletedAt(request.resource.data);
 

@@ -1,10 +1,9 @@
 "use client";
 import { useAuth } from "@/lib/auth";
-import { LoginScreen } from "@/components/login-screen";
 import type { ReactNode } from "react";
 
 export function AuthGate({ children }: { children: ReactNode }) {
-  const { user, loading } = useAuth();
+  const { loading } = useAuth();
 
   if (loading) {
     return (
@@ -17,10 +16,6 @@ export function AuthGate({ children }: { children: ReactNode }) {
         </div>
       </div>
     );
-  }
-
-  if (!user) {
-    return <LoginScreen />;
   }
 
   return <>{children}</>;

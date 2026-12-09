@@ -11,6 +11,12 @@ import {
 import { db } from '@/lib/firebase';
 import { useAuth } from '@/lib/auth';
 import { toast } from '@/components/ui/toast';
+import {
+  createSampleGuestData,
+  GUEST_CASES_KEY,
+  GUEST_HEARINGS_KEY,
+  GUEST_INIT_KEY,
+} from './guest-seed';
 import type { Case, Hearing } from './types';
 
 // ── helpers ──────────────────────────────────────────────────────────────────
@@ -43,6 +49,8 @@ function docToCase(id: string, data: Record<string, unknown>): Case {
     oppositeParty: data.oppositeParty as string | undefined,
     cnrNumber: data.cnrNumber as string | undefined,
     stage: data.stage as string | undefined,
+    fee: typeof data.fee === 'number' && Number.isFinite(data.fee) ? data.fee : undefined,
+    feesPaid: typeof data.feesPaid === 'number' && Number.isFinite(data.feesPaid) ? data.feesPaid : undefined,
     notes: data.notes as string | undefined,
     nextHearingDate: (data.nextHearingDate as string | null) ?? null,
     ownerId: (data.ownerId as string) || '',
@@ -60,13 +68,53 @@ function docToHearing(id: string, data: Record<string, unknown>): Hearing {
     id,
     caseId: (data.caseId as string) || '',
     date: (data.date as string) || '',
-    time: data.time as string | undefined,
     notes: data.notes as string | undefined,
     result: data.result as string | undefined,
     completed: Boolean(data.completed),
     createdAt: toISO(data.createdAt),
     updatedAt: toISO(data.updatedAt),
   };
+}
+
+function loadGuestStore(): { cases: Case[]; hearings: Hearing[] } {
+  try {
+    const initialized = localStorage.getItem(GUEST_INIT_KEY);
+    if (!initialized) {
+      const sample = createSampleGuestData();
+      localStorage.setItem(GUEST_CASES_KEY, JSON.stringify(sample.cases));
+      localStorage.setItem(GUEST_HEARINGS_KEY, JSON.stringify(sample.hearings));
+      localStorage.setItem(GUEST_INIT_KEY, '1');
+      return sample;
+    }
+    const rawCases = localStorage.getItem(GUEST_CASES_KEY);
+    const rawHearings = localStorage.getItem(GUEST_HEARINGS_KEY);
+    const parsedCases = rawCases ? (JSON.parse(rawCases) as Case[]) : [];
+    const parsedHearings = rawHearings ? (JSON.parse(rawHearings) as Hearing[]) : [];
+    return {
+      cases: Array.isArray(parsedCases) ? parsedCases : [],
+      hearings: Array.isArray(parsedHearings) ? parsedHearings : [],
+    };
+  } catch {
+    return createSampleGuestData();
+  }
+}
+
+function saveGuestCases(next: Case[]) {
+  try {
+    localStorage.setItem(GUEST_CASES_KEY, JSON.stringify(next));
+    localStorage.setItem(GUEST_INIT_KEY, '1');
+  } catch {
+    // Ignore storage quota errors in restricted browsing contexts
+  }
+}
+
+function saveGuestHearings(next: Hearing[]) {
+  try {
+    localStorage.setItem(GUEST_HEARINGS_KEY, JSON.stringify(next));
+    localStorage.setItem(GUEST_INIT_KEY, '1');
+  } catch {
+    // Ignore storage quota errors in restricted browsing contexts
+  }
 }
 
 // ── Firestore paths ───────────────────────────────────────────────────────────
@@ -82,6 +130,8 @@ interface StoreCtx {
   cases: Case[];
   hearings: Hearing[];
   loaded: boolean;
+  isGuestMode: boolean;
+  resetGuestSampleData: () => void;
   addCase: (d: Partial<Case>) => Promise<Case>;
   ensureInitialHearing: (caseId: string, date: string) => Promise<void>;
   updateCase: (id: string, d: Partial<Case>) => Promise<void>;
@@ -102,9 +152,17 @@ export function DataProvider({ children }: { children: ReactNode }) {
   const [hearings, setHearings] = useState<Hearing[]>([]);
   const [loaded, setLoaded] = useState(false);
 
-  // Subscribe to all cases for this user.
+  // Subscribe to Firestore when signed in, or load local Guest workspace when signed out.
   useEffect(() => {
-    if (!user) return;
+    if (!user) {
+      const timer = window.setTimeout(() => {
+        const guestData = loadGuestStore();
+        setCases(guestData.cases);
+        setHearings(guestData.hearings);
+        setLoaded(true);
+      }, 0);
+      return () => window.clearTimeout(timer);
+    }
 
     const uid = user.uid;
     const hearingUnsubs = new Map<string, Unsubscribe>();
@@ -159,22 +217,81 @@ export function DataProvider({ children }: { children: ReactNode }) {
     };
   }, [user]);
 
+  const resetGuestSampleData = useCallback(() => {
+    if (user) return;
+    const sample = createSampleGuestData();
+    saveGuestCases(sample.cases);
+    saveGuestHearings(sample.hearings);
+    setCases(sample.cases);
+    setHearings(sample.hearings);
+    toast.add({ type: 'success', title: 'Sample data restored' });
+  }, [user]);
+
   // ── Helpers for next hearing date calculation ─────────────────────────────
-  const recalcNextHearing = useCallback(async (uid: string, caseId: string, currentHearings: Hearing[]) => {
-    const upcoming = currentHearings
+  const computeNextDate = (caseId: string, list: Hearing[]): string | null => {
+    const upcoming = list
       .filter(h => h.caseId === caseId && !h.completed)
       .sort((a, b) => a.date.localeCompare(b.date));
-    const nextDate = upcoming[0]?.date || null;
+    return upcoming[0]?.date || null;
+  };
+
+  const recalcNextHearing = useCallback(async (uid: string, caseId: string, currentHearings: Hearing[]) => {
+    const nextDate = computeNextDate(caseId, currentHearings);
     await updateDoc(caseDoc(uid, caseId), { nextHearingDate: nextDate, updatedAt: serverTimestamp() });
   }, []);
 
   // ── CASE CRUD ─────────────────────────────────────────────────────────────
   const addCase = useCallback(async (d: Partial<Case>): Promise<Case> => {
-    if (!user) throw new Error('Not authenticated');
     const id = genId();
-    const uid = user.uid;
     const isoNow = nowISO();
-    // Firestore payload — uses serverTimestamp() for accurate server time
+    const returned: Case = {
+      id,
+      clientName: d.clientName || '',
+      caseNumber: d.caseNumber || '',
+      court: d.court || '',
+      status: d.status || 'Active',
+      clientPhone: d.clientPhone,
+      caseType: d.caseType,
+      oppositeParty: d.oppositeParty,
+      cnrNumber: d.cnrNumber,
+      stage: d.stage,
+      fee: d.fee,
+      feesPaid: d.feesPaid,
+      notes: d.notes,
+      nextHearingDate: d.nextHearingDate || null,
+      ownerId: user ? user.uid : 'guest',
+      members: {},
+      memberIds: [],
+      createdAt: isoNow,
+      updatedAt: isoNow,
+      deletedAt: null,
+    };
+
+    if (!user) {
+      setCases(prev => {
+        const next = [returned, ...prev];
+        saveGuestCases(next);
+        return next;
+      });
+      if (d.nextHearingDate) {
+        const initialHearing: Hearing = {
+          id: `initial-${d.nextHearingDate}`,
+          caseId: id,
+          date: d.nextHearingDate,
+          completed: false,
+          createdAt: isoNow,
+          updatedAt: isoNow,
+        };
+        setHearings(prev => {
+          const next = [...prev, initialHearing];
+          saveGuestHearings(next);
+          return next;
+        });
+      }
+      return returned;
+    }
+
+    const uid = user.uid;
     const firestoreData: Record<string, unknown> = {
       clientName: d.clientName || '',
       caseNumber: d.caseNumber || '',
@@ -193,6 +310,8 @@ export function DataProvider({ children }: { children: ReactNode }) {
     if (d.oppositeParty)  firestoreData.oppositeParty  = d.oppositeParty;
     if (d.cnrNumber)      firestoreData.cnrNumber      = d.cnrNumber;
     if (d.stage)          firestoreData.stage          = d.stage;
+    if (typeof d.fee === 'number' && Number.isFinite(d.fee)) firestoreData.fee = d.fee;
+    if (typeof d.feesPaid === 'number' && Number.isFinite(d.feesPaid)) firestoreData.feesPaid = d.feesPaid;
     if (d.notes)          firestoreData.notes          = d.notes;
 
     const batch = writeBatch(db);
@@ -208,35 +327,27 @@ export function DataProvider({ children }: { children: ReactNode }) {
       });
     }
     await batch.commit();
-
-    // Return optimistic Case object with ISO dates for immediate UI use
-    const returned: Case = {
-      id,
-      clientName: d.clientName || '',
-      caseNumber: d.caseNumber || '',
-      court: d.court || '',
-      status: d.status || 'Active',
-      clientPhone: d.clientPhone,
-      caseType: d.caseType,
-      oppositeParty: d.oppositeParty,
-      cnrNumber: d.cnrNumber,
-      stage: d.stage,
-      notes: d.notes,
-      nextHearingDate: d.nextHearingDate || null,
-      ownerId: uid,
-      members: {},
-      memberIds: [],
-      createdAt: isoNow,
-      updatedAt: isoNow,
-      deletedAt: null,
-    };
     return returned;
   }, [user]);
 
   const ensureInitialHearing = useCallback(async (caseId: string, date: string): Promise<void> => {
-    if (!user) throw new Error('Not authenticated');
+    const initialId = `initial-${date}`;
+    if (!user) {
+      const isoNow = nowISO();
+      setHearings(prev => {
+        if (prev.some(h => h.caseId === caseId && (h.id === initialId || h.date === date))) return prev;
+        const next: Hearing[] = [
+          ...prev,
+          { id: initialId, caseId, date, completed: false, createdAt: isoNow, updatedAt: isoNow },
+        ];
+        saveGuestHearings(next);
+        return next;
+      });
+      return;
+    }
+
     const uid = user.uid;
-    const initialHearingRef = hearingDoc(uid, caseId, `initial-${date}`);
+    const initialHearingRef = hearingDoc(uid, caseId, initialId);
     await runTransaction(db, async (transaction) => {
       const existing = await transaction.get(initialHearingRef);
       if (existing.exists()) return;
@@ -251,16 +362,29 @@ export function DataProvider({ children }: { children: ReactNode }) {
   }, [user]);
 
   const updateCase = useCallback(async (id: string, d: Partial<Case>): Promise<void> => {
-    if (!user) throw new Error('Not authenticated');
+    if (!user) {
+      const isoNow = nowISO();
+      const next = cases.map(c => c.id === id
+        ? { ...c, ...d, id: c.id, ownerId: c.ownerId, createdAt: c.createdAt, updatedAt: isoNow }
+        : c);
+      if (next.every(c => c.id !== id)) throw new Error('This case could not be found. Refresh the page and try again.');
+      try {
+        localStorage.setItem(GUEST_CASES_KEY, JSON.stringify(next));
+        localStorage.setItem(GUEST_INIT_KEY, '1');
+      } catch {
+        throw new Error('Your browser blocked local storage, so these fees could not be saved. Allow site storage and try again.');
+      }
+      setCases(next);
+      return;
+    }
+
     const uid = user.uid;
     const updates: Record<string, unknown> = { ...d, updatedAt: serverTimestamp() };
-    // Never let client overwrite these
     delete updates.id;
     delete updates.ownerId;
     delete updates.members;
     delete updates.memberIds;
     delete updates.createdAt;
-    // Remove undefined values
     const cleanUpdates = Object.fromEntries(
       Object.entries(updates).map(([key, value]) => [
         key,
@@ -268,10 +392,24 @@ export function DataProvider({ children }: { children: ReactNode }) {
       ])
     );
     await updateDoc(caseDoc(uid, id), cleanUpdates);
-  }, [user]);
+  }, [user, cases]);
 
   const deleteCase = useCallback(async (id: string): Promise<void> => {
-    if (!user) throw new Error('Not authenticated');
+    if (!user) {
+      const isoNow = nowISO();
+      setCases(prev => {
+        const next = prev.map(c => (c.id === id ? { ...c, deletedAt: isoNow, updatedAt: isoNow } : c));
+        saveGuestCases(next);
+        return next;
+      });
+      setHearings(prev => {
+        const next = prev.filter(h => h.caseId !== id);
+        saveGuestHearings(next);
+        return next;
+      });
+      return;
+    }
+
     await updateDoc(caseDoc(user.uid, id), { deletedAt: nowISO(), updatedAt: serverTimestamp() });
   }, [user]);
 
@@ -286,10 +424,36 @@ export function DataProvider({ children }: { children: ReactNode }) {
   const addHearing = useCallback(async (
     d: Partial<Hearing> & { caseId: string; date: string }
   ): Promise<Hearing> => {
-    if (!user) throw new Error('Not authenticated');
     const id = genId();
-    const uid = user.uid;
     const isoNow = nowISO();
+    const returnedHearing: Hearing = {
+      id,
+      caseId: d.caseId,
+      date: d.date,
+      notes: d.notes,
+      result: d.result,
+      completed: false,
+      createdAt: isoNow,
+      updatedAt: isoNow,
+    };
+
+    if (!user) {
+      const merged = [...hearings.filter(h => h.caseId === d.caseId), returnedHearing];
+      const nextDate = computeNextDate(d.caseId, merged);
+      setHearings(prev => {
+        const next = [...prev, returnedHearing];
+        saveGuestHearings(next);
+        return next;
+      });
+      setCases(prev => {
+        const next = prev.map(c => (c.id === d.caseId ? { ...c, nextHearingDate: nextDate, updatedAt: isoNow } : c));
+        saveGuestCases(next);
+        return next;
+      });
+      return returnedHearing;
+    }
+
+    const uid = user.uid;
     const firestoreHearing: Record<string, unknown> = {
       caseId: d.caseId,
       date: d.date,
@@ -297,24 +461,11 @@ export function DataProvider({ children }: { children: ReactNode }) {
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
     };
-    if (d.time)   firestoreHearing.time   = d.time;
     if (d.notes)  firestoreHearing.notes  = d.notes;
     if (d.result) firestoreHearing.result = d.result;
 
     await setDoc(hearingDoc(uid, d.caseId, id), firestoreHearing);
 
-    const returnedHearing: Hearing = {
-      id,
-      caseId: d.caseId,
-      date: d.date,
-      time: d.time,
-      notes: d.notes,
-      result: d.result,
-      completed: false,
-      createdAt: isoNow,
-      updatedAt: isoNow,
-    };
-    // Recalc nextHearingDate on the parent case
     const current = hearings.filter(h => h.caseId === d.caseId);
     const merged = [...current, returnedHearing];
     await recalcNextHearing(uid, d.caseId, merged);
@@ -322,9 +473,26 @@ export function DataProvider({ children }: { children: ReactNode }) {
   }, [user, hearings, recalcNextHearing]);
 
   const updateHearing = useCallback(async (id: string, d: Partial<Hearing>): Promise<void> => {
-    if (!user) throw new Error('Not authenticated');
     const hearing = hearings.find(h => h.id === id);
     if (!hearing) throw new Error('Hearing not found');
+
+    if (!user) {
+      const isoNow = nowISO();
+      const updatedHearing = { ...hearing, ...d, id, caseId: hearing.caseId, updatedAt: isoNow };
+      const nextHearings = hearings.map(h => (h.id === id ? updatedHearing : h));
+      saveGuestHearings(nextHearings);
+      setHearings(nextHearings);
+      if (d.completed !== undefined || d.date !== undefined) {
+        const nextDate = computeNextDate(hearing.caseId, nextHearings);
+        setCases(prev => {
+          const next = prev.map(c => (c.id === hearing.caseId ? { ...c, nextHearingDate: nextDate, updatedAt: isoNow } : c));
+          saveGuestCases(next);
+          return next;
+        });
+      }
+      return;
+    }
+
     const uid = user.uid;
     const updates: Record<string, unknown> = { ...d, updatedAt: serverTimestamp() };
     delete updates.id;
@@ -348,7 +516,20 @@ export function DataProvider({ children }: { children: ReactNode }) {
   }, [user, hearings, recalcNextHearing]);
 
   const deleteHearing = useCallback(async (caseId: string, id: string): Promise<void> => {
-    if (!user) throw new Error('Not authenticated');
+    if (!user) {
+      const isoNow = nowISO();
+      const remaining = hearings.filter(h => !(h.caseId === caseId && h.id === id));
+      saveGuestHearings(remaining);
+      setHearings(remaining);
+      const nextDate = computeNextDate(caseId, remaining);
+      setCases(prev => {
+        const next = prev.map(c => (c.id === caseId ? { ...c, nextHearingDate: nextDate, updatedAt: isoNow } : c));
+        saveGuestCases(next);
+        return next;
+      });
+      return;
+    }
+
     const uid = user.uid;
     await deleteDoc(hearingDoc(uid, caseId, id));
     const remaining = hearings.filter(h => h.caseId === caseId && h.id !== id);
@@ -373,6 +554,8 @@ export function DataProvider({ children }: { children: ReactNode }) {
       cases: cases.filter(c => !c.deletedAt),
       hearings,
       loaded,
+      isGuestMode: !user,
+      resetGuestSampleData,
       addCase, ensureInitialHearing, updateCase, deleteCase, getCase, getCaseHearings,
       addHearing, updateHearing, deleteHearing,
     }}>

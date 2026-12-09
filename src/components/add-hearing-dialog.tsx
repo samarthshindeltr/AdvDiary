@@ -34,7 +34,6 @@ function HearingForm({
   const isEdit = Boolean(existingHearing);
 
   const [date, setDate] = useState(existingHearing?.date || format(new Date(), 'yyyy-MM-dd'));
-  const [time, setTime] = useState(existingHearing?.time || '10:00 AM');
   const [notes, setNotes] = useState(existingHearing?.notes || '');
   const [result, setResult] = useState(existingHearing?.result || '');
   const [errors, setErrors] = useState<Record<string, boolean>>({});
@@ -42,12 +41,11 @@ function HearingForm({
   const [validationMessage, setValidationMessage] = useState('');
 
   const inputCls = (err?: boolean) =>
-    `w-full px-3.5 py-2.5 border-[1.5px] rounded-[10px] text-[14px] bg-card text-card-foreground outline-none transition-colors placeholder:text-muted-foreground focus:border-navy-700 ${err ? 'border-red-status' : 'border-border'}`;
+    `w-full px-3.5 py-2.5 border-[1.5px] rounded-[10px] text-[14px] bg-card text-card-foreground outline-none transition-colors placeholder:text-muted-foreground focus:border-navy-700 dark:focus:border-ring ${err ? 'border-red-status' : 'border-border'}`;
 
   const handleSave = async () => {
     const nextErrors: Record<string, boolean> = {};
     if (!date) nextErrors.date = true;
-    if (time.length > 20) nextErrors.time = true;
     if (notes.trim().length > 2000) nextErrors.notes = true;
     if (result.trim().length > 500) nextErrors.result = true;
     setErrors(nextErrors);
@@ -61,7 +59,6 @@ function HearingForm({
       if (isEdit && existingHearing) {
         await updateHearing(existingHearing.id, {
           date,
-          time: time || undefined,
           notes: notes.trim() || undefined,
           result: result.trim() || undefined,
         });
@@ -70,7 +67,6 @@ function HearingForm({
         await addHearing({
           caseId,
           date,
-          time: time || undefined,
           notes: notes.trim() || undefined,
           result: result.trim() || undefined,
         });
@@ -90,7 +86,7 @@ function HearingForm({
 
   return (
     <Dialog open onOpenChange={onOpenChange}>
-      <DialogContent className="max-w-[340px]">
+      <DialogContent className="max-w-[360px] bg-card text-card-foreground border border-border">
         <DialogHeader>
           <DialogTitle>{isEdit ? 'Edit Hearing' : 'Add Hearing'}</DialogTitle>
           <DialogDescription>
@@ -108,17 +104,6 @@ function HearingForm({
               className={inputCls(errors.date)}
               value={date}
               onChange={e => { setDate(e.target.value); setErrors(p => ({ ...p, date: false })); }}
-            />
-          </div>
-
-          <div>
-            <label className="text-xs font-semibold text-muted-foreground mb-1.5 block">Time</label>
-            <input
-              className={inputCls(errors.time)}
-              placeholder="e.g. 10:00 AM"
-              maxLength={20}
-              value={time}
-              onChange={e => setTime(e.target.value)}
             />
           </div>
 
@@ -150,7 +135,7 @@ function HearingForm({
         <button
           onClick={handleSave}
           disabled={saving}
-          className="w-full py-3 mt-2 bg-navy-900 dark:bg-white text-white dark:text-navy-900 rounded-xl text-[15px] font-semibold hover:bg-navy-800 dark:hover:bg-slate-200 transition-colors disabled:opacity-60"
+          className="w-full py-3 mt-2 bg-navy-900 dark:bg-navy-600 text-white rounded-xl text-[15px] font-semibold hover:bg-navy-800 dark:hover:bg-navy-700 active:scale-[0.98] transition-all disabled:opacity-60"
         >
           {saving ? 'Saving…' : isEdit ? 'Save Changes' : 'Add Hearing'}
         </button>

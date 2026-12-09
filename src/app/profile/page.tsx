@@ -1,31 +1,17 @@
 "use client";
 import Image from 'next/image';
-import { useState, useEffect, useRef, useSyncExternalStore } from 'react';
+import Link from 'next/link';
+import { useState, useEffect, useRef } from 'react';
 import { useStore } from '@/lib/store';
 import { useAuth } from '@/lib/auth';
-import { User, Moon, Sun, LogOut, ShieldCheck, Pencil, Check, X, Camera, Trash2 } from 'lucide-react';
+import { useTheme } from '@/components/theme-watcher';
+import { User, Moon, Sun, LogOut, LogIn, ShieldCheck, Pencil, Check, X, Camera, Trash2, RotateCcw, ArrowLeft } from 'lucide-react';
 import { toast } from '@/components/ui/toast';
 
-const THEME_CHANGE_EVENT = 'advdiary-theme-change';
-
-function getThemeSnapshot() {
-  const stored = localStorage.getItem('advdiary-theme');
-  return stored === 'dark' || (!stored && window.matchMedia('(prefers-color-scheme: dark)').matches);
-}
-
-function subscribeToTheme(onChange: () => void) {
-  window.addEventListener('storage', onChange);
-  window.addEventListener(THEME_CHANGE_EVENT, onChange);
-  return () => {
-    window.removeEventListener('storage', onChange);
-    window.removeEventListener(THEME_CHANGE_EVENT, onChange);
-  };
-}
-
 export default function ProfilePage() {
-  const { cases, hearings } = useStore();
-  const { user, displayName, photoURL, profileError, updateDisplayName, updateProfilePhoto, logout } = useAuth();
-  const isDark = useSyncExternalStore(subscribeToTheme, getThemeSnapshot, () => false);
+  const { cases, hearings, isGuestMode, resetGuestSampleData } = useStore();
+  const { user, isGuest, displayName, photoURL, profileError, authError, signInWithGoogle, updateDisplayName, updateProfilePhoto, logout } = useAuth();
+  const { isDark, toggleTheme } = useTheme();
   const [loggingOut, setLoggingOut] = useState(false);
   const [editingName, setEditingName] = useState(false);
   const [nameDraft, setNameDraft] = useState('');
@@ -41,15 +27,7 @@ export default function ProfilePage() {
     };
   }, [photoPreview]);
 
-  useEffect(() => {
-    document.documentElement.classList.toggle('dark', isDark);
-  }, [isDark]);
-
-  const toggleDark = () => {
-    const next = !isDark;
-    localStorage.setItem('advdiary-theme', next ? 'dark' : 'light');
-    window.dispatchEvent(new Event(THEME_CHANGE_EVENT));
-  };
+  const toggleDark = toggleTheme;
 
   const handleLogout = async () => {
     setLoggingOut(true);
@@ -117,9 +95,7 @@ export default function ProfilePage() {
       toast.add({
         type: 'error',
         title: 'Could not update photo',
-        description: code === 'storage/unauthorized'
-          ? 'Photo storage is not enabled yet. Deploy the Firebase Storage rules and try again.'
-          : code ? `Please try again (${code}).` : error instanceof Error ? error.message : 'Please try again.',
+        description: code ? `Please try again (${code}).` : error instanceof Error ? error.message : 'Please try again.',
       });
     } finally {
       setSavingPhoto(false);
@@ -146,162 +122,199 @@ export default function ProfilePage() {
     }
   };
 
-  const activeCases   = cases.filter(c => c.status === 'Active').length;
-  const closedCases   = cases.filter(c => c.status === 'Closed').length;
+  const activeCases = cases.filter(c => c.status === 'Active').length;
+  const closedCases = cases.filter(c => c.status === 'Closed').length;
   const totalHearings = hearings.length;
   const completedHearings = hearings.filter(h => h.completed).length;
 
   return (
     <div className="page-enter">
-      <div className="px-4 pt-5 pb-3">
-        <h1 className="text-xl font-bold text-foreground">Profile</h1>
+      <div className="px-4 pt-5 pb-4 lg:px-0 lg:pt-0">
+        <Link href="/" className="mb-2 inline-flex items-center gap-1.5 text-xs font-semibold text-muted-foreground hover:text-foreground transition-colors">
+          <ArrowLeft className="size-3.5" /> Back to Home
+        </Link>
+        <h1 className="text-xl sm:text-2xl font-bold text-foreground tracking-tight">Profile &amp; Settings</h1>
+        <p className="text-[13px] text-muted-foreground mt-0.5">Manage your account, appearance &amp; practice metrics</p>
       </div>
 
-      <div className="px-4 pb-8">
-        {/* User Info */}
-        <div className="bg-card rounded-[14px] shadow-[0_1px_4px_rgba(11,42,91,0.08),0_0_0_1px_rgba(11,42,91,0.06)] dark:shadow-[0_1px_4px_rgba(0,0,0,0.4),0_0_0_1px_rgba(255,255,255,0.06)] p-5 mb-4">
-          <div className="flex items-center gap-4">
-            {photoPreview || photoURL ? (
-              <Image src={photoPreview || photoURL || ''} alt="Profile" width={64} height={64} unoptimized className="w-16 h-16 rounded-full object-cover border-2 border-border" />
-            ) : (
-              <div className="w-16 h-16 bg-navy-900/10 dark:bg-white/10 rounded-full flex items-center justify-center">
-                <User className="w-7 h-7 text-navy-900 dark:text-white" />
-              </div>
-            )}
-            <div className="min-w-0 flex-1">
-              {editingName ? (
-                <form onSubmit={handleSaveName} className="space-y-2">
-                  <label htmlFor="profile-name" className="text-xs font-medium text-muted-foreground">Display name</label>
-                  <input
-                    id="profile-name"
-                    value={nameDraft}
-                    onChange={event => setNameDraft(event.target.value)}
-                    maxLength={100}
-                    autoComplete="name"
-                    className="w-full rounded-lg border border-border bg-card px-3 py-2 text-base text-card-foreground outline-none focus:border-navy-700"
-                    required
-                  />
-                  <div className="flex gap-2">
-                    <button type="submit" disabled={savingName} className="flex min-h-10 items-center gap-1.5 rounded-lg bg-navy-900 px-3 text-xs font-semibold text-white disabled:opacity-60 dark:bg-white dark:text-navy-900">
-                      <Check className="size-3.5" />{savingName ? 'Saving…' : 'Save'}
+      <div className="px-4 pb-8 lg:px-0 lg:grid lg:grid-cols-[1.1fr_0.9fr] lg:gap-6 lg:items-start space-y-4 lg:space-y-0">
+        <div className="space-y-4">
+          {/* User Info */}
+          <div className="surface-card p-5">
+            <div className="flex items-start gap-4">
+              {photoPreview || photoURL ? (
+                <Image src={photoPreview || photoURL || ''} alt="Profile" width={64} height={64} unoptimized className="w-16 h-16 rounded-full object-cover border-2 border-border shrink-0" />
+              ) : (
+                <div className="w-16 h-16 bg-navy-900/10 dark:bg-navy-700/40 rounded-full flex items-center justify-center shrink-0">
+                  <User className="w-7 h-7 text-navy-900 dark:text-sky-300" />
+                </div>
+              )}
+              <div className="min-w-0 flex-1">
+                {editingName ? (
+                  <form onSubmit={handleSaveName} className="space-y-2">
+                    <label htmlFor="profile-name" className="text-xs font-medium text-muted-foreground">Display name</label>
+                    <input
+                      id="profile-name"
+                      value={nameDraft}
+                      onChange={event => setNameDraft(event.target.value)}
+                      maxLength={100}
+                      autoComplete="name"
+                      className="w-full rounded-lg border border-border bg-card px-3 py-2 text-base text-card-foreground outline-none focus:border-navy-700"
+                      required
+                    />
+                    <div className="flex gap-2">
+                      <button type="submit" disabled={savingName} className="flex min-h-10 items-center gap-1.5 rounded-lg bg-navy-900 dark:bg-navy-600 px-3 text-xs font-semibold text-white hover:bg-navy-800 dark:hover:bg-navy-700 disabled:opacity-60">
+                        <Check className="size-3.5" />{savingName ? 'Saving…' : 'Save'}
+                      </button>
+                      <button type="button" onClick={() => setEditingName(false)} disabled={savingName} className="flex min-h-10 items-center gap-1.5 rounded-lg border border-border px-3 text-xs font-semibold text-muted-foreground disabled:opacity-60">
+                        <X className="size-3.5" />Cancel
+                      </button>
+                    </div>
+                  </form>
+                ) : (
+                  <>
+                    <div className="text-lg font-bold text-card-foreground break-words">{displayName || user?.displayName || 'Advocate'}</div>
+                    <button
+                      type="button"
+                      onClick={() => { setNameDraft(displayName || user?.displayName || ''); setEditingName(true); }}
+                      className="mt-1 inline-flex min-h-9 items-center gap-1.5 text-xs font-semibold text-navy-700 hover:underline dark:text-sky-400"
+                    >
+                      <Pencil className="size-3.5" />Edit name
                     </button>
-                    <button type="button" onClick={() => setEditingName(false)} disabled={savingName} className="flex min-h-10 items-center gap-1.5 rounded-lg border border-border px-3 text-xs font-semibold text-muted-foreground disabled:opacity-60">
-                      <X className="size-3.5" />Cancel
+                  </>
+                )}
+                <div className="text-sm text-muted-foreground truncate">{user?.email || 'Stored locally in this browser'}</div>
+                {isGuest ? (
+                  <div className="mt-2.5 flex flex-wrap items-center gap-2">
+                    <span className="inline-flex items-center gap-1 rounded-full bg-amber-500/10 px-2.5 py-0.5 text-[11px] font-semibold text-amber-700 dark:text-amber-300">
+                      Local Guest Mode
+                    </span>
+                    <button
+                      type="button"
+                      onClick={signInWithGoogle}
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-navy-900 dark:bg-navy-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-navy-800 dark:hover:bg-navy-700 transition-colors"
+                    >
+                      <LogIn className="size-3.5" />
+                      Sign in with Google
                     </button>
                   </div>
-                </form>
-              ) : (
-                <>
-                  <div className="text-lg font-bold text-card-foreground break-words">{displayName || user?.displayName || 'Advocate'}</div>
-                  <button
-                    type="button"
-                    onClick={() => { setNameDraft(displayName || user?.displayName || ''); setEditingName(true); }}
-                    className="mt-1 inline-flex min-h-10 items-center gap-1.5 text-xs font-semibold text-navy-700 hover:underline dark:text-slate-300"
-                  >
-                    <Pencil className="size-3.5" />Edit name
-                  </button>
-                </>
-              )}
-              <div className="text-sm text-muted-foreground">{user?.email || ''}</div>
-              <div className="flex items-center gap-1 text-xs text-green-600 dark:text-green-400 font-medium mt-0.5">
-                <ShieldCheck className="w-3 h-3" />
-                Signed in with Google
-              </div>
-              <div className="mt-4 border-t border-border pt-3">
-                <input
-                  ref={photoInputRef}
-                  type="file"
-                  accept="image/jpeg,image/png,image/webp"
-                  onChange={handlePhotoSelection}
-                  className="sr-only"
-                  aria-label="Choose a profile photo"
-                />
-                <div className="flex flex-wrap items-center gap-2">
-                  <button
-                    type="button"
-                    onClick={() => photoInputRef.current?.click()}
-                    disabled={savingPhoto}
-                    className="flex min-h-10 items-center gap-2 rounded-lg border border-border px-3 text-xs font-semibold text-card-foreground hover:bg-muted disabled:opacity-60"
-                  >
-                    <Camera className="size-4" />{photoFile ? 'Choose another photo' : photoURL ? 'Change photo' : 'Add profile photo'}
-                  </button>
-                  {photoFile && (
+                ) : (
+                  <div className="flex items-center gap-1 text-xs text-green-600 dark:text-green-400 font-medium mt-0.5">
+                    <ShieldCheck className="w-3.5 h-3.5" />
+                    Signed in with Google
+                  </div>
+                )}
+                {authError && <p role="alert" className="mt-2 text-xs text-red-status">{authError}</p>}
+                <div className="mt-4 border-t border-border pt-3">
+                  <input
+                    ref={photoInputRef}
+                    type="file"
+                    accept="image/jpeg,image/png,image/webp"
+                    onChange={handlePhotoSelection}
+                    className="sr-only"
+                    aria-label="Choose a profile photo"
+                  />
+                  <div className="flex flex-wrap items-center gap-2">
                     <button
                       type="button"
-                      onClick={handleSavePhoto}
+                      onClick={() => photoInputRef.current?.click()}
                       disabled={savingPhoto}
-                      className="flex min-h-10 items-center gap-1.5 rounded-lg bg-navy-900 px-3 text-xs font-semibold text-white disabled:opacity-60 dark:bg-white dark:text-navy-900"
+                      className="flex min-h-10 items-center gap-2 rounded-lg border border-border px-3 text-xs font-semibold text-card-foreground hover:bg-muted disabled:opacity-60"
                     >
-                      <Check className="size-3.5" />{savingPhoto ? 'Uploading…' : 'Save photo'}
+                      <Camera className="size-4" />{photoFile ? 'Choose another photo' : photoURL ? 'Change photo' : 'Add profile photo'}
                     </button>
-                  )}
-                  {photoURL && !photoFile && (
-                    <button
-                      type="button"
-                      onClick={handleRemovePhoto}
-                      disabled={savingPhoto}
-                      className="flex min-h-10 items-center gap-1.5 rounded-lg px-3 text-xs font-semibold text-red-status hover:bg-red-50 disabled:opacity-60 dark:hover:bg-red-900/20"
-                    >
-                      <Trash2 className="size-3.5" />Remove
-                    </button>
-                  )}
+                    {photoFile && (
+                      <button
+                        type="button"
+                        onClick={handleSavePhoto}
+                        disabled={savingPhoto}
+                        className="flex min-h-10 items-center gap-1.5 rounded-lg bg-navy-900 dark:bg-navy-600 px-3 text-xs font-semibold text-white hover:bg-navy-800 dark:hover:bg-navy-700 disabled:opacity-60"
+                      >
+                        <Check className="size-3.5" />{savingPhoto ? 'Saving…' : 'Save photo'}
+                      </button>
+                    )}
+                    {photoURL && !photoFile && (
+                      <button
+                        type="button"
+                        onClick={handleRemovePhoto}
+                        disabled={savingPhoto}
+                        className="flex min-h-10 items-center gap-1.5 rounded-lg px-3 text-xs font-semibold text-red-status hover:bg-red-50 disabled:opacity-60 dark:hover:bg-red-900/20"
+                      >
+                        <Trash2 className="size-3.5" />Remove
+                      </button>
+                    )}
+                  </div>
+                  <p className="mt-2 text-[11px] text-muted-foreground">Saved only on this device · JPG, PNG, or WebP · up to 5 MB</p>
                 </div>
-                <p className="mt-2 text-[11px] text-muted-foreground">Saved only on this device · JPG, PNG, or WebP · up to 5 MB</p>
               </div>
             </div>
             {profileError && <p role="alert" className="mt-3 text-xs text-red-status">{profileError}</p>}
           </div>
+
+          {/* Settings */}
+          <div id="settings" className="surface-card overflow-hidden scroll-mt-20">
+            <button
+              onClick={toggleDark}
+              className="flex items-center justify-between w-full px-4 py-3.5 hover:bg-muted/50 transition-colors"
+            >
+              <div className="flex items-center gap-3">
+                {isDark ? <Moon className="w-5 h-5 text-sky-400" /> : <Sun className="w-5 h-5 text-amber-500" />}
+                <div className="text-left">
+                  <span className="block text-sm font-medium text-card-foreground">{isDark ? 'Night Mode' : 'Day Mode'}</span>
+                  <span className="block text-[11px] text-muted-foreground">Switch light or dark appearance across all pages</span>
+                </div>
+              </div>
+              <div className={`w-11 h-6 rounded-full transition-colors flex items-center px-0.5 ${isDark ? 'bg-navy-600 justify-end' : 'bg-slate-300 justify-start'}`}>
+                <div className="w-5 h-5 bg-white rounded-full shadow-sm transition-transform" />
+              </div>
+            </button>
+
+            <div className="h-px bg-border mx-4" />
+
+            {isGuestMode ? (
+              <button
+                onClick={resetGuestSampleData}
+                className="flex items-center gap-3 w-full px-4 py-3.5 hover:bg-muted/50 transition-colors"
+              >
+                <RotateCcw className="w-5 h-5 text-navy-700 dark:text-slate-300" />
+                <span className="text-sm font-medium text-card-foreground">
+                  Reset Sample Cases
+                </span>
+              </button>
+            ) : (
+              <button
+                onClick={handleLogout}
+                disabled={loggingOut}
+                className="flex items-center gap-3 w-full px-4 py-3.5 hover:bg-muted/50 transition-colors disabled:opacity-60"
+              >
+                <LogOut className="w-5 h-5 text-red-status" />
+                <span className="text-sm font-medium text-red-status">
+                  {loggingOut ? 'Signing out…' : 'Sign Out'}
+                </span>
+              </button>
+            )}
+          </div>
         </div>
 
-        {/* Stats */}
-        <div className="grid grid-cols-2 gap-2.5 mb-4">
-          <StatCard label="Active Cases"   value={activeCases} />
-          <StatCard label="Closed Cases"   value={closedCases} />
-          <StatCard label="Total Hearings" value={totalHearings} />
-          <StatCard label="Completed"      value={completedHearings} />
+        {/* Stats Column */}
+        <div className="space-y-4">
+          <div className="motion-stagger grid grid-cols-2 gap-3">
+            <StatCard label="Active Cases" value={activeCases} />
+            <StatCard label="Closed Cases" value={closedCases} />
+            <StatCard label="Total Hearings" value={totalHearings} />
+            <StatCard label="Completed Hearings" value={completedHearings} />
+          </div>
         </div>
-
-        {/* Settings */}
-        <div className="bg-card rounded-[14px] shadow-[0_1px_4px_rgba(11,42,91,0.08),0_0_0_1px_rgba(11,42,91,0.06)] dark:shadow-[0_1px_4px_rgba(0,0,0,0.4),0_0_0_1px_rgba(255,255,255,0.06)] overflow-hidden mb-4">
-          {/* Dark mode toggle */}
-          <button
-            onClick={toggleDark}
-            className="flex items-center justify-between w-full px-4 py-3.5 hover:bg-muted/50 transition-colors"
-          >
-            <div className="flex items-center gap-3">
-              {isDark ? <Moon className="w-5 h-5 text-muted-foreground" /> : <Sun className="w-5 h-5 text-muted-foreground" />}
-              <span className="text-sm font-medium text-card-foreground">Dark Mode</span>
-            </div>
-            <div className={`w-10 h-6 rounded-full transition-colors flex items-center ${isDark ? 'bg-navy-700 justify-end' : 'bg-slate-200 justify-start'}`}>
-              <div className="w-5 h-5 bg-white rounded-full shadow-sm mx-0.5" />
-            </div>
-          </button>
-
-          <div className="h-px bg-border mx-4" />
-
-          {/* Sign out */}
-          <button
-            onClick={handleLogout}
-            disabled={loggingOut}
-            className="flex items-center gap-3 w-full px-4 py-3.5 hover:bg-muted/50 transition-colors disabled:opacity-60"
-          >
-            <LogOut className="w-5 h-5 text-red-status" />
-            <span className="text-sm font-medium text-red-status">
-              {loggingOut ? 'Signing out…' : 'Sign Out'}
-            </span>
-          </button>
-        </div>
-
       </div>
     </div>
   );
 }
 
-function StatCard({ label, value }: { label: string; value: number }) {
+function StatCard({ label, value }: { label: string; value: number | string }) {
   return (
-    <div className="bg-card rounded-[14px] shadow-[0_1px_4px_rgba(11,42,91,0.08),0_0_0_1px_rgba(11,42,91,0.06)] dark:shadow-[0_1px_4px_rgba(0,0,0,0.4),0_0_0_1px_rgba(255,255,255,0.06)] p-3.5 text-center">
-      <div className="text-xl font-bold text-card-foreground">{value}</div>
-      <div className="text-[11px] text-muted-foreground font-medium">{label}</div>
+    <div className="surface-card kpi-card p-4 text-center">
+      <div className="text-2xl font-bold text-card-foreground">{value}</div>
+      <div className="text-[11px] text-muted-foreground font-medium mt-0.5">{label}</div>
     </div>
   );
 }

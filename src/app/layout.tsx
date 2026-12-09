@@ -6,9 +6,14 @@ import { AuthProvider } from "@/lib/auth";
 import { BottomNav } from "@/components/bottom-nav";
 import { Toaster } from "@/components/ui/toast";
 import { AuthGate } from "@/components/auth-gate";
+import { ThemeWatcher } from "@/components/theme-watcher";
 
 const inter = Inter({ variable: "--font-sans", subsets: ["latin"] });
-const notoSansDevanagari = Noto_Sans_Devanagari({ variable: "--font-devanagari", weight: ["400", "500", "600", "700"], subsets: ["devanagari"] });
+const notoSansDevanagari = Noto_Sans_Devanagari({
+  variable: "--font-devanagari",
+  weight: ["400", "500", "600", "700"],
+  subsets: ["devanagari"],
+});
 
 export const metadata: Metadata = {
   title: "AdvDiary 2.0",
@@ -22,6 +27,16 @@ export const viewport: Viewport = {
   themeColor: "#0B2A5B",
 };
 
+const themeInitScript = `
+(function() {
+  try {
+    var dark = localStorage.getItem('advdiary-theme') === 'dark';
+    document.documentElement.classList.toggle('dark', dark);
+    document.documentElement.style.colorScheme = dark ? 'dark' : 'light';
+  } catch (e) {}
+})();
+`;
+
 export default function RootLayout({ children }: Readonly<{ children: React.ReactNode }>) {
   return (
     <html lang="en" suppressHydrationWarning>
@@ -29,19 +44,21 @@ export default function RootLayout({ children }: Readonly<{ children: React.Reac
         <meta name="apple-mobile-web-app-capable" content="yes" />
         <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
         <link rel="manifest" href="/manifest.json" />
+        <script dangerouslySetInnerHTML={{ __html: themeInitScript }} />
       </head>
       <body className={`${inter.variable} ${notoSansDevanagari.variable} font-sans min-h-screen bg-background text-foreground antialiased`}>
+        <ThemeWatcher />
         <AuthProvider>
           <AuthGate>
             <Toaster>
               <DataProvider>
-                <div className="min-h-screen lg:flex">
+                <div className="min-h-screen bg-background text-foreground lg:flex">
+                  <BottomNav />
                   <main className="w-full min-w-0 flex-1 app-main lg:ml-64 lg:px-8 lg:py-8 lg:pb-8">
-                    <div className="mx-auto w-full max-w-[1440px]">
+                    <div className="mx-auto w-full max-w-[1280px]">
                       {children}
                     </div>
                   </main>
-                  <BottomNav />
                 </div>
               </DataProvider>
             </Toaster>
