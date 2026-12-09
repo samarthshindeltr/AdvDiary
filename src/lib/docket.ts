@@ -9,14 +9,15 @@ export interface DocketItem {
 export interface DocketSummary {
   today: DocketItem[];
   tomorrow: DocketItem[];
+  upcoming: DocketItem[];
   next7Days: DocketItem[];
   laterIn7Days: DocketItem[];
   overdue: DocketItem[];
 }
 
 /**
- * Dynamically group active cases into Today, Tomorrow, Next 7 Days, and Overdue
- * while deduplicating by (caseId, date) so no hearing date is counted twice.
+ * Dynamically group active cases into Today, Tomorrow, Upcoming (beyond tomorrow),
+ * Next 7 Days, and Overdue while deduplicating by (caseId, date) so no date is mixed or counted twice.
  */
 export function buildDocketSummary(cases: Case[], hearings: Hearing[]): DocketSummary {
   const todayStart = startOfDay(new Date());
@@ -33,12 +34,13 @@ export function buildDocketSummary(cases: Case[], hearings: Hearing[]): DocketSu
 
   const today: DocketItem[] = [];
   const tomorrow: DocketItem[] = [];
+  const upcoming: DocketItem[] = [];
   const next7Days: DocketItem[] = [];
   const laterIn7Days: DocketItem[] = [];
   const overdue: DocketItem[] = [];
 
   for (const c of cases) {
-    if (c.status === "Closed") continue;
+    if (c.deletedAt || c.status === "Closed") continue;
     const dates = new Set<string>(datesByCase.get(c.id));
     if (c.nextHearingDate) dates.add(c.nextHearingDate);
 
@@ -59,9 +61,12 @@ export function buildDocketSummary(cases: Case[], hearings: Hearing[]): DocketSu
       } else if (isSameDay(parsed, tomorrowStart)) {
         tomorrow.push(item);
         next7Days.push(item);
-      } else if (isAfter(parsed, tomorrowStart) && !isAfter(parsed, sevenDaysEnd)) {
-        laterIn7Days.push(item);
-        next7Days.push(item);
+      } else if (isAfter(parsed, tomorrowStart)) {
+        upcoming.push(item);
+        if (!isAfter(parsed, sevenDaysEnd)) {
+          laterIn7Days.push(item);
+          next7Days.push(item);
+        }
       }
     }
   }
@@ -71,9 +76,10 @@ export function buildDocketSummary(cases: Case[], hearings: Hearing[]): DocketSu
 
   today.sort(sortByDateThenClient);
   tomorrow.sort(sortByDateThenClient);
+  upcoming.sort(sortByDateThenClient);
   next7Days.sort(sortByDateThenClient);
   laterIn7Days.sort(sortByDateThenClient);
   overdue.sort(sortByDateThenClient);
 
-  return { today, tomorrow, next7Days, laterIn7Days, overdue };
+  return { today, tomorrow, upcoming, next7Days, laterIn7Days, overdue };
 }

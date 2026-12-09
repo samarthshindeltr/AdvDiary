@@ -1,5 +1,5 @@
 "use client";
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription } from '@/components/ui/dialog';
 import { useStore } from '@/lib/store';
 import { toast } from '@/components/ui/toast';
@@ -38,12 +38,14 @@ function HearingForm({
   const [result, setResult] = useState(existingHearing?.result || '');
   const [errors, setErrors] = useState<Record<string, boolean>>({});
   const [saving, setSaving] = useState(false);
+  const submittingRef = useRef(false);
   const [validationMessage, setValidationMessage] = useState('');
 
   const inputCls = (err?: boolean) =>
     `w-full px-3.5 py-2.5 border-[1.5px] rounded-[10px] text-[14px] bg-card text-card-foreground outline-none transition-colors placeholder:text-muted-foreground focus:border-navy-700 dark:focus:border-ring ${err ? 'border-red-status' : 'border-border'}`;
 
   const handleSave = async () => {
+    if (submittingRef.current || saving) return;
     const nextErrors: Record<string, boolean> = {};
     if (!date) nextErrors.date = true;
     if (notes.trim().length > 2000) nextErrors.notes = true;
@@ -53,6 +55,7 @@ function HearingForm({
       setValidationMessage('Review the highlighted fields and their character limits.');
       return;
     }
+    submittingRef.current = true;
     setValidationMessage('');
     setSaving(true);
     try {
@@ -79,6 +82,7 @@ function HearingForm({
       onOpenChange(false);
     } catch {
       toast.add({ type: 'error', title: 'Failed to save', description: 'Please check your connection.' });
+      submittingRef.current = false;
     } finally {
       setSaving(false);
     }

@@ -98,7 +98,7 @@ service cloud.firestore {
         // Create a new case with validated required fields
         allow create: if isOwner(uid)
           && hasOnlyFields(request.resource.data, [
-            'clientName', 'caseNumber', 'court', 'status', 'nextHearingDate',
+            'clientName', 'caseName', 'caseNumber', 'court', 'status', 'nextHearingDate',
             'ownerId', 'members', 'memberIds', 'createdAt', 'updatedAt', 'deletedAt',
             'clientPhone', 'caseType', 'oppositeParty', 'cnrNumber', 'stage', 'notes',
             'fee', 'feesPaid'
@@ -117,6 +117,7 @@ service cloud.firestore {
           && request.resource.data.members == {}
           && request.resource.data.memberIds == []
           // Optional fields — validated if present
+          && validOptStr(request.resource.data, 'caseName', 200)
           && validOptStr(request.resource.data, 'clientPhone', 20)
           && validOptStr(request.resource.data, 'caseType', 100)
           && validOptStr(request.resource.data, 'oppositeParty', 200)
@@ -130,7 +131,7 @@ service cloud.firestore {
         // Update a case — owner can change anything except ownership
         allow update: if isOwner(uid)
           && hasOnlyFields(request.resource.data, [
-            'clientName', 'caseNumber', 'court', 'status', 'nextHearingDate',
+            'clientName', 'caseName', 'caseNumber', 'court', 'status', 'nextHearingDate',
             'ownerId', 'members', 'memberIds', 'createdAt', 'updatedAt', 'deletedAt',
             'clientPhone', 'caseType', 'oppositeParty', 'cnrNumber', 'stage', 'notes',
             'fee', 'feesPaid'
@@ -138,7 +139,7 @@ service cloud.firestore {
           && !request.resource.data.diff(resource.data)
               .affectedKeys().hasAny(['ownerId', 'members', 'memberIds', 'createdAt'])
           && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
-            'clientName', 'caseNumber', 'court', 'status', 'nextHearingDate',
+            'clientName', 'caseName', 'caseNumber', 'court', 'status', 'nextHearingDate',
             'updatedAt', 'deletedAt', 'clientPhone', 'caseType', 'oppositeParty',
             'cnrNumber', 'stage', 'notes', 'fee', 'feesPaid'
           ])
@@ -148,6 +149,7 @@ service cloud.firestore {
           && validStr(request.resource.data.caseNumber, 100)
           && validStr(request.resource.data.court, 200)
             && request.resource.data.status in ['Active', 'Closed']
+            && validOptStr(request.resource.data, 'caseName', 200)
             && validOptStr(request.resource.data, 'clientPhone', 20)
             && validOptStr(request.resource.data, 'caseType', 100)
             && validOptStr(request.resource.data, 'oppositeParty', 200)

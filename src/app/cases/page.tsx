@@ -1,10 +1,10 @@
 "use client";
+import Link from 'next/link';
 import { useState, useMemo } from 'react';
 import { useRouter } from 'next/navigation';
 import { format, parseISO } from 'date-fns';
 import { useStore } from '@/lib/store';
 import { CaseCard, getCardType } from '@/components/case-card';
-import { AddCaseSheet } from '@/components/add-case-sheet';
 import {
   Plus, Search, Phone, MessageCircle, ChevronRight,
 } from 'lucide-react';
@@ -19,7 +19,6 @@ export default function CasesPage() {
   const router = useRouter();
   const [search, setSearch] = useState('');
   const [filter, setFilter] = useState<'all' | 'active' | 'closed'>('all');
-  const [addOpen, setAddOpen] = useState(false);
 
   const filtered = useMemo(() => {
     let list = cases;
@@ -30,6 +29,7 @@ export default function CasesPage() {
       const phoneQuery = search.replace(/\D/g, '');
       list = list.filter(c => [
         c.clientName,
+        c.caseName,
         c.caseNumber,
         c.court,
         c.oppositeParty,
@@ -66,13 +66,13 @@ export default function CasesPage() {
           <h1 className="text-xl sm:text-2xl font-bold text-foreground tracking-tight">Case Register</h1>
           <p className="text-[13px] text-muted-foreground mt-0.5">{cases.length} total client cases</p>
         </div>
-        <button
-          onClick={() => setAddOpen(true)}
+        <Link
+          href="/new-case"
           className="hidden lg:inline-flex items-center gap-2 rounded-xl bg-navy-900 dark:bg-navy-600 px-4 py-2.5 text-xs font-semibold text-white shadow-sm transition-all hover:bg-navy-800 dark:hover:bg-navy-700 active:scale-[0.98]"
         >
           <Plus className="size-4" strokeWidth={2.5} />
           New Case
-        </button>
+        </Link>
       </div>
 
       {/* Search & Filters */}
@@ -143,6 +143,9 @@ export default function CasesPage() {
                       >
                         <td className="py-3.5 pl-4 pr-3 align-middle">
                           <div className="font-semibold text-foreground">{c.clientName}</div>
+                          {c.caseName && (
+                            <div className="text-xs font-medium text-foreground/80 truncate max-w-[200px]">{c.caseName}</div>
+                          )}
                           {c.oppositeParty && (
                             <div className="text-xs text-muted-foreground truncate max-w-[200px]">vs. {c.oppositeParty}</div>
                           )}
@@ -248,7 +251,6 @@ export default function CasesPage() {
         )}
       </div>
 
-      <AddCaseSheet open={addOpen} onOpenChange={setAddOpen} />
     </div>
   );
 }

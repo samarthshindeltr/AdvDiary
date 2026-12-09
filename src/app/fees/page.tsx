@@ -1,9 +1,10 @@
 "use client";
 
-import { Fragment, useMemo, useState } from 'react';
+import { Fragment, useMemo, useRef, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import { useStore } from '@/lib/store';
 import { formatINR, getCaseFeeSummary, parseFeeInput } from '@/lib/fees';
+import { validateDecimalAmount } from '@/lib/validation';
 import { toast } from '@/components/ui/toast';
 import { Check, CheckCircle2, ChevronRight, Clock, IndianRupee, Pencil, Search } from 'lucide-react';
 import type { Case } from '@/lib/types';
@@ -23,16 +24,27 @@ function FeeCaseCard({ caseData, onOpen }: { caseData: Case; onOpen: () => void 
   const [paid, setPaid] = useState(caseData.feesPaid?.toString() ?? '');
   const [saving, setSaving] = useState(false);
   const [editing, setEditing] = useState(false);
+  const [feeError, setFeeError] = useState('');
+  const savingRef = useRef(false);
   const summary = getCaseFeeSummary(caseData);
   const inputClass = 'min-h-11 w-full rounded-xl border border-border bg-background px-3 text-base text-foreground outline-none focus:border-navy-700';
 
   const save = async () => {
+    if (savingRef.current || saving) return;
+    const agreedErr = validateDecimalAmount(agreed, 'Agreed fees');
+    const paidErr = validateDecimalAmount(paid, 'Fees paid');
+    if (agreedErr || paidErr) {
+      setFeeError(agreedErr || paidErr || 'Enter valid numeric amounts.');
+      return;
+    }
     const fee = parseFeeInput(agreed);
     const feesPaid = parseFeeInput(paid);
     if ((agreed.trim() && fee === undefined) || (paid.trim() && feesPaid === undefined)) {
-      toast.add({ type: 'error', title: 'Check the fee amounts', description: 'Enter valid amounts of ₹1,000,000,000 or less.' });
+      setFeeError('Enter valid amounts of ₹1,000,000,000 or less.');
       return;
     }
+    setFeeError('');
+    savingRef.current = true;
     setSaving(true);
     try {
       await updateCase(caseData.id, { fee, feesPaid });
@@ -41,6 +53,7 @@ function FeeCaseCard({ caseData, onOpen }: { caseData: Case; onOpen: () => void 
     } catch (error: unknown) {
       toast.add({ type: 'error', title: 'Could not save fees', description: getFeeSaveError(error) });
     } finally {
+      savingRef.current = false;
       setSaving(false);
     }
   };
@@ -98,13 +111,14 @@ function FeeCaseCard({ caseData, onOpen }: { caseData: Case; onOpen: () => void 
           <div className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-2">
             <label className="min-w-0 text-xs font-semibold text-muted-foreground">
               Agreed fees (₹)
-              <input aria-label={`Agreed fees for ${caseData.clientName}`} type="number" min="0" step="0.01" inputMode="decimal" placeholder="Not set" value={agreed} onChange={event => setAgreed(event.target.value)} className={`${inputClass} mt-1.5`} />
+              <input aria-label={`Agreed fees for ${caseData.clientName}`} type="text" inputMode="decimal" placeholder="Not set" value={agreed} onChange={event => { setAgreed(event.target.value); setFeeError(''); }} className={`${inputClass} mt-1.5`} />
             </label>
             <label className="min-w-0 text-xs font-semibold text-muted-foreground">
               Fees paid (₹)
-              <input aria-label={`Fees paid for ${caseData.clientName}`} type="number" min="0" step="0.01" inputMode="decimal" placeholder="Not set" value={paid} onChange={event => setPaid(event.target.value)} className={`${inputClass} mt-1.5`} />
+              <input aria-label={`Fees paid for ${caseData.clientName}`} type="text" inputMode="decimal" placeholder="Not set" value={paid} onChange={event => { setPaid(event.target.value); setFeeError(''); }} className={`${inputClass} mt-1.5`} />
             </label>
           </div>
+          {feeError && <p role="alert" className="mt-2 text-xs font-medium text-red-status">{feeError}</p>}
 
           <div className="mt-3 flex flex-wrap items-center justify-between gap-3">
             <span className="text-xs text-muted-foreground">
@@ -131,6 +145,7 @@ export default function FeesPage() {
   const [editingId, setEditingId] = useState<string | null>(null);
   const [agreedDraft, setAgreedDraft] = useState('');
   const [paidDraft, setPaidDraft] = useState('');
+  const [rowFeeError, setRowFeeError] = useState('');
   const [savingId, setSavingId] = useState<string | null>(null);
 
   const totals = useMemo(() => {
@@ -161,15 +176,24 @@ export default function FeesPage() {
     setEditingId(c.id);
     setAgreedDraft(c.fee?.toString() ?? '');
     setPaidDraft(c.feesPaid?.toString() ?? '');
+    setRowFeeError('');
   };
 
   const saveRowEdit = async (c: Case) => {
+    if (savingId) return;
+    const agreedErr = validateDecimalAmount(agreedDraft, 'Agreed fees');
+    const paidErr = validateDecimalAmount(paidDraft, 'Fees paid');
+    if (agreedErr || paidErr) {
+      setRowFeeError(agreedErr || paidErr || 'Enter valid numeric amounts.');
+      return;
+    }
     const fee = parseFeeInput(agreedDraft);
     const feesPaid = parseFeeInput(paidDraft);
     if ((agreedDraft.trim() && fee === undefined) || (paidDraft.trim() && feesPaid === undefined)) {
-      toast.add({ type: 'error', title: 'Check the fee amounts', description: 'Enter valid amounts of ₹1,000,000,000 or less.' });
+      setRowFeeError('Enter valid amounts of ₹1,000,000,000 or less.');
       return;
     }
+    setRowFeeError('');
     setSavingId(c.id);
     try {
       await updateCase(c.id, { fee, feesPaid });
@@ -359,11 +383,10 @@ export default function FeesPage() {
                                 <label className="text-xs font-semibold text-muted-foreground">
                                   Agreed fees (₹)
                                   <input
-                                    type="number"
-                                    min="0"
-                                    step="0.01"
+                                    type="text"
+                                    inputMode="decimal"
                                     value={agreedDraft}
-                                    onChange={e => setAgreedDraft(e.target.value)}
+                                    onChange={e => { setAgreedDraft(e.target.value); setRowFeeError(''); }}
                                     className="mt-1 block w-40 rounded-lg border border-border bg-card px-3 py-2 text-sm text-foreground outline-none focus:border-navy-700"
                                     placeholder="e.g. 50000"
                                   />
@@ -371,11 +394,10 @@ export default function FeesPage() {
                                 <label className="text-xs font-semibold text-muted-foreground">
                                   Fees paid (₹)
                                   <input
-                                    type="number"
-                                    min="0"
-                                    step="0.01"
+                                    type="text"
+                                    inputMode="decimal"
                                     value={paidDraft}
-                                    onChange={e => setPaidDraft(e.target.value)}
+                                    onChange={e => { setPaidDraft(e.target.value); setRowFeeError(''); }}
                                     className="mt-1 block w-40 rounded-lg border border-border bg-card px-3 py-2 text-sm text-foreground outline-none focus:border-navy-700"
                                     placeholder="e.g. 20000"
                                   />
@@ -392,13 +414,14 @@ export default function FeesPage() {
                                   </button>
                                   <button
                                     type="button"
-                                    onClick={() => setEditingId(null)}
+                                    onClick={() => { setEditingId(null); setRowFeeError(''); }}
                                     className="rounded-lg border border-border px-3 py-2 text-xs font-semibold text-muted-foreground hover:text-foreground"
                                   >
                                     Cancel
                                   </button>
                                 </div>
                               </div>
+                              {rowFeeError && <p role="alert" className="mt-2 text-xs font-medium text-red-status">{rowFeeError}</p>}
                             </td>
                           </tr>
                         )}

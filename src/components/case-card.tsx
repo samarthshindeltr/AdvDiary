@@ -83,6 +83,9 @@ export function CaseCard({
         <div className="flex items-start justify-between gap-2">
           <div className="min-w-0">
             <div className="text-[15px] font-semibold text-card-foreground truncate">{caseData.clientName}</div>
+            {caseData.caseName && (
+              <div className="text-xs font-medium text-foreground/80 truncate">{caseData.caseName}</div>
+            )}
             <div className="text-xs text-muted-foreground mt-0.5 truncate">{caseData.caseNumber} · {caseData.court}</div>
           </div>
           {dateLabel && (

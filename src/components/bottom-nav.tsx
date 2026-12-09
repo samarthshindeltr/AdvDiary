@@ -1,9 +1,8 @@
 "use client";
-import { useState } from 'react';
+
 import { usePathname, useRouter } from 'next/navigation';
 import Link from 'next/link';
-import { Scale, Home, Clock, Folder, Calendar, IndianRupee, Plus } from 'lucide-react';
-import { AddCaseSheet } from '@/components/add-case-sheet';
+import { Scale, Home, Clock, Folder, Calendar, IndianRupee, Plus, FilePlus2 } from 'lucide-react';
 
 const items = [
   { path: '/', label: 'Home', icon: Home },
@@ -16,7 +15,6 @@ const items = [
 export function BottomNav() {
   const pathname = usePathname();
   const router = useRouter();
-  const [addOpen, setAddOpen] = useState(false);
 
   const isActive = (path: string) => {
     if (path === '/') return pathname === '/';
@@ -24,9 +22,11 @@ export function BottomNav() {
     return pathname.startsWith(path);
   };
 
+  const isNewCaseActive = pathname.startsWith('/new-case');
+
   return (
     <>
-      {/* Mobile / Tablet Sticky Top Bar with Add Case button */}
+      {/* Mobile / Tablet Sticky Top Bar with Floating New Case button */}
       <header className="sticky top-0 z-30 flex h-14 items-center justify-between border-b border-border bg-card/95 px-4 backdrop-blur-md lg:hidden">
         <Link href="/" className="flex items-center gap-2.5" aria-label="AdvDiary home">
           <span className="flex size-8 items-center justify-center rounded-xl bg-navy-900 text-white dark:bg-navy-600">
@@ -35,18 +35,17 @@ export function BottomNav() {
           <span className="text-base font-bold tracking-tight text-foreground">AdvDiary</span>
         </Link>
 
-        <button
-          type="button"
-          onClick={() => setAddOpen(true)}
+        <Link
+          href="/new-case"
           aria-label="New Case"
           className="inline-flex min-h-9 items-center gap-1.5 rounded-xl bg-navy-900 dark:bg-navy-600 px-3.5 text-xs font-semibold text-white shadow-sm transition-all hover:bg-navy-800 dark:hover:bg-navy-700 active:scale-[0.98]"
         >
           <Plus className="size-3.5" strokeWidth={2.5} />
           <span>New Case</span>
-        </button>
+        </Link>
       </header>
 
-      {/* Desktop Sidebar — 5 Primary Navigation Links */}
+      {/* Desktop Sidebar — 5 Primary Links + Dedicated New Case Shortcut Tab */}
       <aside className="fixed inset-y-0 left-0 z-40 hidden w-64 flex-col border-r border-border bg-card/95 backdrop-blur-md px-5 py-6 lg:flex">
         <Link href="/" className="group mb-9 flex items-center gap-3 rounded-xl px-2 py-1 transition-colors hover:bg-muted/60" aria-label="AdvDiary home">
           <span className="flex size-11 items-center justify-center rounded-2xl bg-gradient-to-br from-navy-900 to-navy-700 text-white shadow-sm transition-transform duration-200 group-hover:scale-105">
@@ -85,6 +84,26 @@ export function BottomNav() {
               </Link>
             );
           })}
+
+          <div className="my-2 border-t border-border/70" />
+
+          <Link
+            href="/new-case"
+            aria-current={isNewCaseActive ? 'page' : undefined}
+            className={`nav-link group flex min-h-11 items-center gap-3 rounded-xl px-3.5 text-sm ${
+              isNewCaseActive
+                ? 'bg-navy-900 text-white shadow-sm dark:bg-navy-600 dark:text-white'
+                : 'text-muted-foreground hover:bg-muted hover:text-foreground'
+            }`}
+          >
+            <FilePlus2
+              className={`size-[18px] shrink-0 transition-transform duration-200 ${
+                isNewCaseActive ? '' : 'group-hover:scale-110'
+              }`}
+              strokeWidth={1.85}
+            />
+            <span className={isNewCaseActive ? 'font-semibold' : 'font-medium'}>New Case</span>
+          </Link>
         </nav>
 
         <div className="mt-auto rounded-2xl border border-border bg-background p-4">
@@ -127,8 +146,6 @@ export function BottomNav() {
           })}
         </div>
       </nav>
-
-      <AddCaseSheet open={addOpen} onOpenChange={setAddOpen} />
     </>
   );
 }

@@ -1,13 +1,12 @@
 "use client";
 import Image from 'next/image';
 import Link from 'next/link';
-import { useState, useMemo } from 'react';
+import { useMemo } from 'react';
 import { useStore } from '@/lib/store';
 import { useAuth } from '@/lib/auth';
 import { buildDocketSummary } from '@/lib/docket';
 import { CaseCard } from '@/components/case-card';
 import { SummaryCard } from '@/components/summary-card';
-import { AddCaseSheet } from '@/components/add-case-sheet';
 import { useTheme } from '@/components/theme-watcher';
 import {
   Plus, ArrowRight, CalendarClock, User, Settings,
@@ -19,7 +18,6 @@ export default function HomePage() {
   const { cases, hearings, isGuestMode, resetGuestSampleData } = useStore();
   const { user, isGuest, displayName, photoURL, signInWithGoogle, logout } = useAuth();
   const { isDark, setDark } = useTheme();
-  const [addOpen, setAddOpen] = useState(false);
 
   const docket = useMemo(
     () => buildDocketSummary(cases, hearings),
@@ -53,14 +51,13 @@ export default function HomePage() {
           </div>
         </div>
         <div className="flex items-center gap-3">
-          <button
-            type="button"
-            onClick={() => setAddOpen(true)}
+          <Link
+            href="/new-case"
             className="inline-flex items-center gap-2 rounded-xl bg-navy-900 dark:bg-navy-600 px-4 py-2.5 text-xs font-semibold text-white shadow-sm transition-all hover:bg-navy-800 dark:hover:bg-navy-700 active:scale-[0.98]"
           >
             <Plus className="size-4" strokeWidth={2.5} />
             New Case
-          </button>
+          </Link>
           <Link
             href="/profile"
             aria-label="Open profile"
@@ -109,19 +106,18 @@ export default function HomePage() {
             Quick Actions
           </div>
           <div className="motion-stagger grid grid-cols-2 lg:grid-cols-4 gap-3">
-            <button
-              type="button"
-              onClick={() => setAddOpen(true)}
+            <Link
+              href="/new-case"
               className="surface-card kpi-card p-4 text-left flex items-center gap-3 hover:border-navy-700/40"
             >
               <span className="flex size-10 shrink-0 items-center justify-center rounded-xl bg-navy-900 dark:bg-navy-600 text-white">
                 <Plus className="size-5" strokeWidth={2.2} />
               </span>
               <div className="min-w-0">
-                <div className="text-sm font-semibold text-card-foreground truncate">Add Case</div>
-                <div className="text-[11px] text-muted-foreground truncate">Create client diary</div>
+                <div className="text-sm font-semibold text-card-foreground truncate">New Case</div>
+                <div className="text-[11px] text-muted-foreground truncate">Add client diary</div>
               </div>
-            </button>
+            </Link>
 
             <Link
               href="/today#tomorrow"
@@ -297,8 +293,6 @@ export default function HomePage() {
           </div>
         </section>
       </div>
-
-      <AddCaseSheet open={addOpen} onOpenChange={setAddOpen} />
     </div>
   );
 }

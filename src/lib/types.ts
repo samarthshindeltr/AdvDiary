@@ -1,6 +1,7 @@
 export interface Case {
   id: string;
   clientName: string;
+  caseName?: string;
   caseNumber: string;
   court: string;
   status: 'Active' | 'Closed';

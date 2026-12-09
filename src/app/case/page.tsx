@@ -208,6 +208,9 @@ export default function CaseDetailPage() {
         </div>
 
         <h1 className="text-[22px] sm:text-2xl font-bold mb-1">{caseData.clientName}</h1>
+        {caseData.caseName && (
+          <div className="text-sm font-medium text-white/90 mb-1">{caseData.caseName}</div>
+        )}
         <div className="text-[13px] text-white/75 leading-relaxed">
           {caseData.caseNumber}&nbsp;·&nbsp;{caseData.court}
           {caseData.oppositeParty && <><br />vs. {caseData.oppositeParty}</>}
@@ -443,6 +446,7 @@ export default function CaseDetailPage() {
             {tab === 'info' && (
               <div className="space-y-2.5">
                 <InfoRow label="Status" value={caseData.status} />
+                {caseData.caseName && <InfoRow label="Case Name" value={caseData.caseName} />}
                 <InfoRow label="Case Number" value={caseData.caseNumber} />
                 <InfoRow label="Court" value={caseData.court} />
                 {caseData.oppositeParty && <InfoRow label="Opposite Party" value={caseData.oppositeParty} />}

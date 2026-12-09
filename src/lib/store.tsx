@@ -41,6 +41,7 @@ function docToCase(id: string, data: Record<string, unknown>): Case {
   return {
     id,
     clientName: (data.clientName as string) || '',
+    caseName: data.caseName as string | undefined,
     caseNumber: (data.caseNumber as string) || '',
     court: (data.court as string) || '',
     status: (data.status as 'Active' | 'Closed') || 'Active',
@@ -247,6 +248,7 @@ export function DataProvider({ children }: { children: ReactNode }) {
     const returned: Case = {
       id,
       clientName: d.clientName || '',
+      caseName: d.caseName,
       caseNumber: d.caseNumber || '',
       court: d.court || '',
       status: d.status || 'Active',
@@ -305,6 +307,7 @@ export function DataProvider({ children }: { children: ReactNode }) {
       updatedAt: serverTimestamp(),
       deletedAt: null,
     };
+    if (d.caseName)       firestoreData.caseName       = d.caseName;
     if (d.clientPhone)    firestoreData.clientPhone    = d.clientPhone;
     if (d.caseType)       firestoreData.caseType       = d.caseType;
     if (d.oppositeParty)  firestoreData.oppositeParty  = d.oppositeParty;
@@ -378,6 +381,7 @@ export function DataProvider({ children }: { children: ReactNode }) {
       return;
     }
 
+    const existing = cases.find(c => c.id === id);
     const uid = user.uid;
     const updates: Record<string, unknown> = { ...d, updatedAt: serverTimestamp() };
     delete updates.id;
@@ -386,10 +390,16 @@ export function DataProvider({ children }: { children: ReactNode }) {
     delete updates.memberIds;
     delete updates.createdAt;
     const cleanUpdates = Object.fromEntries(
-      Object.entries(updates).map(([key, value]) => [
-        key,
-        value === undefined ? deleteField() : value,
-      ])
+      Object.entries(updates).flatMap(([key, value]) => {
+        if (value === undefined) {
+          // Avoid emitting deleteField for optional keys never stored on legacy docs.
+          if (existing && (existing as unknown as Record<string, unknown>)[key] === undefined) {
+            return [];
+          }
+          return [[key, deleteField()]];
+        }
+        return [[key, value]];
+      })
     );
     await updateDoc(caseDoc(uid, id), cleanUpdates);
   }, [user, cases]);
