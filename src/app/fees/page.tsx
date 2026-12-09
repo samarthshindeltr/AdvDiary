@@ -138,7 +138,7 @@ function FeeCaseCard({ caseData, onOpen }: { caseData: Case; onOpen: () => void 
 }
 
 export default function FeesPage() {
-  const { cases, updateCase } = useStore();
+  const { cases, updateCase, workspaceRole } = useStore();
   const router = useRouter();
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState<'all' | 'due' | 'paid' | 'unset'>('all');
@@ -180,6 +180,7 @@ export default function FeesPage() {
   };
 
   const saveRowEdit = async (c: Case) => {
+    if (workspaceRole === 'junior') return;
     if (savingId) return;
     const agreedErr = validateDecimalAmount(agreedDraft, 'Agreed fees');
     const paidErr = validateDecimalAmount(paidDraft, 'Fees paid');
@@ -205,6 +206,22 @@ export default function FeesPage() {
       setSavingId(null);
     }
   };
+
+  if (workspaceRole === 'junior') {
+    return (
+      <div className="page-enter px-4 py-8 lg:px-0">
+        <div className="surface-card max-w-lg mx-auto p-6 text-center space-y-2">
+          <div className="mx-auto flex size-11 items-center justify-center rounded-xl bg-amber-500/15 text-amber-600 dark:text-amber-400">
+            <IndianRupee className="size-5" />
+          </div>
+          <h1 className="text-lg font-bold text-foreground">Financial Records Restricted</h1>
+          <p className="text-xs text-muted-foreground leading-relaxed">
+            Only the senior workspace owner can view or manage client fees and payment history.
+          </p>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="page-enter min-w-0">

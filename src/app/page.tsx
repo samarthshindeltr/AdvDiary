@@ -8,12 +8,12 @@ import { SummaryCard } from '@/components/summary-card';
 import { useTheme } from '@/components/theme-watcher';
 import {
   Plus, CalendarClock, Settings,
-  Sun, Moon, LogOut, ShieldCheck,
+  Sun, Moon, LogOut, ShieldCheck, Users,
 } from 'lucide-react';
 import { format } from 'date-fns';
 
 export default function HomePage() {
-  const { cases, hearings } = useStore();
+  const { cases, hearings, workspaceRole, workspaceName } = useStore();
   const { user, displayName, logout } = useAuth();
   const { isDark, toggleTheme } = useTheme();
 
@@ -149,18 +149,31 @@ export default function HomePage() {
                 </span>
               </div>
               <p className="text-xs text-muted-foreground mt-0.5">
-                Signed in as {user?.email || userName}.
+                {workspaceRole === 'junior'
+                  ? `Signed in as ${user?.email || userName} · Junior in ${workspaceName}`
+                  : `Signed in as ${user?.email || userName}.`}
               </p>
             </div>
 
-            <button
-              type="button"
-              onClick={() => void logout()}
-              className="inline-flex min-h-10 items-center justify-center gap-2 rounded-xl border border-border bg-background px-3.5 text-xs font-semibold text-red-status transition-colors hover:bg-muted self-start sm:self-auto"
-            >
-              <LogOut className="size-3.5" />
-              Sign Out
-            </button>
+            <div className="flex flex-wrap items-center gap-2 self-start sm:self-auto">
+              {workspaceRole === 'senior' && (
+                <Link
+                  href="/profile#team"
+                  className="inline-flex min-h-10 items-center justify-center gap-2 rounded-xl border border-border bg-background px-3.5 text-xs font-semibold text-foreground transition-colors hover:bg-muted"
+                >
+                  <Users className="size-3.5" />
+                  Team Management
+                </Link>
+              )}
+              <button
+                type="button"
+                onClick={() => void logout()}
+                className="inline-flex min-h-10 items-center justify-center gap-2 rounded-xl border border-border bg-background px-3.5 text-xs font-semibold text-red-status transition-colors hover:bg-muted"
+              >
+                <LogOut className="size-3.5" />
+                Sign Out
+              </button>
+            </div>
           </div>
         </section>
       </div>

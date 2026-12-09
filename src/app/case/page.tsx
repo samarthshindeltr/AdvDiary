@@ -37,7 +37,7 @@ function toWhatsAppDigits(phone: string): string {
 export default function CaseDetailPage() {
   const id = useSyncExternalStore(subscribeToLocation, getCaseIdFromLocation, getServerCaseId);
   const router = useRouter();
-  const { getCase, getCaseHearings, ensureInitialHearing, updateHearing, updateCase, deleteCase, deleteHearing } = useStore();
+  const { getCase, getCaseHearings, getCaseActivity, ensureInitialHearing, updateHearing, updateCase, deleteCase, deleteHearing } = useStore();
   const { user, displayName } = useAuth();
 
   const [tab, setTab] = useState<Tab>('hearings');
@@ -55,6 +55,7 @@ export default function CaseDetailPage() {
 
   const caseData = getCase(id);
   const caseHearings = useMemo(() => getCaseHearings(id), [id, getCaseHearings]);
+  const caseActivity = useMemo(() => getCaseActivity(id), [id, getCaseActivity]);
 
   useEffect(() => {
     const nextDate = caseData?.nextHearingDate;
@@ -461,8 +462,38 @@ export default function CaseDetailPage() {
                   <InfoRow label="Next Hearing"
                     value={format(parseISO(caseData.nextHearingDate), 'd MMM yyyy')} />
                 )}
-                <InfoRow label="Owner" value={displayName || user?.displayName || 'You'} />
+                <InfoRow
+                  label="Created By"
+                  value={
+                    caseData.createdByName
+                      ? `${caseData.createdByName} (${caseData.createdByRole === 'junior' ? 'Junior' : 'Senior'})`
+                      : displayName || user?.displayName || 'Senior Advocate'
+                  }
+                />
+                {caseData.updatedByName && (
+                  <InfoRow
+                    label="Last Modified By"
+                    value={`${caseData.updatedByName} (${caseData.updatedByRole === 'junior' ? 'Junior' : 'Senior'})`}
+                  />
+                )}
                 <InfoRow label="Created" value={format(parseISO(caseData.createdAt), 'd MMM yyyy')} />
+                {caseActivity.length > 0 && (
+                  <div className="surface-card p-4 space-y-2">
+                    <div className="text-xs font-bold uppercase tracking-wider text-muted-foreground">
+                      Recent Activity
+                    </div>
+                    <div className="space-y-1.5">
+                      {caseActivity.slice(0, 8).map((entry) => (
+                        <div key={entry.id} className="flex items-start justify-between gap-2 text-xs border-b border-border/50 pb-1.5 last:border-b-0 last:pb-0">
+                          <span className="text-card-foreground">{entry.summary}</span>
+                          <span className="shrink-0 text-[11px] text-muted-foreground">
+                            {entry.actorName} ({entry.actorRole})
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
               </div>
             )}
           </div>

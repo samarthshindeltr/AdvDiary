@@ -12,6 +12,7 @@ import {
 import { toast } from '@/components/ui/toast';
 import { ConfirmDialog } from '@/components/confirm-dialog';
 import { NotificationSettingsCard } from '@/components/notification-settings-card';
+import { TeamManagementCard } from '@/components/team-management-card';
 import {
   buildBackupFile,
   getBackupReminderInfo,
@@ -369,6 +370,8 @@ export default function ProfilePage() {
           </div>
 
           <NotificationSettingsCard />
+
+          <TeamManagementCard />
 
           {/* Data Protection & Verified Backup/Restore */}
           <div id="backup" className="surface-card p-5 space-y-4">

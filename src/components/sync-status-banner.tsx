@@ -1,12 +1,16 @@
 "use client";
 
 import { useState } from "react";
-import { Wifi, WifiOff, RefreshCw, CheckCircle2, AlertTriangle, Cloud } from "lucide-react";
+import Link from "next/link";
+import { Wifi, WifiOff, RefreshCw, CheckCircle2, AlertTriangle, Cloud, Users } from "lucide-react";
 import { useStore } from "@/lib/store";
 import { ConflictDialog } from "@/components/conflict-dialog";
 
 export function SyncStatusBanner() {
   const {
+    workspaceRole,
+    workspaceName,
+    incomingInvitations,
     isOnline,
     justCameOnline,
     syncStatus,
@@ -70,16 +74,32 @@ export function SyncStatusBanner() {
     <div className="px-4 pt-2 lg:px-0 lg:pt-0 lg:mb-4 space-y-2">
       {/* Compact minimal status bar */}
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <div
-          role="status"
-          aria-live="polite"
-          className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-[11px] font-semibold transition-colors ${badgeConfig.cls}`}
-        >
-          <Icon className={`size-3.5 shrink-0 ${badgeConfig.spin ? "animate-spin" : ""}`} />
-          <span>{badgeConfig.label}</span>
+        <div className="flex flex-wrap items-center gap-2">
+          <div
+            role="status"
+            aria-live="polite"
+            className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-[11px] font-semibold transition-colors ${badgeConfig.cls}`}
+          >
+            <Icon className={`size-3.5 shrink-0 ${badgeConfig.spin ? "animate-spin" : ""}`} />
+            <span>{badgeConfig.label}</span>
+          </div>
+          {workspaceRole === "junior" && (
+            <span className="inline-flex items-center gap-1 rounded-full border border-sky-500/35 bg-sky-500/10 px-2.5 py-1 text-[11px] font-semibold text-sky-800 dark:text-sky-200">
+              <Users className="size-3" />
+              Junior · {workspaceName}
+            </span>
+          )}
         </div>
 
         <div className="flex items-center gap-2">
+          {incomingInvitations.length > 0 && (
+            <Link
+              href="/profile#team"
+              className="rounded-lg bg-sky-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-sky-700 transition-colors"
+            >
+              Workspace Invite ({incomingInvitations.length})
+            </Link>
+          )}
           {conflicts.length > 0 && (
             <button
               type="button"

@@ -1,5 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
 import {
   validateCaseForm,
   validateCaseNumber,
@@ -283,4 +285,24 @@ test("reminders: enforces IST 6:30-7:40 PM prev-day & 9:00 AM same-day, reschedu
   });
   const sameDayCancelled = completed.find((r) => r.type === "same_day");
   assert.equal(sameDayCancelled?.status, "cancelled");
+});
+
+test("security: firestore.rules enforces senior-only caseFinances and blocks financial fields on shared cases", () => {
+  const rulesPath = path.resolve(process.cwd(), "firestore.rules");
+  const rulesText = fs.readFileSync(rulesPath, "utf8");
+
+  // Shared cases must reject fee and feesPaid
+  assert.match(rulesText, /!\('fee' in request\.resource\.data\)/);
+  assert.match(rulesText, /!\('feesPaid' in request\.resource\.data\)/);
+
+  // Senior-only financial subcollection must be owner-only
+  assert.match(rulesText, /match \/caseFinances\/\{caseId\}[\s\S]*allow read, delete: if isWorkspaceOwner\(workspaceId\)/);
+  assert.match(rulesText, /match \/caseFinances\/\{caseId\}[\s\S]*allow create, update: if isWorkspaceOwner\(workspaceId\)/);
+
+  // Membership must require active status and verified invitation email
+  assert.match(rulesText, /function isActiveJunior\(workspaceId\)[\s\S]*\.data\.status == 'active'/);
+  assert.match(rulesText, /inviteeEmail == request\.auth\.token\.email\.lower\(\)/);
+
+  // Activity log is append-only and never exposes financial fields
+  assert.match(rulesText, /match \/caseActivity\/\{activityId\}[\s\S]*allow update, delete: if false/);
 });

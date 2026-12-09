@@ -2,9 +2,10 @@
 
 import { usePathname, useRouter } from 'next/navigation';
 import Link from 'next/link';
+import { useStore } from '@/lib/store';
 import { Scale, Home, Clock, Folder, Calendar, IndianRupee, Plus, FilePlus2 } from 'lucide-react';
 
-const items = [
+const allItems = [
   { path: '/', label: 'Home', icon: Home },
   { path: '/today', label: 'Today', icon: Clock },
   { path: '/cases', label: 'Cases', icon: Folder },
@@ -15,6 +16,10 @@ const items = [
 export function BottomNav() {
   const pathname = usePathname();
   const router = useRouter();
+  const { workspaceRole } = useStore();
+  const items = workspaceRole === 'junior'
+    ? allItems.filter((item) => item.path !== '/fees')
+    : allItems;
 
   const isActive = (path: string) => {
     if (path === '/') return pathname === '/';
