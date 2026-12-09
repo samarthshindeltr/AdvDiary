@@ -4,7 +4,7 @@ import {
   type ReactNode
 } from 'react';
 import {
-  collection, doc, onSnapshot, onSnapshotsInSync, setDoc, updateDoc,
+  collection, doc, limit, onSnapshot, onSnapshotsInSync, setDoc, updateDoc,
   query, orderBy, serverTimestamp, Timestamp, writeBatch, runTransaction, deleteField,
   waitForPendingWrites, type Unsubscribe
 } from 'firebase/firestore';
@@ -982,9 +982,27 @@ export function DataProvider({ children }: { children: ReactNode }) {
     }, 0);
 
     const hearingUnsubs = new Map<string, Unsubscribe>();
+    let cacheSaveTimer: number | null = null;
+    let latestCasesSnapshot: Case[] = [];
+    let latestHearingsSnapshot: Hearing[] = [];
+    const scheduleCloudCacheSave = () => {
+      if (cacheSaveTimer !== null) window.clearTimeout(cacheSaveTimer);
+      cacheSaveTimer = window.setTimeout(() => {
+        cacheSaveTimer = null;
+        saveCloudCache(
+          scopeKey,
+          isSenior
+            ? latestCasesSnapshot
+            : latestCasesSnapshot.map(c => ({ ...c, fee: undefined, feesPaid: undefined })),
+          latestHearingsSnapshot
+        );
+      }, 150);
+    };
+
     const casesQ = query(casesCol(wsId), orderBy('createdAt', 'desc'));
     const unsubCases = onSnapshot(casesQ, { includeMetadataChanges: true }, (snap) => {
       const newCases = snap.docs.map(d => docToCase(d.id, d.data() as Record<string, unknown>));
+      latestCasesSnapshot = newCases;
 
       // Non-destructive lazy migration of any legacy fee/feesPaid fields from shared case docs to caseFinances
       if (isSenior && navigator.onLine) {
@@ -1030,11 +1048,7 @@ export function DataProvider({ children }: { children: ReactNode }) {
       }
       if (!snap.metadata.fromCache) {
         hasServerSnapshotRef.current = true;
-        saveCloudCache(
-          scopeKey,
-          isSenior ? newCases : newCases.map(c => ({ ...c, fee: undefined, feesPaid: undefined })),
-          loadCloudCache(scopeKey).hearings
-        );
+        scheduleCloudCacheSave();
       }
 
       const hasSdkPending = pendingWriteSourcesRef.current.size > 0;
@@ -1089,8 +1103,9 @@ export function DataProvider({ children }: { children: ReactNode }) {
           setBaseHearings(prev => {
             const others = prev.filter(h => h.caseId !== c.id);
             const merged = [...others, ...caseHearings];
+            latestHearingsSnapshot = merged;
             if (!hSnap.metadata.fromCache) {
-              saveCloudCache(scopeKey, newCases, merged);
+              scheduleCloudCacheSave();
             }
             return merged;
           });
@@ -1128,14 +1143,15 @@ export function DataProvider({ children }: { children: ReactNode }) {
       });
     }
 
-    // Activity feed subscription
-    const actQ = query(caseActivityCol(wsId), orderBy('createdAt', 'desc'));
+    // Activity feed subscription (bounded to latest 50 entries for fast loads)
+    const actQ = query(caseActivityCol(wsId), orderBy('createdAt', 'desc'), limit(50));
     const unsubActivity = onSnapshot(actQ, (aSnap) => {
       setBaseActivities(aSnap.docs.map(d => docToCaseActivity(d.id, d.data() as Record<string, unknown>)));
     });
 
     return () => {
       window.clearTimeout(hydrateTimer);
+      if (cacheSaveTimer !== null) window.clearTimeout(cacheSaveTimer);
       unsubCases();
       unsubFinances();
       unsubActivity();
