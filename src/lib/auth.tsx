@@ -23,12 +23,8 @@ import {
   subscribeToLocalProfilePhotoChanges,
 } from "@/lib/profile-photo";
 
-const GUEST_NAME_KEY = "advdiary-guest-name";
-const GUEST_PHOTO_KEY = "guest";
-
 interface AuthCtx {
   user: User | null;
-  isGuest: boolean;
   displayName: string;
   photoURL: string;
   profileError: string | null;
@@ -48,18 +44,9 @@ function shouldUseGoogleRedirect() {
     (navigator.maxTouchPoints > 1 && /Macintosh/i.test(userAgent));
 }
 
-function getGuestDisplayName(): string {
-  try {
-    const saved = localStorage.getItem(GUEST_NAME_KEY);
-    return saved && saved.trim() ? saved.trim() : "Adv. Sharma";
-  } catch {
-    return "Adv. Sharma";
-  }
-}
-
 export function AuthProvider({ children }: { children: ReactNode }) {
   const [user, setUser] = useState<User | null>(null);
-  const [displayName, setDisplayName] = useState("Adv. Sharma");
+  const [displayName, setDisplayName] = useState("Advocate");
   const [photoURL, setPhotoURL] = useState("");
   const [profileError, setProfileError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
@@ -127,12 +114,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           }
         );
       } else {
-        setDisplayName(getGuestDisplayName());
-        void loadLocalPhoto(GUEST_PHOTO_KEY, currentGeneration);
-        unsubscribeLocalPhoto = subscribeToLocalProfilePhotoChanges(
-          GUEST_PHOTO_KEY,
-          () => { void loadLocalPhoto(GUEST_PHOTO_KEY, currentGeneration); }
-        );
+        setDisplayName("Advocate");
       }
     });
 
@@ -163,10 +145,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     }
 
     if (!user) {
-      localStorage.setItem(GUEST_NAME_KEY, trimmedName);
-      setDisplayName(trimmedName);
-      setProfileError(null);
-      return;
+      throw new Error("Please sign in with Google to update your profile.");
     }
 
     if (!user.email) throw new Error("A verified account email is required");
@@ -193,7 +172,11 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       throw new Error("Choose an image smaller than 5 MB.");
     }
 
-    const photoKey = user ? user.uid : GUEST_PHOTO_KEY;
+    if (!user) {
+      throw new Error("Please sign in with Google to update your profile photo.");
+    }
+
+    const photoKey = user.uid;
 
     if (file) {
       await saveLocalProfilePhoto(photoKey, file);
@@ -255,7 +238,6 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   return (
     <AuthContext.Provider value={{
       user,
-      isGuest: !user,
       displayName,
       photoURL,
       profileError,

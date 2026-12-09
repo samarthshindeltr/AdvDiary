@@ -7,7 +7,6 @@ import { ConflictDialog } from "@/components/conflict-dialog";
 
 export function SyncStatusBanner() {
   const {
-    isGuestMode,
     isOnline,
     justCameOnline,
     syncStatus,
@@ -59,7 +58,7 @@ export function SyncStatusBanner() {
       };
     }
     return {
-      label: isGuestMode ? "Online · Local Guest Mode" : "Online",
+      label: "Online",
       icon: Wifi,
       cls: "border-border bg-card text-muted-foreground",
     };

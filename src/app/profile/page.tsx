@@ -6,8 +6,8 @@ import { useStore } from '@/lib/store';
 import { useAuth } from '@/lib/auth';
 import { useTheme } from '@/components/theme-watcher';
 import {
-  User, Moon, Sun, LogOut, LogIn, ShieldCheck, Pencil, Check, X,
-  Camera, Trash2, RotateCcw, ArrowLeft, Download, Upload, Database, AlertTriangle,
+  User, Moon, Sun, LogOut, ShieldCheck, Pencil, Check, X,
+  Camera, Trash2, ArrowLeft, Download, Upload, Database,
 } from 'lucide-react';
 import { toast } from '@/components/ui/toast';
 import { ConfirmDialog } from '@/components/confirm-dialog';
@@ -25,8 +25,8 @@ import {
 import { downloadBlobFile } from '@/lib/pdf';
 
 export default function ProfilePage() {
-  const { cases, hearings, isGuestMode, resetGuestSampleData, restoreBackup } = useStore();
-  const { user, isGuest, displayName, photoURL, profileError, authError, signInWithGoogle, updateDisplayName, updateProfilePhoto, logout } = useAuth();
+  const { cases, hearings, restoreBackup } = useStore();
+  const { user, displayName, photoURL, profileError, authError, updateDisplayName, updateProfilePhoto, logout } = useAuth();
   const { isDark, toggleTheme } = useTheme();
   const [loggingOut, setLoggingOut] = useState(false);
   const [editingName, setEditingName] = useState(false);
@@ -35,7 +35,6 @@ export default function ProfilePage() {
   const [photoFile, setPhotoFile] = useState<File | null>(null);
   const [photoPreview, setPhotoPreview] = useState<string | null>(null);
   const [savingPhoto, setSavingPhoto] = useState(false);
-  const [confirmResetOpen, setConfirmResetOpen] = useState(false);
   const [exportingBackup, setExportingBackup] = useState(false);
   const [restoringBackup, setRestoringBackup] = useState(false);
   const [pendingRestore, setPendingRestore] = useState<{ backup: VerifiedBackup; plan: RestorePlan } | null>(null);
@@ -148,7 +147,7 @@ export default function ProfilePage() {
     if (exportingBackup) return;
     setExportingBackup(true);
     try {
-      const accountLabel = user?.email || displayName || 'Local Guest Mode';
+      const accountLabel = user?.email || displayName || 'Advocate';
       const { json, filename, counts } = await buildBackupFile({ cases, hearings, accountLabel });
       const blob = new Blob([json], { type: 'application/json' });
       downloadBlobFile(blob, filename);
@@ -275,27 +274,11 @@ export default function ProfilePage() {
                     </button>
                   </>
                 )}
-                <div className="text-sm text-muted-foreground truncate">{user?.email || 'Stored locally in this browser'}</div>
-                {isGuest ? (
-                  <div className="mt-2.5 flex flex-wrap items-center gap-2">
-                    <span className="inline-flex items-center gap-1 rounded-full bg-amber-500/10 px-2.5 py-0.5 text-[11px] font-semibold text-amber-700 dark:text-amber-300">
-                      Local Guest Mode
-                    </span>
-                    <button
-                      type="button"
-                      onClick={signInWithGoogle}
-                      className="inline-flex items-center gap-1.5 rounded-lg bg-navy-900 dark:bg-navy-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-navy-800 dark:hover:bg-navy-700 transition-colors"
-                    >
-                      <LogIn className="size-3.5" />
-                      Sign in with Google
-                    </button>
-                  </div>
-                ) : (
-                  <div className="flex items-center gap-1 text-xs text-green-600 dark:text-green-400 font-medium mt-0.5">
-                    <ShieldCheck className="w-3.5 h-3.5" />
-                    Signed in with Google
-                  </div>
-                )}
+                <div className="text-sm text-muted-foreground truncate">{user?.email || 'Signed-in account'}</div>
+                <div className="flex items-center gap-1 text-xs text-green-600 dark:text-green-400 font-medium mt-0.5">
+                  <ShieldCheck className="w-3.5 h-3.5" />
+                  Signed in with Google
+                </div>
                 {authError && <p role="alert" className="mt-2 text-xs text-red-status">{authError}</p>}
                 <div className="mt-4 border-t border-border pt-3">
                   <input
@@ -363,28 +346,16 @@ export default function ProfilePage() {
 
             <div className="h-px bg-border mx-4" />
 
-            {isGuestMode ? (
-              <button
-                onClick={() => setConfirmResetOpen(true)}
-                className="flex items-center gap-3 w-full px-4 py-3.5 hover:bg-muted/50 transition-colors"
-              >
-                <RotateCcw className="w-5 h-5 text-navy-700 dark:text-slate-300" />
-                <span className="text-sm font-medium text-card-foreground">
-                  Reset Sample Cases
-                </span>
-              </button>
-            ) : (
-              <button
-                onClick={handleLogout}
-                disabled={loggingOut}
-                className="flex items-center gap-3 w-full px-4 py-3.5 hover:bg-muted/50 transition-colors disabled:opacity-60"
-              >
-                <LogOut className="w-5 h-5 text-red-status" />
-                <span className="text-sm font-medium text-red-status">
-                  {loggingOut ? 'Signing out…' : 'Sign Out'}
-                </span>
-              </button>
-            )}
+            <button
+              onClick={handleLogout}
+              disabled={loggingOut}
+              className="flex items-center gap-3 w-full px-4 py-3.5 hover:bg-muted/50 transition-colors disabled:opacity-60"
+            >
+              <LogOut className="w-5 h-5 text-red-status" />
+              <span className="text-sm font-medium text-red-status">
+                {loggingOut ? 'Signing out…' : 'Sign Out'}
+              </span>
+            </button>
           </div>
         </div>
 
@@ -409,9 +380,7 @@ export default function ProfilePage() {
                 <div>
                   <h2 className="text-sm font-bold text-card-foreground">Data Protection &amp; Backups</h2>
                   <p className="text-xs text-muted-foreground">
-                    {isGuest
-                      ? 'Currently using local browser storage'
-                      : 'Cloud Firestore database — independent of website hosting'}
+                    Cloud Firestore database — independent of website hosting
                   </p>
                 </div>
               </div>
@@ -425,15 +394,6 @@ export default function ProfilePage() {
                 {backupReminder.isDue ? 'Backup Due' : 'Up to Date'}
               </span>
             </div>
-
-            {isGuest && (
-              <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 p-3 text-xs text-amber-800 dark:text-amber-200 flex items-start gap-2">
-                <AlertTriangle className="size-4 shrink-0 mt-0.5" />
-                <span>
-                  Local Guest Mode records live only in this browser. Sign in with Google for automatic Firebase synchronization across devices, or download regular JSON backups below.
-                </span>
-              </div>
-            )}
 
             <div className="rounded-xl border border-border bg-background p-3 text-xs space-y-1">
               <div className="flex justify-between gap-2">
@@ -489,19 +449,6 @@ export default function ProfilePage() {
           </div>
         </div>
       </div>
-
-      <ConfirmDialog
-        open={confirmResetOpen}
-        onOpenChange={setConfirmResetOpen}
-        title="Reset local sample cases?"
-        description="This replaces only the local Guest Mode cases stored in this browser with the default sample dataset. Cloud Firestore data is untouched."
-        confirmLabel="Reset Sample Cases"
-        destructive
-        onConfirm={() => {
-          resetGuestSampleData();
-          setConfirmResetOpen(false);
-        }}
-      />
 
       <ConfirmDialog
         open={Boolean(pendingRestore)}

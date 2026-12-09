@@ -1,24 +1,21 @@
 "use client";
-import Image from 'next/image';
 import Link from 'next/link';
-import { useMemo, useState } from 'react';
+import { useMemo } from 'react';
 import { useStore } from '@/lib/store';
 import { useAuth } from '@/lib/auth';
 import { buildDocketSummary } from '@/lib/docket';
-import { ConfirmDialog } from '@/components/confirm-dialog';
 import { SummaryCard } from '@/components/summary-card';
 import { useTheme } from '@/components/theme-watcher';
 import {
-  Plus, CalendarClock, User, Settings,
-  Sun, Moon, LogIn, LogOut, RotateCcw, ShieldCheck,
+  Plus, CalendarClock, Settings,
+  Sun, Moon, LogOut, ShieldCheck,
 } from 'lucide-react';
 import { format } from 'date-fns';
 
 export default function HomePage() {
-  const { cases, hearings, isGuestMode, resetGuestSampleData } = useStore();
-  const { user, isGuest, displayName, photoURL, signInWithGoogle, logout } = useAuth();
-  const { isDark, setDark } = useTheme();
-  const [confirmResetOpen, setConfirmResetOpen] = useState(false);
+  const { cases, hearings } = useStore();
+  const { user, displayName, logout } = useAuth();
+  const { isDark, toggleTheme } = useTheme();
 
   const docket = useMemo(
     () => buildDocketSummary(cases, hearings),
@@ -33,16 +30,27 @@ export default function HomePage() {
   })();
 
   const userName = displayName || user?.displayName || 'Advocate';
-  const initials = userName
-    .split(/\s+/)
-    .map(part => part[0])
-    .join('')
-    .slice(0, 2)
-    .toUpperCase() || 'AD';
+
+  const themeToggleBtn = (
+    <button
+      type="button"
+      onClick={toggleTheme}
+      aria-label={isDark ? 'Switch to Day Mode' : 'Switch to Night Mode'}
+      aria-pressed={isDark}
+      title={isDark ? 'Night Mode (On)' : 'Day Mode (Off)'}
+      className="flex size-10 shrink-0 items-center justify-center rounded-full border border-border bg-card text-foreground shadow-sm transition-colors hover:bg-muted active:scale-95"
+    >
+      {isDark ? (
+        <Moon className="size-[18px] text-sky-400" />
+      ) : (
+        <Sun className="size-[18px] text-amber-500" />
+      )}
+    </button>
+  );
 
   return (
     <div className="page-enter">
-      {/* Desktop Sticky Top Header with New Case */}
+      {/* Desktop Sticky Top Header with New Case & Theme Toggle */}
       <div className="hidden lg:flex sticky top-3 z-30 mb-5 items-center justify-between gap-4 rounded-2xl border border-border bg-card/90 px-5 py-3.5 shadow-sm backdrop-blur-md">
         <div>
           <div className="text-xs font-medium text-muted-foreground">{greeting}</div>
@@ -59,17 +67,7 @@ export default function HomePage() {
             <Plus className="size-4" strokeWidth={2.5} />
             New Case
           </Link>
-          <Link
-            href="/profile"
-            aria-label="Open profile"
-            className="flex size-10 items-center justify-center overflow-hidden rounded-full border-2 border-border bg-muted transition-transform hover:scale-105"
-          >
-            {photoURL ? (
-              <Image src={photoURL} alt="Profile Photo" width={40} height={40} unoptimized className="size-full object-cover" />
-            ) : (
-              <span className="text-xs font-bold text-foreground">{initials}</span>
-            )}
-          </Link>
+          {themeToggleBtn}
         </div>
       </div>
 
@@ -80,17 +78,7 @@ export default function HomePage() {
           <h1 className="text-xl font-bold text-foreground tracking-tight">{userName}</h1>
           <div className="text-[13px] text-muted-foreground mt-0.5">{format(new Date(), 'EEEE, d MMMM yyyy')}</div>
         </div>
-        <Link
-          href="/profile"
-          aria-label="Open profile"
-          className="flex size-11 shrink-0 items-center justify-center overflow-hidden rounded-full border-2 border-border bg-muted shadow-sm"
-        >
-          {photoURL ? (
-            <Image src={photoURL} alt="Profile Photo" width={44} height={44} unoptimized className="size-full object-cover" />
-          ) : (
-            <span className="text-sm font-bold text-foreground">{initials}</span>
-          )}
-        </Link>
+        {themeToggleBtn}
       </div>
 
       {/* Today's Docket — 3 Statistics */}
@@ -106,7 +94,7 @@ export default function HomePage() {
           <div className="text-[11px] font-bold text-muted-foreground uppercase tracking-[0.12em] mb-3">
             Quick Actions
           </div>
-          <div className="motion-stagger grid grid-cols-2 lg:grid-cols-4 gap-3">
+          <div className="motion-stagger grid grid-cols-1 sm:grid-cols-3 gap-3">
             <Link
               href="/new-case"
               className="surface-card kpi-card p-4 text-left flex items-center gap-3 hover:border-navy-700/40"
@@ -136,19 +124,6 @@ export default function HomePage() {
             </Link>
 
             <Link
-              href="/profile"
-              className="surface-card kpi-card p-4 flex items-center gap-3 hover:border-navy-700/40"
-            >
-              <span className="flex size-10 shrink-0 items-center justify-center rounded-xl bg-emerald-500/15 text-emerald-600 dark:text-emerald-400">
-                <User className="size-5" />
-              </span>
-              <div className="min-w-0">
-                <div className="text-sm font-semibold text-card-foreground truncate">Profile</div>
-                <div className="text-[11px] text-muted-foreground truncate">Advocate details</div>
-              </div>
-            </Link>
-
-            <Link
               href="/profile#settings"
               className="surface-card kpi-card p-4 flex items-center gap-3 hover:border-navy-700/40"
             >
@@ -157,123 +132,38 @@ export default function HomePage() {
               </span>
               <div className="min-w-0">
                 <div className="text-sm font-semibold text-card-foreground truncate">Settings</div>
-                <div className="text-[11px] text-muted-foreground truncate">Theme &amp; account</div>
+                <div className="text-[11px] text-muted-foreground truncate">Account &amp; backups</div>
               </div>
             </Link>
           </div>
         </section>
 
-        {/* Secondary Workspace Controls: Theme Selection & Account */}
-        <section aria-label="Preferences and account" className="grid grid-cols-1 md:grid-cols-2 gap-3">
-          {/* Theme Selection */}
-          <div className="surface-card p-4 flex flex-col justify-between gap-3">
+        {/* Account & Sync */}
+        <section aria-label="Account and sync">
+          <div className="surface-card p-4 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
             <div>
-              <h2 className="text-sm font-bold text-card-foreground">Theme Selection</h2>
-              <p className="text-xs text-muted-foreground mt-0.5">
-                Switch immediately between Day Mode and Night Mode across all screens.
-              </p>
-            </div>
-            <div className="grid grid-cols-2 gap-2">
-              <button
-                type="button"
-                onClick={() => setDark(false)}
-                aria-pressed={!isDark}
-                className={`flex min-h-10 items-center justify-center gap-2 rounded-xl border text-xs font-semibold transition-all ${
-                  !isDark
-                    ? 'border-navy-900 bg-navy-900 text-white shadow-sm'
-                    : 'border-border bg-background text-muted-foreground hover:text-foreground'
-                }`}
-              >
-                <Sun className="size-4" />
-                Day Mode
-              </button>
-              <button
-                type="button"
-                onClick={() => setDark(true)}
-                aria-pressed={isDark}
-                className={`flex min-h-10 items-center justify-center gap-2 rounded-xl border text-xs font-semibold transition-all ${
-                  isDark
-                    ? 'border-navy-600 bg-navy-600 text-white shadow-sm'
-                    : 'border-border bg-background text-muted-foreground hover:text-foreground'
-                }`}
-              >
-                <Moon className="size-4" />
-                Night Mode
-              </button>
-            </div>
-          </div>
-
-          {/* Account & Secondary Options */}
-          <div className="surface-card p-4 flex flex-col justify-between gap-3">
-            <div>
-              <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
                 <h2 className="text-sm font-bold text-card-foreground">Account &amp; Sync</h2>
-                {isGuest ? (
-                  <span className="rounded-full bg-amber-500/15 px-2.5 py-0.5 text-[11px] font-semibold text-amber-700 dark:text-amber-300">
-                    Local Guest Mode
-                  </span>
-                ) : (
-                  <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/15 px-2.5 py-0.5 text-[11px] font-semibold text-emerald-700 dark:text-emerald-300">
-                    <ShieldCheck className="size-3" /> Cloud Synced
-                  </span>
-                )}
+                <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/15 px-2.5 py-0.5 text-[11px] font-semibold text-emerald-700 dark:text-emerald-300">
+                  <ShieldCheck className="size-3" /> Cloud Synced
+                </span>
               </div>
               <p className="text-xs text-muted-foreground mt-0.5">
-                {isGuest
-                  ? 'Cases are saved locally on this device. Sign in with Google to sync across devices.'
-                  : `Signed in as ${user?.email || userName}.`}
+                Signed in as {user?.email || userName}.
               </p>
             </div>
 
-            <div className="flex flex-wrap gap-2">
-              {isGuest ? (
-                <>
-                  <button
-                    type="button"
-                    onClick={signInWithGoogle}
-                    className="inline-flex min-h-10 flex-1 items-center justify-center gap-2 rounded-xl bg-navy-900 dark:bg-navy-600 px-3.5 text-xs font-semibold text-white transition-colors hover:bg-navy-800 dark:hover:bg-navy-700"
-                  >
-                    <LogIn className="size-3.5" />
-                    Sign in with Google
-                  </button>
-                  {isGuestMode && (
-                    <button
-                      type="button"
-                      onClick={() => setConfirmResetOpen(true)}
-                      className="inline-flex min-h-10 items-center justify-center gap-1.5 rounded-xl border border-border bg-background px-3 text-xs font-semibold text-foreground transition-colors hover:bg-muted"
-                    >
-                      <RotateCcw className="size-3.5" />
-                      Reset Demo
-                    </button>
-                  )}
-                </>
-              ) : (
-                <button
-                  type="button"
-                  onClick={() => void logout()}
-                  className="inline-flex min-h-10 items-center justify-center gap-2 rounded-xl border border-border bg-background px-3.5 text-xs font-semibold text-red-status transition-colors hover:bg-muted"
-                >
-                  <LogOut className="size-3.5" />
-                  Sign Out
-                </button>
-              )}
-            </div>
+            <button
+              type="button"
+              onClick={() => void logout()}
+              className="inline-flex min-h-10 items-center justify-center gap-2 rounded-xl border border-border bg-background px-3.5 text-xs font-semibold text-red-status transition-colors hover:bg-muted self-start sm:self-auto"
+            >
+              <LogOut className="size-3.5" />
+              Sign Out
+            </button>
           </div>
         </section>
       </div>
-
-      <ConfirmDialog
-        open={confirmResetOpen}
-        onOpenChange={setConfirmResetOpen}
-        title="Reset local sample cases?"
-        description="This replaces only the local Guest Mode cases stored in this browser with the default sample cases. Signed-in Cloud Firestore data is not affected."
-        confirmLabel="Reset Sample Cases"
-        destructive
-        onConfirm={() => {
-          resetGuestSampleData();
-          setConfirmResetOpen(false);
-        }}
-      />
     </div>
   );
 }

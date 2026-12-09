@@ -12,12 +12,6 @@ import { db } from '@/lib/firebase';
 import { useAuth } from '@/lib/auth';
 import { toast } from '@/components/ui/toast';
 import {
-  createSampleGuestData,
-  GUEST_CASES_KEY,
-  GUEST_HEARINGS_KEY,
-  GUEST_INIT_KEY,
-} from './guest-seed';
-import {
   planBackupRestore,
   type RestoreSummary,
   type VerifiedBackup,
@@ -150,47 +144,6 @@ function docToHearing(id: string, data: Record<string, unknown>): Hearing {
   };
 }
 
-function loadGuestStore(): { cases: Case[]; hearings: Hearing[] } {
-  try {
-    const initialized = localStorage.getItem(GUEST_INIT_KEY);
-    if (!initialized) {
-      const sample = createSampleGuestData();
-      localStorage.setItem(GUEST_CASES_KEY, JSON.stringify(sample.cases));
-      localStorage.setItem(GUEST_HEARINGS_KEY, JSON.stringify(sample.hearings));
-      localStorage.setItem(GUEST_INIT_KEY, '1');
-      return sample;
-    }
-    const rawCases = localStorage.getItem(GUEST_CASES_KEY);
-    const rawHearings = localStorage.getItem(GUEST_HEARINGS_KEY);
-    const parsedCases = rawCases ? (JSON.parse(rawCases) as Case[]) : [];
-    const parsedHearings = rawHearings ? (JSON.parse(rawHearings) as Hearing[]) : [];
-    return {
-      cases: Array.isArray(parsedCases) ? parsedCases : [],
-      hearings: Array.isArray(parsedHearings) ? parsedHearings : [],
-    };
-  } catch {
-    return createSampleGuestData();
-  }
-}
-
-function saveGuestCases(next: Case[]) {
-  try {
-    localStorage.setItem(GUEST_CASES_KEY, JSON.stringify(next));
-    localStorage.setItem(GUEST_INIT_KEY, '1');
-  } catch {
-    // Ignore storage quota errors in restricted browsing contexts
-  }
-}
-
-function saveGuestHearings(next: Hearing[]) {
-  try {
-    localStorage.setItem(GUEST_HEARINGS_KEY, JSON.stringify(next));
-    localStorage.setItem(GUEST_INIT_KEY, '1');
-  } catch {
-    // Ignore storage quota errors in restricted browsing contexts
-  }
-}
-
 // ── Firestore paths ───────────────────────────────────────────────────────────
 const casesCol = (uid: string) => collection(db, 'users', uid, 'cases');
 const caseDoc  = (uid: string, caseId: string) => doc(db, 'users', uid, 'cases', caseId);
@@ -204,7 +157,6 @@ interface StoreCtx {
   cases: Case[];
   hearings: Hearing[];
   loaded: boolean;
-  isGuestMode: boolean;
   isOnline: boolean;
   justCameOnline: boolean;
   syncStatus: SyncStatusKind;
@@ -213,7 +165,6 @@ interface StoreCtx {
   conflicts: SyncConflict[];
   retrySync: () => Promise<void>;
   resolveConflict: (conflictId: string, strategy: ConflictStrategy) => Promise<void>;
-  resetGuestSampleData: () => void;
   addCase: (d: Partial<Case>) => Promise<Case>;
   ensureInitialHearing: (caseId: string, date: string) => Promise<void>;
   updateCase: (id: string, d: Partial<Case>) => Promise<void>;
@@ -685,16 +636,15 @@ export function DataProvider({ children }: { children: ReactNode }) {
     return () => unsubSync();
   }, [user, updateSyncStatus]);
 
-  // Subscribe to Firestore when signed in, or load local Guest workspace when signed out.
+  // Subscribe to Firestore when signed in, or clear workspace when signed out.
   useEffect(() => {
     pendingWriteSourcesRef.current.clear();
     hasServerSnapshotRef.current = false;
     if (!user) {
       uidRef.current = null;
       const timer = window.setTimeout(() => {
-        const guestData = loadGuestStore();
-        setBaseCases(guestData.cases);
-        setBaseHearings(guestData.hearings);
+        setBaseCases([]);
+        setBaseHearings([]);
         setOutbox([]);
         setConflicts([]);
         setSdkPendingWrites(false);
@@ -838,20 +788,14 @@ export function DataProvider({ children }: { children: ReactNode }) {
     };
   }, [user, flushOutbox, updateSyncStatus]);
 
-  const resetGuestSampleData = useCallback(() => {
-    if (user) return;
-    const sample = createSampleGuestData();
-    saveGuestCases(sample.cases);
-    saveGuestHearings(sample.hearings);
-    setBaseCases(sample.cases);
-    setBaseHearings(sample.hearings);
-    toast.add({ type: 'success', title: 'Sample data restored' });
-  }, [user]);
-
   // ── CASE CRUD ─────────────────────────────────────────────────────────────
   const addCase = useCallback(async (d: Partial<Case>): Promise<Case> => {
+    if (!user) {
+      throw new Error('Please sign in with Google to create a case.');
+    }
     const id = genId();
     const isoNow = nowISO();
+    const uid = user.uid;
     const returned: Case = {
       id,
       clientName: d.clientName || '',
@@ -868,39 +812,13 @@ export function DataProvider({ children }: { children: ReactNode }) {
       feesPaid: d.feesPaid,
       notes: d.notes,
       nextHearingDate: d.nextHearingDate || null,
-      ownerId: user ? user.uid : 'guest',
+      ownerId: uid,
       members: {},
       memberIds: [],
       createdAt: isoNow,
       updatedAt: isoNow,
       deletedAt: null,
     };
-
-    if (!user) {
-      setBaseCases(prev => {
-        const next = [returned, ...prev];
-        saveGuestCases(next);
-        return next;
-      });
-      if (d.nextHearingDate) {
-        const initialHearing: Hearing = {
-          id: `initial-${d.nextHearingDate}`,
-          caseId: id,
-          date: d.nextHearingDate,
-          completed: false,
-          createdAt: isoNow,
-          updatedAt: isoNow,
-        };
-        setBaseHearings(prev => {
-          const next = [...prev, initialHearing];
-          saveGuestHearings(next);
-          return next;
-        });
-      }
-      return returned;
-    }
-
-    const uid = user.uid;
     const mutation: OutboxMutation = {
       mutationId: genId(),
       kind: 'addCase',
@@ -946,22 +864,8 @@ export function DataProvider({ children }: { children: ReactNode }) {
   }, [user, queueMutation, updateSyncStatus]);
 
   const ensureInitialHearing = useCallback(async (caseId: string, date: string): Promise<void> => {
+    if (!user || isOfflineBrowser()) return;
     const initialId = `initial-${date}`;
-    if (!user) {
-      const isoNow = nowISO();
-      setBaseHearings(prev => {
-        if (prev.some(h => h.caseId === caseId && (h.id === initialId || h.date === date))) return prev;
-        const next: Hearing[] = [
-          ...prev,
-          { id: initialId, caseId, date, completed: false, createdAt: isoNow, updatedAt: isoNow },
-        ];
-        saveGuestHearings(next);
-        return next;
-      });
-      return;
-    }
-
-    if (isOfflineBrowser()) return;
 
     const uid = user.uid;
     const initialHearingRef = hearingDoc(uid, caseId, initialId);
@@ -980,19 +884,7 @@ export function DataProvider({ children }: { children: ReactNode }) {
 
   const updateCase = useCallback(async (id: string, d: Partial<Case>): Promise<void> => {
     if (!user) {
-      const isoNow = nowISO();
-      const next = baseCases.map(c => c.id === id
-        ? { ...c, ...d, id: c.id, ownerId: c.ownerId, createdAt: c.createdAt, updatedAt: isoNow }
-        : c);
-      if (next.every(c => c.id !== id)) throw new Error('This case could not be found. Refresh the page and try again.');
-      try {
-        localStorage.setItem(GUEST_CASES_KEY, JSON.stringify(next));
-        localStorage.setItem(GUEST_INIT_KEY, '1');
-      } catch {
-        throw new Error('Your browser blocked local storage, so these changes could not be saved. Allow site storage and try again.');
-      }
-      setBaseCases(next);
-      return;
+      throw new Error('Please sign in with Google to update this case.');
     }
 
     const uid = user.uid;
@@ -1057,22 +949,11 @@ export function DataProvider({ children }: { children: ReactNode }) {
       updateSyncStatus('failed');
       throw error;
     }
-  }, [user, baseCases, rawCases, queueMutation, updateSyncStatus]);
+  }, [user, rawCases, queueMutation, updateSyncStatus]);
 
   const deleteCase = useCallback(async (id: string): Promise<void> => {
     if (!user) {
-      const isoNow = nowISO();
-      setBaseCases(prev => {
-        const next = prev.map(c => (c.id === id ? { ...c, deletedAt: isoNow, updatedAt: isoNow } : c));
-        saveGuestCases(next);
-        return next;
-      });
-      setBaseHearings(prev => {
-        const next = prev.filter(h => h.caseId !== id);
-        saveGuestHearings(next);
-        return next;
-      });
-      return;
+      throw new Error('Please sign in with Google to delete this case.');
     }
 
     const uid = user.uid;
@@ -1147,6 +1028,9 @@ export function DataProvider({ children }: { children: ReactNode }) {
   const addHearing = useCallback(async (
     d: Partial<Hearing> & { caseId: string; date: string }
   ): Promise<Hearing> => {
+    if (!user) {
+      throw new Error('Please sign in with Google to add a hearing.');
+    }
     const id = genId();
     const isoNow = nowISO();
     const returnedHearing: Hearing = {
@@ -1159,22 +1043,6 @@ export function DataProvider({ children }: { children: ReactNode }) {
       createdAt: isoNow,
       updatedAt: isoNow,
     };
-
-    if (!user) {
-      const merged = [...hearings.filter(h => h.caseId === d.caseId), returnedHearing];
-      const nextDate = computeNextDate(d.caseId, merged);
-      setBaseHearings(prev => {
-        const next = [...prev, returnedHearing];
-        saveGuestHearings(next);
-        return next;
-      });
-      setBaseCases(prev => {
-        const next = prev.map(c => (c.id === d.caseId ? { ...c, nextHearingDate: nextDate, updatedAt: isoNow } : c));
-        saveGuestCases(next);
-        return next;
-      });
-      return returnedHearing;
-    }
 
     const uid = user.uid;
     const merged = [...hearings.filter(h => h.caseId === d.caseId), returnedHearing];
@@ -1246,25 +1114,11 @@ export function DataProvider({ children }: { children: ReactNode }) {
   }, [user, hearings, rawCases, recalcNextHearing, queueMutation, updateSyncStatus]);
 
   const updateHearing = useCallback(async (id: string, d: Partial<Hearing>): Promise<void> => {
+    if (!user) {
+      throw new Error('Please sign in with Google to update this hearing.');
+    }
     const hearing = hearings.find(h => h.id === id);
     if (!hearing) throw new Error('Hearing not found');
-
-    if (!user) {
-      const isoNow = nowISO();
-      const updatedHearing = { ...hearing, ...d, id, caseId: hearing.caseId, updatedAt: isoNow };
-      const nextHearings = hearings.map(h => (h.id === id ? updatedHearing : h));
-      saveGuestHearings(nextHearings);
-      setBaseHearings(nextHearings);
-      if (d.completed !== undefined || d.date !== undefined) {
-        const nextDate = computeNextDate(hearing.caseId, nextHearings);
-        setBaseCases(prev => {
-          const next = prev.map(c => (c.id === hearing.caseId ? { ...c, nextHearingDate: nextDate, updatedAt: isoNow } : c));
-          saveGuestCases(next);
-          return next;
-        });
-      }
-      return;
-    }
 
     const uid = user.uid;
     const isoNow = nowISO();
@@ -1363,20 +1217,10 @@ export function DataProvider({ children }: { children: ReactNode }) {
   }, [user, hearings, rawCases, recalcNextHearing, queueMutation, updateSyncStatus]);
 
   const deleteHearing = useCallback(async (caseId: string, id: string): Promise<void> => {
-    const targetHearing = hearings.find(h => h.caseId === caseId && h.id === id);
     if (!user) {
-      const isoNow = nowISO();
-      const remaining = hearings.filter(h => !(h.caseId === caseId && h.id === id));
-      saveGuestHearings(remaining);
-      setBaseHearings(remaining);
-      const nextDate = computeNextDate(caseId, remaining);
-      setBaseCases(prev => {
-        const next = prev.map(c => (c.id === caseId ? { ...c, nextHearingDate: nextDate, updatedAt: isoNow } : c));
-        saveGuestCases(next);
-        return next;
-      });
-      return;
+      throw new Error('Please sign in with Google to delete this hearing.');
     }
+    const targetHearing = hearings.find(h => h.caseId === caseId && h.id === id);
 
     const uid = user.uid;
     const isoNow = nowISO();
@@ -1609,27 +1453,15 @@ export function DataProvider({ children }: { children: ReactNode }) {
   }, [conflicts, hearings, queueMutation, recalcNextHearing]);
 
   const restoreBackup = useCallback(async (backup: VerifiedBackup): Promise<RestoreSummary> => {
+    if (!user) {
+      throw new Error('Please sign in with Google to restore a backup.');
+    }
     const plan = planBackupRestore({
       existingCases: rawCases,
       existingHearings: hearings,
       backupCases: backup.cases,
       backupHearings: backup.hearings,
     });
-
-    if (!user) {
-      saveGuestCases(plan.mergedCases);
-      saveGuestHearings(plan.mergedHearings);
-      setBaseCases(plan.mergedCases);
-      setBaseHearings(plan.mergedHearings);
-      return {
-        casesAdded: plan.casesToAdd.length,
-        casesUpdated: plan.casesToUpdate.length,
-        casesPreserved: plan.casesSkippedNewer,
-        hearingsAdded: plan.hearingsToAdd.length,
-        hearingsUpdated: plan.hearingsToUpdate.length,
-        hearingsPreserved: plan.hearingsSkippedNewer,
-      };
-    }
 
     const uid = user.uid;
     if (isOfflineBrowser()) {
@@ -1812,7 +1644,6 @@ export function DataProvider({ children }: { children: ReactNode }) {
       cases: rawCases.filter(c => !c.deletedAt),
       hearings,
       loaded,
-      isGuestMode: !user,
       isOnline,
       justCameOnline,
       syncStatus,
@@ -1821,7 +1652,6 @@ export function DataProvider({ children }: { children: ReactNode }) {
       conflicts,
       retrySync,
       resolveConflict,
-      resetGuestSampleData,
       addCase, ensureInitialHearing, updateCase, deleteCase, getCase, getCaseHearings,
       addHearing, updateHearing, deleteHearing,
       restoreBackup,

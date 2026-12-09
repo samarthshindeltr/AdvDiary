@@ -3,7 +3,6 @@
 import { useState } from "react";
 import { Bell, BellOff, BellRing, AlertTriangle, CheckCircle2, Info } from "lucide-react";
 import { useReminders } from "@/components/reminder-context";
-import { useAuth } from "@/lib/auth";
 import { toast } from "@/components/ui/toast";
 import { formatHearingDateReadable } from "@/lib/reminders";
 
@@ -16,7 +15,6 @@ export function NotificationSettingsCard() {
     disableReminders,
     sendTestNotification,
   } = useReminders();
-  const { isGuest } = useAuth();
   const [testing, setTesting] = useState(false);
   const [toggling, setToggling] = useState(false);
 
@@ -242,7 +240,7 @@ export function NotificationSettingsCard() {
         </div>
       )}
 
-      {/* Honest Delivery Scope & Guest Mode Note */}
+      {/* Honest Delivery Scope */}
       <div className="rounded-xl border border-border bg-muted/40 p-3 text-[11px] leading-relaxed text-muted-foreground space-y-1">
         <div className="flex items-center gap-1.5 font-semibold text-foreground">
           <Info className="size-3.5 shrink-0 text-navy-700 dark:text-sky-400" />
@@ -252,11 +250,6 @@ export function NotificationSettingsCard() {
           <strong className="text-foreground">Open / background tab:</strong> Reminders fire automatically via the browser &amp; Serwist service worker.{" "}
           <strong className="text-foreground">Completely closed browser/app:</strong> Browsers terminate background timers when closed; unattended closed-app push notifications require server-side Firebase Cloud Functions on a paid Blaze plan.
         </p>
-        {isGuest && (
-          <p className="text-amber-700 dark:text-amber-300">
-            Local Guest Mode: reminder schedules stay isolated on this device only.
-          </p>
-        )}
       </div>
     </div>
   );
