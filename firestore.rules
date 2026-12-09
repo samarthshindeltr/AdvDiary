@@ -173,7 +173,10 @@ service cloud.firestore {
           || (
             request.resource.data.role == 'junior'
             && request.resource.data.workspaceId != uid
-            && exists(/databases/$(database)/documents/workspaces/$(request.resource.data.workspaceId)/members/$(uid))
+            && (
+              exists(/databases/$(database)/documents/workspaces/$(request.resource.data.workspaceId)/members/$(uid))
+              || existsAfter(/databases/$(database)/documents/workspaces/$(request.resource.data.workspaceId)/members/$(uid))
+            )
           )
         );
 
