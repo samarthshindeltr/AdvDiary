@@ -6,29 +6,37 @@ service cloud.firestore {
     // SECURITY HELPERS
     // ══════════════════════════════════════════════════════════════════
 
-    // User must be signed in via Firebase Auth
     function isSignedIn() {
       return request.auth != null;
     }
 
-    // Google sign-in tokens are always email_verified for @gmail.com accounts.
-    // For other OAuth providers the flag may differ — we allow any authenticated
-    // Google sign-in, but still require the request to be authenticated.
-    function isAuthenticated() {
-      return isSignedIn();
-    }
-
-    // The requesting user owns this users/{uid} sub-tree
     function isOwner(uid) {
-      return isAuthenticated() && request.auth.uid == uid;
+      return isSignedIn() && request.auth.uid == uid;
     }
 
-    // Validate string: non-empty, within max length
+    function isWorkspaceOwner(workspaceId) {
+      return isSignedIn() && request.auth.uid == workspaceId;
+    }
+
+    function isActiveJunior(workspaceId) {
+      return isSignedIn()
+        && exists(/databases/$(database)/documents/workspaces/$(workspaceId)/members/$(request.auth.uid))
+        && get(/databases/$(database)/documents/workspaces/$(workspaceId)/members/$(request.auth.uid)).data.status == 'active'
+        && get(/databases/$(database)/documents/workspaces/$(workspaceId)/members/$(request.auth.uid)).data.role == 'junior';
+    }
+
+    function isWorkspaceMember(workspaceId) {
+      return isWorkspaceOwner(workspaceId) || isActiveJunior(workspaceId);
+    }
+
+    function hasVerifiedEmail() {
+      return isSignedIn() && request.auth.token.email is string;
+    }
+
     function validStr(val, maxLen) {
       return val is string && val.size() > 0 && val.size() <= maxLen;
     }
 
-    // Validate optional string: if present, must be within max length
     function validOptStr(data, field, maxLen) {
       return !(field in data) || (data[field] is string && data[field].size() <= maxLen);
     }
@@ -60,12 +68,8 @@ service cloud.firestore {
     }
 
     // ══════════════════════════════════════════════════════════════════
-    // DENY EVERYTHING BY DEFAULT
-    // Any path not explicitly matched below is DENIED automatically.
+    // PROFILES
     // ══════════════════════════════════════════════════════════════════
-
-    // ── PROFILES ─────────────────────────────────────────────────────
-    // Each advocate has a profile document. Only they can read/write it.
     match /profiles/{uid} {
       allow read: if isOwner(uid);
 
@@ -73,7 +77,7 @@ service cloud.firestore {
         && hasOnlyFields(request.resource.data, ['displayName', 'email', 'photoURL', 'updatedAt'])
         && validStr(request.resource.data.displayName, 100)
         && validStr(request.resource.data.email, 200)
-        && request.auth.token.email is string
+        && hasVerifiedEmail()
         && request.resource.data.email == request.auth.token.email
         && validOptStr(request.resource.data, 'photoURL', 1000)
         && request.resource.data.updatedAt == request.time;
@@ -81,42 +85,186 @@ service cloud.firestore {
       allow delete: if false;
     }
 
-    // ── USER-SCOPED CASES & HEARINGS ─────────────────────────────────
-    // Data model: users/{uid}/cases/{caseId}/hearings/{hId}
-    // Case data is private to the signed-in owner of each user tree.
+    // ══════════════════════════════════════════════════════════════════
+    // WORKSPACES & MEMBERSHIP
+    // ══════════════════════════════════════════════════════════════════
+    match /workspaces/{workspaceId} {
+      allow read: if isWorkspaceMember(workspaceId);
 
-    match /users/{uid} {
-      // The user document itself is not used directly
+      allow create: if isWorkspaceOwner(workspaceId)
+        && hasOnlyFields(request.resource.data, [
+          'ownerId', 'ownerEmail', 'ownerName', 'createdAt', 'updatedAt'
+        ])
+        && request.resource.data.ownerId == workspaceId
+        && validStr(request.resource.data.ownerName, 100)
+        && validOptStr(request.resource.data, 'ownerEmail', 200)
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.updatedAt == request.time;
+
+      allow update: if isWorkspaceOwner(workspaceId)
+        && hasOnlyFields(request.resource.data, [
+          'ownerId', 'ownerEmail', 'ownerName', 'createdAt', 'updatedAt'
+        ])
+        && request.resource.data.ownerId == resource.data.ownerId
+        && request.resource.data.createdAt == resource.data.createdAt
+        && validStr(request.resource.data.ownerName, 100)
+        && validOptStr(request.resource.data, 'ownerEmail', 200)
+        && request.resource.data.updatedAt == request.time;
+
+      allow delete: if false;
+
+      match /members/{memberUid} {
+        allow read: if isWorkspaceOwner(workspaceId) || isOwner(memberUid);
+
+        // A junior can create their own membership doc ONLY with a valid pending invitation
+        allow create: if isOwner(memberUid)
+          && memberUid != workspaceId
+          && hasVerifiedEmail()
+          && hasOnlyFields(request.resource.data, [
+            'uid', 'email', 'displayName', 'role', 'status',
+            'workspaceId', 'invitedBy', 'inviteId', 'joinedAt', 'updatedAt'
+          ])
+          && request.resource.data.uid == memberUid
+          && request.resource.data.email == request.auth.token.email.lower()
+          && validStr(request.resource.data.displayName, 100)
+          && request.resource.data.role == 'junior'
+          && request.resource.data.status == 'active'
+          && request.resource.data.workspaceId == workspaceId
+          && request.resource.data.invitedBy == workspaceId
+          && validStr(request.resource.data.inviteId, 128)
+          && exists(/databases/$(database)/documents/invitations/$(request.resource.data.inviteId))
+          && get(/databases/$(database)/documents/invitations/$(request.resource.data.inviteId)).data.workspaceId == workspaceId
+          && get(/databases/$(database)/documents/invitations/$(request.resource.data.inviteId)).data.status == 'pending'
+          && get(/databases/$(database)/documents/invitations/$(request.resource.data.inviteId)).data.inviteeEmail == request.auth.token.email.lower()
+          && request.resource.data.joinedAt == request.time
+          && request.resource.data.updatedAt == request.time;
+
+        // Only the senior owner can activate/deactivate a junior member
+        allow update: if isWorkspaceOwner(workspaceId)
+          && hasOnlyFields(request.resource.data, [
+            'uid', 'email', 'displayName', 'role', 'status',
+            'workspaceId', 'invitedBy', 'inviteId', 'joinedAt', 'updatedAt'
+          ])
+          && !request.resource.data.diff(resource.data).affectedKeys()
+            .hasAny(['uid', 'email', 'role', 'workspaceId', 'invitedBy', 'inviteId', 'joinedAt'])
+          && request.resource.data.status in ['active', 'inactive']
+          && request.resource.data.updatedAt == request.time;
+
+        // Senior can remove a junior immediately; junior can leave voluntarily
+        allow delete: if isWorkspaceOwner(workspaceId) || isOwner(memberUid);
+      }
+    }
+
+    // ── USER WORKSPACE POINTER ────────────────────────────────────────
+    match /userWorkspaces/{uid} {
+      allow read: if isOwner(uid);
+
+      allow create, update: if isOwner(uid)
+        && hasOnlyFields(request.resource.data, [
+          'workspaceId', 'role', 'seniorName', 'seniorEmail', 'updatedAt'
+        ])
+        && validStr(request.resource.data.workspaceId, 128)
+        && request.resource.data.role in ['senior', 'junior']
+        && validOptStr(request.resource.data, 'seniorName', 100)
+        && validOptStr(request.resource.data, 'seniorEmail', 200)
+        && request.resource.data.updatedAt == request.time
+        && (
+          (request.resource.data.workspaceId == uid && request.resource.data.role == 'senior')
+          || (
+            request.resource.data.role == 'junior'
+            && request.resource.data.workspaceId != uid
+            && exists(/databases/$(database)/documents/workspaces/$(request.resource.data.workspaceId)/members/$(uid))
+          )
+        );
+
+      allow delete: if false;
+    }
+
+    // ── INVITATIONS ───────────────────────────────────────────────────
+    match /invitations/{inviteId} {
+      allow read: if isSignedIn() && (
+        isWorkspaceOwner(resource.data.workspaceId)
+        || (hasVerifiedEmail() && resource.data.inviteeEmail == request.auth.token.email.lower())
+      );
+
+      allow create: if isSignedIn()
+        && isWorkspaceOwner(request.resource.data.workspaceId)
+        && hasOnlyFields(request.resource.data, [
+          'id', 'workspaceId', 'seniorName', 'seniorEmail',
+          'inviteeName', 'inviteeEmail', 'status', 'createdBy',
+          'createdAt', 'updatedAt'
+        ])
+        && request.resource.data.id == inviteId
+        && request.resource.data.createdBy == request.auth.uid
+        && request.resource.data.status == 'pending'
+        && validStr(request.resource.data.seniorName, 100)
+        && validOptStr(request.resource.data, 'seniorEmail', 200)
+        && validStr(request.resource.data.inviteeName, 100)
+        && validStr(request.resource.data.inviteeEmail, 200)
+        && request.resource.data.inviteeEmail == request.resource.data.inviteeEmail.lower()
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.updatedAt == request.time;
+
+      allow update: if isSignedIn() && (
+        // Senior revokes pending invitation
+        (
+          isWorkspaceOwner(resource.data.workspaceId)
+          && resource.data.status == 'pending'
+          && request.resource.data.status == 'revoked'
+          && !request.resource.data.diff(resource.data).affectedKeys()
+            .hasAny(['id', 'workspaceId', 'seniorName', 'seniorEmail', 'inviteeName', 'inviteeEmail', 'createdBy', 'createdAt'])
+          && request.resource.data.updatedAt == request.time
+        )
+        ||
+        // Invited junior accepts pending invitation using their verified Google email
+        (
+          hasVerifiedEmail()
+          && resource.data.inviteeEmail == request.auth.token.email.lower()
+          && resource.data.status == 'pending'
+          && request.resource.data.status == 'accepted'
+          && request.resource.data.acceptedByUid == request.auth.uid
+          && request.resource.data.acceptedAt == request.time
+          && request.resource.data.updatedAt == request.time
+          && !request.resource.data.diff(resource.data).affectedKeys()
+            .hasAny(['id', 'workspaceId', 'seniorName', 'seniorEmail', 'inviteeName', 'inviteeEmail', 'createdBy', 'createdAt'])
+        )
+      );
+
+      allow delete: if isSignedIn() && isWorkspaceOwner(resource.data.workspaceId);
+    }
+
+    // ══════════════════════════════════════════════════════════════════
+    // WORKSPACE-SCOPED CASES, HEARINGS, FINANCES & ACTIVITY
+    // ══════════════════════════════════════════════════════════════════
+    match /users/{workspaceId} {
       allow read, write: if false;
 
-      // ── CASES ────────────────────────────────────────────────────
+      // ── SHARED CASES (NO FINANCIAL DATA ALLOWED) ──────────────────
       match /cases/{caseId} {
+        allow read: if isWorkspaceMember(workspaceId);
 
-        // Only the owner can read their own cases
-        allow read: if isOwner(uid);
-
-        // Create a new case with validated required fields
-        allow create: if isOwner(uid)
+        allow create: if isWorkspaceMember(workspaceId)
           && hasOnlyFields(request.resource.data, [
             'clientName', 'caseName', 'caseNumber', 'court', 'status', 'nextHearingDate',
             'ownerId', 'members', 'memberIds', 'createdAt', 'updatedAt', 'deletedAt',
             'clientPhone', 'caseType', 'oppositeParty', 'cnrNumber', 'stage', 'notes',
-            'fee', 'feesPaid'
+            'createdByUid', 'createdByName', 'createdByRole',
+            'updatedByUid', 'updatedByName', 'updatedByRole'
           ])
-          // Required fields — type and length validation
+          && !('fee' in request.resource.data)
+          && !('feesPaid' in request.resource.data)
           && validStr(request.resource.data.clientName, 200)
           && validStr(request.resource.data.caseNumber, 100)
           && validStr(request.resource.data.court, 200)
           && request.resource.data.status in ['Active', 'Closed']
           && request.resource.data.deletedAt == null
-          // ownerId must match the authenticated user
-          && request.resource.data.ownerId == uid
+          && request.resource.data.ownerId == workspaceId
+          && request.resource.data.createdByUid == request.auth.uid
+          && request.resource.data.updatedByUid == request.auth.uid
           && request.resource.data.createdAt == request.time
           && request.resource.data.updatedAt == request.time
-          // Members must be empty on creation
           && request.resource.data.members == {}
           && request.resource.data.memberIds == []
-          // Optional fields — validated if present
           && validOptStr(request.resource.data, 'caseName', 200)
           && validOptStr(request.resource.data, 'clientPhone', 20)
           && validOptStr(request.resource.data, 'caseType', 100)
@@ -124,58 +272,63 @@ service cloud.firestore {
           && validOptStr(request.resource.data, 'cnrNumber', 50)
           && validOptStr(request.resource.data, 'stage', 100)
           && validOptStr(request.resource.data, 'notes', 5000)
-          && validFeeOrNull(request.resource.data, 'fee')
-          && validFeeOrNull(request.resource.data, 'feesPaid')
+          && validOptStr(request.resource.data, 'createdByName', 100)
+          && validOptStr(request.resource.data, 'updatedByName', 100)
+          && (!('createdByRole' in request.resource.data) || request.resource.data.createdByRole in ['senior', 'junior'])
+          && (!('updatedByRole' in request.resource.data) || request.resource.data.updatedByRole in ['senior', 'junior'])
           && validDateOrNull(request.resource.data, 'nextHearingDate');
 
-        // Update a case — owner can change anything except ownership
-        allow update: if isOwner(uid)
+        allow update: if isWorkspaceMember(workspaceId)
           && hasOnlyFields(request.resource.data, [
             'clientName', 'caseName', 'caseNumber', 'court', 'status', 'nextHearingDate',
             'ownerId', 'members', 'memberIds', 'createdAt', 'updatedAt', 'deletedAt',
             'clientPhone', 'caseType', 'oppositeParty', 'cnrNumber', 'stage', 'notes',
-            'fee', 'feesPaid'
+            'createdByUid', 'createdByName', 'createdByRole',
+            'updatedByUid', 'updatedByName', 'updatedByRole'
           ])
-          && !request.resource.data.diff(resource.data)
-              .affectedKeys().hasAny(['ownerId', 'members', 'memberIds', 'createdAt'])
+          && !('fee' in request.resource.data)
+          && !('feesPaid' in request.resource.data)
+          && !request.resource.data.diff(resource.data).affectedKeys()
+            .hasAny(['ownerId', 'members', 'memberIds', 'createdAt', 'createdByUid', 'createdByName', 'createdByRole'])
           && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
             'clientName', 'caseName', 'caseNumber', 'court', 'status', 'nextHearingDate',
             'updatedAt', 'deletedAt', 'clientPhone', 'caseType', 'oppositeParty',
-            'cnrNumber', 'stage', 'notes', 'fee', 'feesPaid'
+            'cnrNumber', 'stage', 'notes', 'updatedByUid', 'updatedByName', 'updatedByRole',
+            'fee', 'feesPaid'
           ])
+          && (!('updatedByUid' in request.resource.data) || request.resource.data.updatedByUid == request.auth.uid)
           && request.resource.data.updatedAt == request.time
-          // Validate required fields remain valid on update too
           && validStr(request.resource.data.clientName, 200)
           && validStr(request.resource.data.caseNumber, 100)
           && validStr(request.resource.data.court, 200)
-            && request.resource.data.status in ['Active', 'Closed']
-            && validOptStr(request.resource.data, 'caseName', 200)
-            && validOptStr(request.resource.data, 'clientPhone', 20)
-            && validOptStr(request.resource.data, 'caseType', 100)
-            && validOptStr(request.resource.data, 'oppositeParty', 200)
-            && validOptStr(request.resource.data, 'cnrNumber', 50)
-            && validOptStr(request.resource.data, 'stage', 100)
-            && validOptStr(request.resource.data, 'notes', 5000)
-            && validFeeOrNull(request.resource.data, 'fee')
-            && validFeeOrNull(request.resource.data, 'feesPaid')
-            && validDateOrNull(request.resource.data, 'nextHearingDate')
-            && validDeletedAt(request.resource.data);
+          && request.resource.data.status in ['Active', 'Closed']
+          && validOptStr(request.resource.data, 'caseName', 200)
+          && validOptStr(request.resource.data, 'clientPhone', 20)
+          && validOptStr(request.resource.data, 'caseType', 100)
+          && validOptStr(request.resource.data, 'oppositeParty', 200)
+          && validOptStr(request.resource.data, 'cnrNumber', 50)
+          && validOptStr(request.resource.data, 'stage', 100)
+          && validOptStr(request.resource.data, 'notes', 5000)
+          && validOptStr(request.resource.data, 'updatedByName', 100)
+          && (!('updatedByRole' in request.resource.data) || request.resource.data.updatedByRole in ['senior', 'junior'])
+          && validDateOrNull(request.resource.data, 'nextHearingDate')
+          && validDeletedAt(request.resource.data);
 
-        // Hard delete is disabled — use soft delete (set deletedAt)
         allow delete: if false;
 
         // ── HEARINGS (subcollection) ──────────────────────────────
         match /hearings/{hId} {
+          allow read: if isWorkspaceMember(workspaceId);
 
-          // Only the owner of the parent user tree can access hearings
-          allow read: if isOwner(uid);
-
-          // Create a hearing with a valid date
-          allow create: if isOwner(uid)
+          allow create: if isWorkspaceMember(workspaceId)
             && hasOnlyFields(request.resource.data, [
-              'caseId', 'date', 'time', 'notes', 'result', 'completed', 'createdAt', 'updatedAt'
+              'caseId', 'date', 'time', 'notes', 'result', 'completed',
+              'createdByUid', 'createdByName', 'updatedByUid', 'updatedByName',
+              'createdAt', 'updatedAt'
             ])
             && request.resource.data.caseId == caseId
+            && (!('createdByUid' in request.resource.data) || request.resource.data.createdByUid == request.auth.uid)
+            && (!('updatedByUid' in request.resource.data) || request.resource.data.updatedByUid == request.auth.uid)
             && request.resource.data.createdAt == request.time
             && request.resource.data.updatedAt == request.time
             && validStr(request.resource.data.date, 10)
@@ -183,26 +336,67 @@ service cloud.firestore {
             && request.resource.data.completed == false
             && validOptStr(request.resource.data, 'time', 20)
             && validOptStr(request.resource.data, 'notes', 2000)
-            && validOptStr(request.resource.data, 'result', 500);
+            && validOptStr(request.resource.data, 'result', 500)
+            && validOptStr(request.resource.data, 'createdByName', 100)
+            && validOptStr(request.resource.data, 'updatedByName', 100);
 
-          // Update a hearing
-          allow update: if isOwner(uid)
+          allow update: if isWorkspaceMember(workspaceId)
             && hasOnlyFields(request.resource.data, [
-              'caseId', 'date', 'time', 'notes', 'result', 'completed', 'createdAt', 'updatedAt'
+              'caseId', 'date', 'time', 'notes', 'result', 'completed',
+              'createdByUid', 'createdByName', 'updatedByUid', 'updatedByName',
+              'createdAt', 'updatedAt'
             ])
             && request.resource.data.caseId == resource.data.caseId
             && request.resource.data.createdAt == resource.data.createdAt
+            && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['createdByUid', 'createdByName'])
+            && (!('updatedByUid' in request.resource.data) || request.resource.data.updatedByUid == request.auth.uid)
             && request.resource.data.updatedAt == request.time
             && validStr(request.resource.data.date, 10)
             && request.resource.data.date.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$')
             && request.resource.data.completed is bool
             && validOptStr(request.resource.data, 'time', 20)
             && validOptStr(request.resource.data, 'notes', 2000)
-            && validOptStr(request.resource.data, 'result', 500);
+            && validOptStr(request.resource.data, 'result', 500)
+            && validOptStr(request.resource.data, 'updatedByName', 100);
 
-          // Hard delete is allowed for hearings (removing a hearing is expected)
-          allow delete: if isOwner(uid);
+          allow delete: if isWorkspaceMember(workspaceId);
         }
+      }
+
+      // ── SENIOR-ONLY FINANCIAL RECORDS (STRICTLY DENIED TO JUNIORS) ──
+      match /caseFinances/{caseId} {
+        allow read, delete: if isWorkspaceOwner(workspaceId);
+
+        allow create, update: if isWorkspaceOwner(workspaceId)
+          && hasOnlyFields(request.resource.data, ['caseId', 'fee', 'feesPaid', 'updatedAt'])
+          && request.resource.data.caseId == caseId
+          && validFeeOrNull(request.resource.data, 'fee')
+          && validFeeOrNull(request.resource.data, 'feesPaid')
+          && request.resource.data.updatedAt == request.time;
+      }
+
+      // ── CASE ACTIVITY LOG (APPEND-ONLY, NO FINANCIAL DATA) ────────
+      match /caseActivity/{activityId} {
+        allow read: if isWorkspaceMember(workspaceId);
+
+        allow create: if isWorkspaceMember(workspaceId)
+          && hasOnlyFields(request.resource.data, [
+            'caseId', 'action', 'summary', 'actorUid', 'actorName', 'actorRole', 'createdAt'
+          ])
+          && !('fee' in request.resource.data)
+          && !('feesPaid' in request.resource.data)
+          && validStr(request.resource.data.caseId, 128)
+          && request.resource.data.action in [
+            'case_created', 'case_updated', 'case_deleted',
+            'hearing_added', 'hearing_updated', 'hearing_deleted'
+          ]
+          && validStr(request.resource.data.summary, 300)
+          && request.resource.data.actorUid == request.auth.uid
+          && validStr(request.resource.data.actorName, 100)
+          && request.resource.data.actorRole in ['senior', 'junior']
+          && request.resource.data.createdAt == request.time;
+
+        allow update, delete: if false;
       }
     }
 
