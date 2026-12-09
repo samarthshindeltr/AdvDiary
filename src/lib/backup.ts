@@ -1,0 +1,381 @@
+import { format } from "date-fns";
+import type { Case, Hearing } from "./types";
+
+export const BACKUP_FORMAT = "advdiary-backup-v1" as const;
+const BACKUP_META_KEY = "advdiary-backup-meta-v1";
+const SEVEN_DAYS_MS = 7 * 24 * 60 * 60 * 1000;
+
+export interface BackupDataEnvelope {
+  format: typeof BACKUP_FORMAT;
+  exportedAt: string;
+  accountLabel: string;
+  counts: {
+    cases: number;
+    hearings: number;
+  };
+  checksumSha256: string;
+  cases: Case[];
+  hearings: Hearing[];
+}
+
+export interface VerifiedBackup {
+  exportedAt: string;
+  accountLabel: string;
+  checksumVerified: boolean;
+  cases: Case[];
+  hearings: Hearing[];
+}
+
+export interface RestorePlan {
+  casesToAdd: Case[];
+  casesToUpdate: Case[];
+  casesSkippedNewer: number;
+  hearingsToAdd: Hearing[];
+  hearingsToUpdate: Hearing[];
+  hearingsSkippedNewer: number;
+  mergedCases: Case[];
+  mergedHearings: Hearing[];
+}
+
+export interface RestoreSummary {
+  casesAdded: number;
+  casesUpdated: number;
+  casesPreserved: number;
+  hearingsAdded: number;
+  hearingsUpdated: number;
+  hearingsPreserved: number;
+}
+
+export interface BackupReminderInfo {
+  lastBackupAt: string | null;
+  lastBackupCaseCount: number | null;
+  isDue: boolean;
+}
+
+/** Strip legacy hearing time or transient fields before serializing backup payloads. */
+function normalizeCaseRecord(raw: Record<string, unknown>): Case {
+  const fee =
+    typeof raw.fee === "number" && Number.isFinite(raw.fee) && raw.fee >= 0 && raw.fee <= 1_000_000_000
+      ? raw.fee
+      : undefined;
+  const feesPaid =
+    typeof raw.feesPaid === "number" &&
+    Number.isFinite(raw.feesPaid) &&
+    raw.feesPaid >= 0 &&
+    raw.feesPaid <= 1_000_000_000
+      ? raw.feesPaid
+      : undefined;
+
+  return {
+    id: String(raw.id),
+    clientName: String(raw.clientName).trim().slice(0, 200),
+    caseName: typeof raw.caseName === "string" && raw.caseName.trim() ? raw.caseName.trim().slice(0, 200) : undefined,
+    caseNumber: String(raw.caseNumber).trim().slice(0, 100),
+    court: String(raw.court).trim().slice(0, 200),
+    status: raw.status === "Closed" ? "Closed" : "Active",
+    clientPhone: typeof raw.clientPhone === "string" && raw.clientPhone.trim() ? raw.clientPhone.trim().slice(0, 20) : undefined,
+    caseType: typeof raw.caseType === "string" && raw.caseType.trim() ? raw.caseType.trim().slice(0, 100) : undefined,
+    oppositeParty:
+      typeof raw.oppositeParty === "string" && raw.oppositeParty.trim()
+        ? raw.oppositeParty.trim().slice(0, 200)
+        : undefined,
+    cnrNumber: typeof raw.cnrNumber === "string" && raw.cnrNumber.trim() ? raw.cnrNumber.trim().slice(0, 50) : undefined,
+    stage: typeof raw.stage === "string" && raw.stage.trim() ? raw.stage.trim().slice(0, 100) : undefined,
+    fee,
+    feesPaid,
+    notes: typeof raw.notes === "string" && raw.notes.trim() ? raw.notes.trim().slice(0, 5000) : undefined,
+    nextHearingDate:
+      typeof raw.nextHearingDate === "string" && /^\d{4}-\d{2}-\d{2}$/.test(raw.nextHearingDate)
+        ? raw.nextHearingDate
+        : null,
+    ownerId: typeof raw.ownerId === "string" ? raw.ownerId : "",
+    members: {},
+    memberIds: [],
+    createdAt: typeof raw.createdAt === "string" && raw.createdAt ? raw.createdAt : new Date().toISOString(),
+    updatedAt: typeof raw.updatedAt === "string" && raw.updatedAt ? raw.updatedAt : new Date().toISOString(),
+    deletedAt: null,
+  };
+}
+
+function normalizeHearingRecord(raw: Record<string, unknown>): Hearing {
+  return {
+    id: String(raw.id),
+    caseId: String(raw.caseId),
+    date: String(raw.date),
+    notes: typeof raw.notes === "string" && raw.notes.trim() ? raw.notes.trim().slice(0, 2000) : undefined,
+    result: typeof raw.result === "string" && raw.result.trim() ? raw.result.trim().slice(0, 500) : undefined,
+    completed: Boolean(raw.completed),
+    createdAt: typeof raw.createdAt === "string" && raw.createdAt ? raw.createdAt : new Date().toISOString(),
+    updatedAt: typeof raw.updatedAt === "string" && raw.updatedAt ? raw.updatedAt : new Date().toISOString(),
+  };
+}
+
+export async function sha256Hex(input: string): Promise<string> {
+  if (typeof crypto === "undefined" || !crypto.subtle) {
+    return "unavailable-non-secure-context";
+  }
+  const encoded = new TextEncoder().encode(input);
+  const digest = await crypto.subtle.digest("SHA-256", encoded);
+  return Array.from(new Uint8Array(digest))
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
+}
+
+/** Build a complete verified JSON backup covering active & closed cases, client info, fees, and hearings. */
+export async function buildBackupFile({
+  cases,
+  hearings,
+  accountLabel,
+}: {
+  cases: Case[];
+  hearings: Hearing[];
+  accountLabel: string;
+}): Promise<{ json: string; filename: string; counts: { cases: number; hearings: number } }> {
+  const activeCases = cases
+    .filter((c) => !c.deletedAt)
+    .map((c) => normalizeCaseRecord(c as unknown as Record<string, unknown>));
+  const activeCaseIds = new Set(activeCases.map((c) => c.id));
+  const activeHearings = hearings
+    .filter((h) => activeCaseIds.has(h.caseId) && /^\d{4}-\d{2}-\d{2}$/.test(h.date))
+    .map((h) => normalizeHearingRecord(h as unknown as Record<string, unknown>));
+
+  const canonicalData = JSON.stringify({ cases: activeCases, hearings: activeHearings });
+  const checksumSha256 = await sha256Hex(canonicalData);
+  const exportedAt = new Date().toISOString();
+
+  const envelope: BackupDataEnvelope = {
+    format: BACKUP_FORMAT,
+    exportedAt,
+    accountLabel,
+    counts: {
+      cases: activeCases.length,
+      hearings: activeHearings.length,
+    },
+    checksumSha256,
+    cases: activeCases,
+    hearings: activeHearings,
+  };
+
+  return {
+    json: JSON.stringify(envelope, null, 2),
+    filename: `advdiary-backup-${format(new Date(), "yyyy-MM-dd")}.json`,
+    counts: envelope.counts,
+  };
+}
+
+/** Parse and validate an imported AdvDiary backup JSON file before confirmation/restore. */
+export async function parseAndVerifyBackupFile(rawText: string): Promise<VerifiedBackup> {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawText);
+  } catch {
+    throw new Error("The selected file is not valid JSON.");
+  }
+
+  if (!parsed || typeof parsed !== "object") {
+    throw new Error("Backup file structure is invalid.");
+  }
+
+  const record = parsed as Record<string, unknown>;
+  if (record.format !== BACKUP_FORMAT) {
+    throw new Error("Unsupported backup format. Please choose an AdvDiary v1 backup JSON file.");
+  }
+  if (!Array.isArray(record.cases) || !Array.isArray(record.hearings)) {
+    throw new Error("Backup file is missing cases or hearings arrays.");
+  }
+
+  const normalizedCases: Case[] = [];
+  for (const item of record.cases) {
+    if (!item || typeof item !== "object") {
+      throw new Error("Backup contains an invalid case entry.");
+    }
+    const c = item as Record<string, unknown>;
+    if (
+      typeof c.id !== "string" ||
+      !c.id.trim() ||
+      typeof c.clientName !== "string" ||
+      !c.clientName.trim() ||
+      typeof c.caseNumber !== "string" ||
+      !c.caseNumber.trim() ||
+      typeof c.court !== "string" ||
+      !c.court.trim()
+    ) {
+      throw new Error("One or more cases in the backup are missing required identifiers.");
+    }
+    for (const feeKey of ["fee", "feesPaid"] as const) {
+      const val = c[feeKey];
+      if (val !== undefined && val !== null) {
+        if (typeof val !== "number" || !Number.isFinite(val) || val < 0 || val > 1_000_000_000) {
+          throw new Error(`Case "${String(c.clientName)}" contains an invalid ${feeKey} amount.`);
+        }
+      }
+    }
+    normalizedCases.push(normalizeCaseRecord(c));
+  }
+
+  const caseIdSet = new Set(normalizedCases.map((c) => c.id));
+  const normalizedHearings: Hearing[] = [];
+  for (const item of record.hearings) {
+    if (!item || typeof item !== "object") {
+      throw new Error("Backup contains an invalid hearing entry.");
+    }
+    const h = item as Record<string, unknown>;
+    if (
+      typeof h.id !== "string" ||
+      !h.id.trim() ||
+      typeof h.caseId !== "string" ||
+      !caseIdSet.has(h.caseId) ||
+      typeof h.date !== "string" ||
+      !/^\d{4}-\d{2}-\d{2}$/.test(h.date)
+    ) {
+      throw new Error("One or more hearings in the backup have invalid dates or missing case references.");
+    }
+    normalizedHearings.push(normalizeHearingRecord(h));
+  }
+
+  if (typeof record.checksumSha256 !== "string" || !record.checksumSha256.trim()) {
+    throw new Error("Backup file is missing its SHA-256 integrity checksum.");
+  }
+
+  let checksumVerified = false;
+  if (record.checksumSha256 !== "unavailable-non-secure-context") {
+    const expected = await sha256Hex(JSON.stringify({ cases: normalizedCases, hearings: normalizedHearings }));
+    if (expected !== "unavailable-non-secure-context") {
+      if (expected !== record.checksumSha256) {
+        throw new Error("Backup integrity check failed (checksum mismatch). The file may have been modified or corrupted.");
+      }
+      checksumVerified = true;
+    }
+  }
+
+  return {
+    exportedAt: typeof record.exportedAt === "string" ? record.exportedAt : new Date().toISOString(),
+    accountLabel: typeof record.accountLabel === "string" ? record.accountLabel : "Unknown account",
+    checksumVerified,
+    cases: normalizedCases,
+    hearings: normalizedHearings,
+  };
+}
+
+function toTimestampMs(iso?: string | null): number {
+  if (!iso) return 0;
+  const ms = Date.parse(iso);
+  return Number.isNaN(ms) ? 0 : ms;
+}
+
+/**
+ * Plan a conflict-safe merge restore:
+ * - Restores missing or soft-deleted records.
+ * - Updates existing records ONLY when the backup copy has a strictly newer updatedAt timestamp.
+ * - Preserves existing newer records and unrelated cases untouched.
+ */
+export function planBackupRestore({
+  existingCases,
+  existingHearings,
+  backupCases,
+  backupHearings,
+}: {
+  existingCases: Case[];
+  existingHearings: Hearing[];
+  backupCases: Case[];
+  backupHearings: Hearing[];
+}): RestorePlan {
+  const existingCaseMap = new Map(existingCases.map((c) => [c.id, c]));
+  const existingHearingMap = new Map(existingHearings.map((h) => [h.id, h]));
+
+  const casesToAdd: Case[] = [];
+  const casesToUpdate: Case[] = [];
+  let casesSkippedNewer = 0;
+
+  for (const bCase of backupCases) {
+    const existing = existingCaseMap.get(bCase.id);
+    if (!existing) {
+      casesToAdd.push(bCase);
+      continue;
+    }
+    if (existing.deletedAt || toTimestampMs(bCase.updatedAt) > toTimestampMs(existing.updatedAt)) {
+      casesToUpdate.push({
+        ...existing,
+        ...bCase,
+        ownerId: existing.ownerId || bCase.ownerId,
+        members: existing.members || {},
+        memberIds: existing.memberIds || [],
+        createdAt: existing.createdAt || bCase.createdAt,
+        deletedAt: null,
+      });
+    } else {
+      casesSkippedNewer += 1;
+    }
+  }
+
+  const hearingsToAdd: Hearing[] = [];
+  const hearingsToUpdate: Hearing[] = [];
+  let hearingsSkippedNewer = 0;
+
+  for (const bHearing of backupHearings) {
+    const existing = existingHearingMap.get(bHearing.id);
+    if (!existing) {
+      hearingsToAdd.push(bHearing);
+      continue;
+    }
+    if (toTimestampMs(bHearing.updatedAt) > toTimestampMs(existing.updatedAt)) {
+      hearingsToUpdate.push({
+        ...existing,
+        ...bHearing,
+        createdAt: existing.createdAt || bHearing.createdAt,
+      });
+    } else {
+      hearingsSkippedNewer += 1;
+    }
+  }
+
+  const mergedCaseMap = new Map(existingCaseMap);
+  for (const c of casesToAdd) mergedCaseMap.set(c.id, c);
+  for (const c of casesToUpdate) mergedCaseMap.set(c.id, c);
+
+  const mergedHearingMap = new Map(existingHearingMap);
+  for (const h of hearingsToAdd) mergedHearingMap.set(h.id, h);
+  for (const h of hearingsToUpdate) mergedHearingMap.set(h.id, h);
+
+  return {
+    casesToAdd,
+    casesToUpdate,
+    casesSkippedNewer,
+    hearingsToAdd,
+    hearingsToUpdate,
+    hearingsSkippedNewer,
+    mergedCases: [...mergedCaseMap.values()],
+    mergedHearings: [...mergedHearingMap.values()],
+  };
+}
+
+export function getBackupReminderInfo(): BackupReminderInfo {
+  try {
+    const raw = localStorage.getItem(BACKUP_META_KEY);
+    if (!raw) return { lastBackupAt: null, lastBackupCaseCount: null, isDue: true };
+    const parsed = JSON.parse(raw) as { lastBackupAt?: string; lastBackupCaseCount?: number };
+    const lastAt = typeof parsed.lastBackupAt === "string" ? parsed.lastBackupAt : null;
+    const lastMs = toTimestampMs(lastAt);
+    return {
+      lastBackupAt: lastAt,
+      lastBackupCaseCount:
+        typeof parsed.lastBackupCaseCount === "number" ? parsed.lastBackupCaseCount : null,
+      isDue: !lastAt || Date.now() - lastMs >= SEVEN_DAYS_MS,
+    };
+  } catch {
+    return { lastBackupAt: null, lastBackupCaseCount: null, isDue: true };
+  }
+}
+
+export function recordBackupCompleted(caseCount: number): BackupReminderInfo {
+  const now = new Date().toISOString();
+  try {
+    localStorage.setItem(
+      BACKUP_META_KEY,
+      JSON.stringify({ lastBackupAt: now, lastBackupCaseCount: caseCount })
+    );
+  } catch {
+    // Ignore restricted storage contexts
+  }
+  return { lastBackupAt: now, lastBackupCaseCount: caseCount, isDue: false };
+}
