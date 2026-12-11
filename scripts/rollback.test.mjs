@@ -529,16 +529,74 @@ test('rollback project-selection safety: emulator/staging explicit selection, mi
   }
 });
 
-test('forward migration CLI: --target-env=staging fail-closed guards, credential check, and non-secret preflight', () => {
+test('forward migration CLI: all 17 staging/prod/emulator fail-closed guards, credential checks, and preflight', () => {
   const dir = makeTempDir();
   try {
-    const runCli = (cliArgs, extraEnv = {}) =>
-      spawnSync('node', ['scripts/migrate-workspace-hearings.mjs', ...cliArgs], {
+    const runCli = (cliArgs, extraEnv = {}) => {
+      const env = { ...process.env };
+      delete env.FIRESTORE_EMULATOR_HOST;
+      delete env.GOOGLE_CLOUD_PROJECT;
+      delete env.GCLOUD_PROJECT;
+      delete env.GOOGLE_APPLICATION_CREDENTIALS;
+      return spawnSync('node', ['scripts/migrate-workspace-hearings.mjs', ...cliArgs], {
         encoding: 'utf8',
-        env: { ...process.env, ...extraEnv },
+        env: { ...env, ...extraEnv },
       });
+    };
 
-    // 1. Production project rejected in staging mode
+    const fakeProdCred = path.join(dir, 'prod-cred.json');
+    fs.writeFileSync(
+      fakeProdCred,
+      JSON.stringify({ project_id: 'adv-diary-100ff', client_email: 'prod-sa@example.iam.gserviceaccount.com', private_key: 'SECRET_KEY_MUST_NOT_PRINT' }),
+      'utf8'
+    );
+    const fakeStagingCred = path.join(dir, 'staging-cred.json');
+    fs.writeFileSync(
+      fakeStagingCred,
+      JSON.stringify({ project_id: 'adv-diary-staging-test', client_email: 'staging-sa@example.iam.gserviceaccount.com', private_key: 'SECRET_KEY_MUST_NOT_PRINT' }),
+      'utf8'
+    );
+    const fakeOtherCred = path.join(dir, 'other-cred.json');
+    fs.writeFileSync(
+      fakeOtherCred,
+      JSON.stringify({ project_id: 'other-project', client_email: 'other-sa@example.iam.gserviceaccount.com' }),
+      'utf8'
+    );
+    const malformedCred = path.join(dir, 'bad-cred.json');
+    fs.writeFileSync(malformedCred, '{bad json', 'utf8');
+
+    // 1 & 13 & 14. Valid staging target with matching allowlist -> preflight printed before Firebase init, dry-run default, no secret leaked
+    const validStaging = runCli(
+      ['--target-env=staging', '--project=adv-diary-staging-test', '--allow-staging-project=adv-diary-staging-test', '--workspace=ws-1'],
+      { GOOGLE_APPLICATION_CREDENTIALS: fakeStagingCred }
+    );
+    assert.ok(validStaging.status === 0 || validStaging.status === 2);
+    assert.match(validStaging.stdout, /=== MIGRATION PREFLIGHT \(NON-SECRET\) ===/);
+    assert.match(validStaging.stdout, /Selected environment\s*:\s*staging/);
+    assert.match(validStaging.stdout, /Selected Firebase project\s*:\s*adv-diary-staging-test/);
+    assert.match(validStaging.stdout, /Expected project\s*:\s*adv-diary-staging-test/);
+    assert.match(validStaging.stdout, /Production ID comparison\s*:\s*ISOLATED_FROM_PRODUCTION/);
+    assert.match(validStaging.stdout, /Credential project check\s*:\s*MATCHED \(adv-diary-staging-test\)/);
+    assert.match(validStaging.stdout, /Dry-run\/write mode\s*:\s*DRY-RUN/);
+    assert.match(validStaging.stdout, /Confirmation status\s*:\s*NOT_CONFIRMED/);
+    assert.doesNotMatch(validStaging.stdout, /SECRET_KEY_MUST_NOT_PRINT/);
+
+    // 2. Staging without allowlist
+    const missingAllow = runCli(['--target-env=staging', '--project=adv-diary-staging-test', '--workspace=ws-1']);
+    assert.equal(missingAllow.status, 1);
+    assert.match(missingAllow.stderr, /requires --allow-staging-project=adv-diary-staging-test/);
+
+    // 3. Staging with mismatched allowlist
+    const mismatchedAllow = runCli([
+      '--target-env=staging',
+      '--project=adv-diary-staging-test',
+      '--allow-staging-project=other-staging',
+      '--workspace=ws-1',
+    ]);
+    assert.equal(mismatchedAllow.status, 1);
+    assert.match(mismatchedAllow.stderr, /requires --allow-staging-project=adv-diary-staging-test/);
+
+    // 4. Staging targeting production project ID
     const prodInStaging = runCli([
       '--target-env=staging',
       '--project=adv-diary-100ff',
@@ -548,65 +606,123 @@ test('forward migration CLI: --target-env=staging fail-closed guards, credential
     assert.equal(prodInStaging.status, 1);
     assert.match(prodInStaging.stderr, /production project ID cannot be used/);
 
-    // 2. Staging without matching --allow-staging-project rejected
-    const missingAllow = runCli([
-      '--target-env=staging',
-      '--project=adv-diary-staging-test',
-      '--workspace=ws-1',
-    ]);
-    assert.equal(missingAllow.status, 1);
-    assert.match(missingAllow.stderr, /requires --allow-staging-project=adv-diary-staging-test/);
-
-    // 3. Production target-env without --allow-production rejected
-    const missingProdFlag = runCli([
-      '--target-env=production',
-      '--project=adv-diary-100ff',
-      '--workspace=ws-1',
-    ]);
-    assert.equal(missingProdFlag.status, 1);
-    assert.match(missingProdFlag.stderr, /requires explicit --allow-production/);
-
-    // 4. Production credential rejected when targeting staging
-    const fakeProdCred = path.join(dir, 'prod-cred.json');
-    fs.writeFileSync(
-      fakeProdCred,
-      JSON.stringify({ project_id: 'adv-diary-100ff', client_email: 'test@example.iam.gserviceaccount.com' }),
-      'utf8'
+    // 5. Emulator targeting production project ID
+    const prodInEmulator = runCli(
+      ['--target-env=emulator', '--project=adv-diary-100ff', '--workspace=ws-1'],
+      { FIRESTORE_EMULATOR_HOST: '127.0.0.1:8080' }
     );
-    const mismatchedCred = runCli(
-      [
-        '--target-env=staging',
-        '--project=adv-diary-staging-test',
-        '--allow-staging-project=adv-diary-staging-test',
-        '--workspace=ws-1',
-      ],
+    assert.equal(prodInEmulator.status, 1);
+    assert.match(prodInEmulator.stderr, /production project ID cannot be used/);
+
+    // 6. Production without explicit authorization
+    const prodWithoutAuth = runCli(['--target-env=production', '--project=adv-diary-100ff', '--workspace=ws-1']);
+    assert.equal(prodWithoutAuth.status, 1);
+    assert.match(prodWithoutAuth.stderr, /requires explicit --allow-production/);
+
+    // 7. Production with explicit authorization
+    const prodWithAuth = runCli(
+      ['--target-env=production', '--project=adv-diary-100ff', '--allow-production', '--workspace=ws-1'],
       { GOOGLE_APPLICATION_CREDENTIALS: fakeProdCred }
     );
-    assert.equal(mismatchedCred.status, 1);
-    assert.match(mismatchedCred.stderr, /Credential project_id "adv-diary-100ff" != expected "adv-diary-staging-test"/);
+    assert.ok(prodWithAuth.status === 0 || prodWithAuth.status === 2);
+    assert.match(prodWithAuth.stdout, /Selected environment\s*:\s*production/);
+    assert.match(prodWithAuth.stdout, /Production ID comparison\s*:\s*MATCHES_PRODUCTION/);
+    assert.match(prodWithAuth.stdout, /Safety warnings\s*:\s*TARGETING_PRODUCTION/);
 
-    // 5. Valid staging args print non-secret preflight before firebase-admin check
-    const fakeStagingCred = path.join(dir, 'staging-cred.json');
-    fs.writeFileSync(
-      fakeStagingCred,
-      JSON.stringify({ project_id: 'adv-diary-staging-test', client_email: 'staging@example.iam.gserviceaccount.com' }),
-      'utf8'
+    // 8. Invalid target environment (and missing target-env)
+    const invalidEnv = runCli(['--target-env=invalid', '--project=adv-diary-staging-test', '--workspace=ws-1']);
+    assert.equal(invalidEnv.status, 1);
+    assert.match(invalidEnv.stderr, /explicit --target-env=/);
+    const missingEnv = runCli(['--project=adv-diary-100ff', '--workspace=ws-1']);
+    assert.equal(missingEnv.status, 1);
+    assert.match(missingEnv.stderr, /explicit --target-env=/);
+
+    // 9. Missing project ID
+    const missingProject = runCli(['--target-env=staging', '--workspace=ws-1']);
+    assert.equal(missingProject.status, 1);
+    assert.match(missingProject.stderr, /explicit --project=/);
+
+    // 10. Service-account project ID mismatch + missing/malformed credentials
+    const mismatchedOtherCred = runCli(
+      ['--target-env=staging', '--project=adv-diary-staging-test', '--allow-staging-project=adv-diary-staging-test', '--workspace=ws-1'],
+      { GOOGLE_APPLICATION_CREDENTIALS: fakeOtherCred }
     );
-    const validPreflight = runCli(
-      [
-        '--target-env=staging',
-        '--project=adv-diary-staging-test',
-        '--allow-staging-project=adv-diary-staging-test',
-        '--workspace=ws-1',
-      ],
+    assert.equal(mismatchedOtherCred.status, 1);
+    assert.match(mismatchedOtherCred.stderr, /Credential project_id "other-project" != expected "adv-diary-staging-test"/);
+
+    const missingCredFile = runCli(
+      ['--target-env=staging', '--project=adv-diary-staging-test', '--allow-staging-project=adv-diary-staging-test', '--workspace=ws-1'],
+      { GOOGLE_APPLICATION_CREDENTIALS: path.join(dir, 'does-not-exist.json') }
+    );
+    assert.equal(missingCredFile.status, 1);
+    assert.match(missingCredFile.stderr, /file not found/);
+
+    const badJsonCred = runCli(
+      ['--target-env=staging', '--project=adv-diary-staging-test', '--allow-staging-project=adv-diary-staging-test', '--workspace=ws-1'],
+      { GOOGLE_APPLICATION_CREDENTIALS: malformedCred }
+    );
+    assert.equal(badJsonCred.status, 1);
+    assert.match(badJsonCred.stderr, /malformed JSON/);
+
+    // 11. Production credentials used for staging
+    const prodCredForStaging = runCli(
+      ['--target-env=staging', '--project=adv-diary-staging-test', '--allow-staging-project=adv-diary-staging-test', '--workspace=ws-1'],
+      { GOOGLE_APPLICATION_CREDENTIALS: fakeProdCred }
+    );
+    assert.equal(prodCredForStaging.status, 1);
+    assert.match(prodCredForStaging.stderr, /Credential project_id "adv-diary-100ff" != expected "adv-diary-staging-test"/);
+
+    // 12. Staging credentials used for production
+    const stagingCredForProd = runCli(
+      ['--target-env=production', '--project=adv-diary-100ff', '--allow-production', '--workspace=ws-1'],
       { GOOGLE_APPLICATION_CREDENTIALS: fakeStagingCred }
     );
-    assert.ok(validPreflight.status === 0 || validPreflight.status === 2);
-    assert.match(validPreflight.stdout, /=== MIGRATION PREFLIGHT \(NON-SECRET\) ===/);
-    assert.match(validPreflight.stdout, /Selected environment\s*:\s*staging/);
-    assert.match(validPreflight.stdout, /Selected Firebase project\s*:\s*adv-diary-staging-test/);
-    assert.match(validPreflight.stdout, /Production ID comparison\s*:\s*ISOLATED_FROM_PRODUCTION/);
-    assert.match(validPreflight.stdout, /Dry-run\/write mode\s*:\s*DRY-RUN/);
+    assert.equal(stagingCredForProd.status, 1);
+    assert.match(stagingCredForProd.stderr, /Credential project_id "adv-diary-staging-test" != expected "adv-diary-100ff"/);
+
+    // 15. Write attempt without confirmation
+    const writeNoConfirm = runCli(
+      ['--target-env=staging', '--project=adv-diary-staging-test', '--allow-staging-project=adv-diary-staging-test', '--workspace=ws-1', '--execute'],
+      { GOOGLE_APPLICATION_CREDENTIALS: fakeStagingCred }
+    );
+    assert.equal(writeNoConfirm.status, 1);
+    assert.match(writeNoConfirm.stderr, /--execute requires explicit --confirm-write/);
+
+    // 16. Explicitly confirmed staging write (preflight confirms WRITE_MODE_ENABLED before firebase-admin init)
+    const confirmedWrite = runCli(
+      ['--target-env=staging', '--project=adv-diary-staging-test', '--allow-staging-project=adv-diary-staging-test', '--workspace=ws-1', '--execute', '--confirm-write'],
+      { GOOGLE_APPLICATION_CREDENTIALS: fakeStagingCred }
+    );
+    assert.ok(confirmedWrite.status === 0 || confirmedWrite.status === 2);
+    assert.match(confirmedWrite.stdout, /Dry-run\/write mode\s*:\s*WRITE CONFIRMED/);
+    assert.match(confirmedWrite.stdout, /Confirmation status\s*:\s*CONFIRMED/);
+    assert.match(confirmedWrite.stdout, /WRITE_MODE_ENABLED/);
+
+    // 17. Invalid or ambiguous command-line combinations & env overrides
+    const dryAndExec = runCli(
+      ['--target-env=staging', '--project=adv-diary-staging-test', '--allow-staging-project=adv-diary-staging-test', '--workspace=ws-1', '--dry-run', '--execute', '--confirm-write']
+    );
+    assert.equal(dryAndExec.status, 1);
+    assert.match(dryAndExec.stderr, /Ambiguous CLI flags/);
+
+    const stagingWithAllowProd = runCli(
+      ['--target-env=staging', '--project=adv-diary-staging-test', '--allow-staging-project=adv-diary-staging-test', '--allow-production', '--workspace=ws-1']
+    );
+    assert.equal(stagingWithAllowProd.status, 1);
+    assert.match(stagingWithAllowProd.stderr, /--allow-production cannot be combined/);
+
+    const stagingWithEmulatorEnv = runCli(
+      ['--target-env=staging', '--project=adv-diary-staging-test', '--allow-staging-project=adv-diary-staging-test', '--workspace=ws-1'],
+      { FIRESTORE_EMULATOR_HOST: '127.0.0.1:8080' }
+    );
+    assert.equal(stagingWithEmulatorEnv.status, 1);
+    assert.match(stagingWithEmulatorEnv.stderr, /Environment override blocked: FIRESTORE_EMULATOR_HOST/);
+
+    const badWorkspace = runCli(
+      ['--target-env=staging', '--project=adv-diary-staging-test', '--allow-staging-project=adv-diary-staging-test', '--workspace=../escape']
+    );
+    assert.equal(badWorkspace.status, 1);
+    assert.match(badWorkspace.stderr, /disallowed path characters/);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

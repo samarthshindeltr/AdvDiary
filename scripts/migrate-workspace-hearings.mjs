@@ -22,7 +22,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { execFileSync } from 'node:child_process';
-import { resolveRollbackTargetProject, runRollbackWorkflow } from './rollback-lib.mjs';
+import { assertSafeIdentifier, resolveRollbackTargetProject, runRollbackWorkflow } from './rollback-lib.mjs';
 
 const EXPECTED_PROJECT_ID = 'adv-diary-100ff';
 const MAX_BATCH_OPS = 250;
@@ -42,6 +42,8 @@ function parseArgs(argv) {
     allowStagingProject: '',
     allowProduction: false,
     confirmWrite: false,
+    dryRunFlag: false,
+    executeFlag: false,
     dryRun: true,
     rollback: false,
     batchSize: 250,
@@ -49,8 +51,8 @@ function parseArgs(argv) {
   for (let i = 2; i < argv.length; i++) {
     const token = argv[i];
     if (token === '--confirm-write') args.confirmWrite = true;
-    else if (token === '--dry-run') args.dryRun = true;
-    else if (token === '--execute') args.dryRun = false;
+    else if (token === '--dry-run') args.dryRunFlag = true;
+    else if (token === '--execute') args.executeFlag = true;
     else if (token === '--rollback') args.rollback = true;
     else if (token.startsWith('--project=')) args.project = token.slice('--project='.length);
     else if (token === '--project' && argv[i + 1]) args.project = argv[++i];
@@ -73,9 +75,13 @@ function parseArgs(argv) {
   if (!args.rollback && !args.journal) {
     args.journal = './migration-journal.ndjson';
   }
-  if (!args.confirmWrite || args.dryRun) {
-    args.dryRun = true;
+  if (args.dryRunFlag && args.executeFlag) {
+    throw new Error('Ambiguous CLI flags: cannot combine --dry-run and --execute.');
   }
+  if (args.executeFlag && !args.confirmWrite) {
+    throw new Error('Write attempt blocked: --execute requires explicit --confirm-write.');
+  }
+  args.dryRun = !(args.executeFlag && args.confirmWrite);
   return args;
 }
 
@@ -180,25 +186,60 @@ function appendJournalEvent(journalPath, event) {
   fs.appendFileSync(journalPath, `${JSON.stringify(sanitized)}\n`, 'utf8');
 }
 
-function detectActivePrincipal(expectedProjectId = EXPECTED_PROJECT_ID) {
+function detectActivePrincipal(expectedProjectId, targetEnv) {
   const credPath = process.env.GOOGLE_APPLICATION_CREDENTIALS;
-  if (credPath && fs.existsSync(credPath)) {
-    const parsed = JSON.parse(fs.readFileSync(credPath, 'utf8'));
-    if (parsed.project_id && parsed.project_id !== expectedProjectId) {
+  if (credPath !== undefined && credPath !== '') {
+    if (!fs.existsSync(credPath)) {
+      throw new Error(`GOOGLE_APPLICATION_CREDENTIALS file not found: "${credPath}".`);
+    }
+    let parsed;
+    try {
+      parsed = JSON.parse(fs.readFileSync(credPath, 'utf8'));
+    } catch {
+      throw new Error('GOOGLE_APPLICATION_CREDENTIALS contains malformed JSON.');
+    }
+    if (!parsed || typeof parsed.project_id !== 'string' || !parsed.project_id.trim()) {
+      throw new Error('GOOGLE_APPLICATION_CREDENTIALS is missing required "project_id".');
+    }
+    if (parsed.project_id !== expectedProjectId) {
       throw new Error(`Credential project_id "${parsed.project_id}" != expected "${expectedProjectId}".`);
     }
-    if (parsed.client_email) return { principal: parsed.client_email, source: 'GOOGLE_APPLICATION_CREDENTIALS' };
+    if (!parsed.client_email || typeof parsed.client_email !== 'string') {
+      throw new Error('GOOGLE_APPLICATION_CREDENTIALS is missing required "client_email".');
+    }
+    return {
+      principal: parsed.client_email,
+      source: 'GOOGLE_APPLICATION_CREDENTIALS',
+      credentialCheck: `MATCHED (${parsed.project_id})`,
+    };
+  }
+  if (targetEnv === 'emulator') {
+    return {
+      principal: 'emulator-local',
+      source: 'FIRESTORE_EMULATOR_HOST',
+      credentialCheck: 'EMULATOR_MODE (no service account required)',
+    };
   }
   try {
     const account = execFileSync('gcloud', ['config', 'get-value', 'account'], {
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'ignore'],
     }).trim();
-    if (account) return { principal: account, source: 'gcloud/ADC' };
+    if (account) {
+      return {
+        principal: account,
+        source: 'gcloud/ADC',
+        credentialCheck: 'ADC_DEFAULT (no GOOGLE_APPLICATION_CREDENTIALS file)',
+      };
+    }
   } catch {
     // Fallback if gcloud CLI is not on PATH
   }
-  return { principal: 'ADC-default-identity', source: 'ADC' };
+  return {
+    principal: 'ADC-default-identity',
+    source: 'ADC',
+    credentialCheck: 'ADC_DEFAULT (no GOOGLE_APPLICATION_CREDENTIALS file)',
+  };
 }
 
 async function commitBatchWithAmbiguityRecovery(db, journalPath, runId, actions, workspaceId) {
@@ -276,50 +317,95 @@ async function commitBatchWithAmbiguityRecovery(db, journalPath, runId, actions,
 }
 
 async function main() {
-  const args = parseArgs(process.argv);
+  let args;
+  try {
+    args = parseArgs(process.argv);
+  } catch (err) {
+    console.error(`ERROR: ${err?.message || err}`);
+    process.exit(1);
+  }
 
-  let activeProjectId = EXPECTED_PROJECT_ID;
-  let activeTargetEnv = 'production';
-  if (args.rollback || args.targetEnv) {
-    try {
-      const resolved = resolveRollbackTargetProject({
-        project: args.project,
-        targetEnv: args.targetEnv,
-        allowStagingProject: args.allowStagingProject,
-        allowProduction: args.allowProduction,
-        emulatorHost: process.env.FIRESTORE_EMULATOR_HOST || '',
-      });
-      activeProjectId = resolved.projectId;
-      activeTargetEnv = resolved.targetEnv;
-    } catch (err) {
-      console.error(`ERROR: ${err?.message || err}`);
+  let activeProjectId = '';
+  let activeTargetEnv = '';
+  try {
+    const resolved = resolveRollbackTargetProject({
+      project: args.project,
+      targetEnv: args.targetEnv,
+      allowStagingProject: args.allowStagingProject,
+      allowProduction: args.allowProduction,
+      emulatorHost: process.env.FIRESTORE_EMULATOR_HOST || '',
+    });
+    activeProjectId = resolved.projectId;
+    activeTargetEnv = resolved.targetEnv;
+  } catch (err) {
+    console.error(`ERROR: ${err?.message || err}`);
+    process.exit(1);
+  }
+
+  if (activeTargetEnv !== 'staging' && args.allowStagingProject) {
+    console.error(`ERROR: Ambiguous CLI flags: --allow-staging-project cannot be combined with --target-env=${activeTargetEnv}.`);
+    process.exit(1);
+  }
+  if (activeTargetEnv !== 'production' && args.allowProduction) {
+    console.error(`ERROR: Ambiguous CLI flags: --allow-production cannot be combined with --target-env=${activeTargetEnv}.`);
+    process.exit(1);
+  }
+  if (activeTargetEnv !== 'emulator' && process.env.FIRESTORE_EMULATOR_HOST) {
+    console.error(`ERROR: Environment override blocked: FIRESTORE_EMULATOR_HOST is set while --target-env=${activeTargetEnv}.`);
+    process.exit(1);
+  }
+  for (const envKey of ['GOOGLE_CLOUD_PROJECT', 'GCLOUD_PROJECT']) {
+    const envVal = process.env[envKey];
+    if (envVal && envVal.trim() !== activeProjectId) {
+      console.error(`ERROR: Environment override blocked: ${envKey}="${envVal}" != selected project "${activeProjectId}".`);
       process.exit(1);
     }
-  } else if (args.project !== EXPECTED_PROJECT_ID) {
-    console.error(`ERROR: --project must be exact match "${EXPECTED_PROJECT_ID}". Got "${args.project || '(empty)'}".`);
-    process.exit(1);
   }
   if (!Number.isInteger(args.batchSize) || args.batchSize < 1 || args.batchSize > MAX_BATCH_OPS) {
     console.error(`ERROR: --batch-size must be between 1 and ${MAX_BATCH_OPS}.`);
     process.exit(1);
   }
-  if (!args.workspace) {
-    console.error('ERROR: --workspace=<workspaceId> is required for scoped execution.');
+  try {
+    assertSafeIdentifier(args.workspace, 'workspaceId');
+  } catch (err) {
+    console.error(`ERROR: ${err?.message || err}`);
     process.exit(1);
   }
 
-  const identity = detectActivePrincipal(activeProjectId);
+  let identity;
+  try {
+    identity = detectActivePrincipal(activeProjectId, activeTargetEnv);
+  } catch (err) {
+    console.error(`ERROR: ${err?.message || err}`);
+    process.exit(1);
+  }
+
   const prodComparison =
     activeProjectId === EXPECTED_PROJECT_ID ? 'MATCHES_PRODUCTION' : 'ISOLATED_FROM_PRODUCTION';
+  const expectedProjectDisplay =
+    activeTargetEnv === 'staging'
+      ? args.allowStagingProject
+      : activeTargetEnv === 'production'
+        ? EXPECTED_PROJECT_ID
+        : activeProjectId;
+  const warnings = [];
+  if (activeTargetEnv === 'production') {
+    warnings.push('TARGETING_PRODUCTION (explicit --allow-production supplied)');
+  }
+  if (!args.dryRun && args.confirmWrite) {
+    warnings.push('WRITE_MODE_ENABLED (Firestore mutations permitted)');
+  }
   console.log('=== MIGRATION PREFLIGHT (NON-SECRET) ===');
   console.log(`Selected environment       : ${activeTargetEnv}`);
   console.log(`Selected Firebase project  : ${activeProjectId}`);
-  console.log(`Expected staging project   : ${args.allowStagingProject || '(not set)'}`);
+  console.log(`Expected project           : ${expectedProjectDisplay}`);
   console.log(`Production ID comparison   : ${prodComparison} (production=${EXPECTED_PROJECT_ID})`);
+  console.log(`Credential project check   : ${identity.credentialCheck}`);
   console.log(`Authentication mode        : ${identity.source} (${identity.principal})`);
   console.log(`Target workspace identity  : ${args.workspace}`);
   console.log(`Dry-run/write mode         : ${args.dryRun ? 'DRY-RUN (no writes permitted)' : 'WRITE CONFIRMED'}`);
   console.log(`Confirmation status        : ${args.confirmWrite ? 'CONFIRMED' : 'NOT_CONFIRMED'}`);
+  console.log(`Safety warnings            : ${warnings.length > 0 ? warnings.join('; ') : 'NONE'}`);
   console.log(`Direction                  : ${args.rollback ? 'ROLLBACK (dest -> source)' : 'MIGRATE (source -> dest)'}`);
   console.log(`Journal file               : ${path.resolve(args.journal)}`);
 
