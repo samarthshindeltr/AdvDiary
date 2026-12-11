@@ -28,11 +28,11 @@ jobs:
           node-version: '22'
           cache: 'npm'
 
-      - name: Setup Java JDK 17 (required by Firestore Emulator)
+      - name: Setup Java JDK 25 (required by Firestore Emulator)
         uses: actions/setup-java@v4
         with:
           distribution: 'temurin'
-          java-version: '17'
+          java-version: '25'
 
       - name: Install project dependencies
         run: npm ci
