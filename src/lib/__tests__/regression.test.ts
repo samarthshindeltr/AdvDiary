@@ -18,6 +18,7 @@ import {
   commitOutboxRemovalAndEnqueueRecalcAsync,
   enqueueAndVerifyPendingRecalcAsync,
   enqueueOutboxMutation,
+  enqueueOutboxMutationDurableAsync,
   hasConflictingChanges,
   hasConflictingFinanceChanges,
   hasConflictingHearingChanges,
@@ -1513,4 +1514,134 @@ test("step4.6.7: emulator reporting system handles all 9 scenarios, reconciles c
   const regMatch = /const REGISTERED_TESTS = \[([\s\S]*?)\];/.exec(emuScript);
   assert.ok(regMatch);
   assert.doesNotMatch(regMatch[1], /Probe combined 8- and 10-case/, "Informational probe must not be in REGISTERED_TESTS");
+});
+
+test("step4.9 Task A: durable offline outbox serializes concurrent writes, verifies IDB, falls back to localStorage, and propagates total failure", async () => {
+  const scopeKey = "senior-1:ws-1";
+  const workingIdb = createMockIdbFactory();
+  const failingIdb = createMockIdbFactory({ failWrite: true });
+
+  // 1 & 2. IndexedDB persistence success + readback verification + reload recovery
+  const m1: OutboxMutation = {
+    mutationId: "mut-add-1",
+    kind: "addHearing",
+    targetId: "h-1",
+    caseId: "c-1",
+    payload: { id: "h-1", caseId: "c-1", date: "2026-06-15", completed: false, createdAt: "2026-06-01T00:00:00Z", updatedAt: "2026-06-01T00:00:00Z" },
+    createdAtIso: "2026-06-01T00:00:00Z",
+  };
+  const m2: OutboxMutation = {
+    mutationId: "mut-add-2",
+    kind: "addHearing",
+    targetId: "h-2",
+    caseId: "c-2",
+    payload: { id: "h-2", caseId: "c-2", date: "2026-06-16", completed: false, createdAt: "2026-06-01T00:00:01Z", updatedAt: "2026-06-01T00:00:01Z" },
+    createdAtIso: "2026-06-01T00:00:01Z",
+  };
+  const mUpdate: OutboxMutation = {
+    mutationId: "mut-upd-3",
+    kind: "updateHearing",
+    targetId: "h-3",
+    caseId: "c-3",
+    baseUpdatedAtIso: "2026-06-01T00:00:00Z",
+    patch: { notes: "Concurrent edit" },
+    createdAtIso: "2026-06-01T00:00:02Z",
+  };
+  const mDelete: OutboxMutation = {
+    mutationId: "mut-del-4",
+    kind: "deleteHearing",
+    targetId: "h-4",
+    caseId: "c-4",
+    baseUpdatedAtIso: "2026-06-01T00:00:00Z",
+    createdAtIso: "2026-06-01T00:00:03Z",
+  };
+
+  // Concurrent queue operations arriving before earlier IndexedDB transactions finish
+  await Promise.all([
+    enqueueOutboxMutationDurableAsync<OutboxMutation>(scopeKey, m1, { merge: enqueueOutboxMutation, customIdb: workingIdb }),
+    enqueueOutboxMutationDurableAsync<OutboxMutation>(scopeKey, m2, { merge: enqueueOutboxMutation, customIdb: workingIdb }),
+    enqueueOutboxMutationDurableAsync<OutboxMutation>(scopeKey, mUpdate, { merge: enqueueOutboxMutation, customIdb: workingIdb }),
+    enqueueOutboxMutationDurableAsync<OutboxMutation>(scopeKey, mDelete, { merge: enqueueOutboxMutation, customIdb: workingIdb }),
+    // Duplicate mutationId / repeated retry must coalesce cleanly
+    enqueueOutboxMutationDurableAsync<OutboxMutation>(scopeKey, m1, { merge: enqueueOutboxMutation, customIdb: workingIdb }),
+  ]);
+
+  const reloaded = await loadOutboxAsync<OutboxMutation>(scopeKey, workingIdb);
+  assert.equal(reloaded.length, 4, "All 4 concurrent mutations must survive without overwrite or duplication");
+  assert.deepEqual(
+    reloaded.map((m) => m.mutationId).sort(),
+    ["mut-add-1", "mut-add-2", "mut-del-4", "mut-upd-3"]
+  );
+
+  // 3. IndexedDB failure with successful localStorage fallback
+  const lsStore = new Map<string, string>();
+  const origLs = (globalThis as { localStorage?: Storage }).localStorage;
+  (globalThis as { localStorage?: Storage }).localStorage = {
+    get length() { return lsStore.size; },
+    clear() { lsStore.clear(); },
+    key(idx: number) { return [...lsStore.keys()][idx] ?? null; },
+    getItem(k: string) { return lsStore.get(k) ?? null; },
+    setItem(k: string, v: string) { lsStore.set(k, v); },
+    removeItem(k: string) { lsStore.delete(k); },
+  } as Storage;
+
+  try {
+    const fallbackRes = await enqueueOutboxMutationDurableAsync<OutboxMutation>("senior-2:ws-2", m1, {
+      merge: enqueueOutboxMutation,
+      customIdb: failingIdb,
+    });
+    assert.equal(fallbackRes.length, 1);
+    const lsReloaded = await loadOutboxAsync<OutboxMutation>("senior-2:ws-2", failingIdb);
+    assert.equal(lsReloaded.length, 1);
+    assert.equal(lsReloaded[0].mutationId, "mut-add-1");
+
+    // 4 & 5 & 10. Failure of BOTH IndexedDB and localStorage propagates error (no false success)
+    (globalThis as { localStorage?: Storage }).localStorage = {
+      get length() { return 0; },
+      clear() {},
+      key() { return null; },
+      getItem() { return null; },
+      setItem() { throw new Error("QuotaExceededError"); },
+      removeItem() {},
+    } as Storage;
+
+    await assert.rejects(
+      () => enqueueOutboxMutationDurableAsync<OutboxMutation>("senior-3:ws-3", m1, {
+        merge: enqueueOutboxMutation,
+        customIdb: failingIdb,
+      }),
+      /Offline changes could not be saved/
+    );
+
+    // Pending recalculation persistence must also propagate error when all storage fails
+    await assert.rejects(
+      () => enqueueAndVerifyPendingRecalcAsync("senior-3:ws-3", "c-1", failingIdb),
+      /QuotaExceededError|Could not persist/
+    );
+
+    // Verify per-scopeKey serialization lock releases cleanly after rejection (no deadlock)
+    const recoveredAfterReject = await enqueueOutboxMutationDurableAsync<OutboxMutation>("senior-3:ws-3", m2, {
+      merge: enqueueOutboxMutation,
+      customIdb: workingIdb,
+    });
+    assert.equal(recoveredAfterReject.length, 1);
+    assert.equal(recoveredAfterReject[0].mutationId, "mut-add-2");
+  } finally {
+    if (origLs === undefined) {
+      delete (globalThis as { localStorage?: Storage }).localStorage;
+    } else {
+      (globalThis as { localStorage?: Storage }).localStorage = origLs;
+    }
+  }
+
+  // Pending recalculation durability on working IDB
+  const recalcIds = await enqueueAndVerifyPendingRecalcAsync(scopeKey, "c-1", workingIdb);
+  assert.ok(recalcIds.includes("c-1"));
+  const loadedRecalc = await loadPendingRecalcAsync(scopeKey, workingIdb);
+  assert.ok(loadedRecalc.includes("c-1"));
+
+  // Verify store.tsx no longer uses fire-and-forget void saveOutboxAsync in queueMutation or void enqueuePendingRecalc in offline hearing queues
+  const storeSrc = fs.readFileSync(path.resolve(process.cwd(), "src/lib/store.tsx"), "utf8");
+  assert.doesNotMatch(storeSrc, /void saveOutboxAsync\(scopeKey, nextQueue\)/);
+  assert.doesNotMatch(storeSrc, /void enqueuePendingRecalc\(scopeKey,[^\n]+\)\.catch\(\(\) => \{\}\)/);
 });

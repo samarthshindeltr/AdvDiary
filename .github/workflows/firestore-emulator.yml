@@ -52,6 +52,9 @@ jobs:
           NODE_PATH="$PWD/node_modules" node --test .tmp-test-out/__tests__/regression.test.js
           rm -rf .tmp-test-out
 
+      - name: Run migration rollback test suite
+        run: node --test scripts/rollback.test.mjs
+
       - name: Initialize Emulator report directory
         run: mkdir -p artifacts/firestore-emulator-report
 

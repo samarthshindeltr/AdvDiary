@@ -726,6 +726,60 @@ export async function saveOutboxAsync<T extends { mutationId: string }>(
   return false;
 }
 
+const outboxLockChains = new Map<string, Promise<void>>();
+
+/**
+ * Serialize outbox read-modify-write operations per workspace scopeKey so
+ * rapid concurrent offline actions never overwrite each other's mutations.
+ */
+export function runWithOutboxLock<R>(scopeKey: string, task: () => Promise<R>): Promise<R> {
+  const prev = outboxLockChains.get(scopeKey) ?? Promise.resolve();
+  const next = prev.then(task, task);
+  const settled = next.then(
+    () => undefined,
+    () => undefined
+  );
+  outboxLockChains.set(scopeKey, settled);
+  return next;
+}
+
+/**
+ * Concurrency-safe, durable outbox enqueue:
+ * 1. Acquires per-scopeKey serialization lock.
+ * 2. Loads latest persisted outbox (IndexedDB primary, localStorage fallback).
+ * 3. Deduplicates / coalesces using caller-provided merger (or appends by mutationId).
+ * 4. Persists via saveOutboxAsync (IndexedDB + readback verification, localStorage fallback).
+ * 5. Throws if both IndexedDB and localStorage fail — never reports false success.
+ */
+export async function enqueueOutboxMutationDurableAsync<T extends { mutationId: string }>(
+  scopeKey: string,
+  mutation: T,
+  options?: {
+    inMemoryQueue?: T[];
+    merge?: (current: T[], incoming: T) => T[];
+    customIdb?: IDBFactory | null;
+  }
+): Promise<T[]> {
+  if (!scopeKey) {
+    throw new Error("Missing workspace scopeKey for offline queue persistence.");
+  }
+  const customIdb = options?.customIdb;
+  return runWithOutboxLock(scopeKey, async () => {
+    const persisted = await loadOutboxAsync<T>(scopeKey, customIdb);
+    const base = deduplicateByMutationId(persisted, options?.inMemoryQueue ?? []);
+    const nextQueue = options?.merge
+      ? options.merge(base, mutation)
+      : deduplicateByMutationId(base, [mutation]);
+    const saved = await saveOutboxAsync(scopeKey, nextQueue, customIdb);
+    if (!saved) {
+      throw new Error(
+        "Offline changes could not be saved to device storage (IndexedDB and localStorage both failed)."
+      );
+    }
+    return nextQueue;
+  });
+}
+
 /**
  * 1. Persist caseId into pendingRecalc.
  * 2. Re-read and verify queue persistence inside the SAME transaction (or storage readback).

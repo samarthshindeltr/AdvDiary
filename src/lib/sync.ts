@@ -4,6 +4,7 @@ import { makeInitialHearingId } from "./hearing-id";
 export {
   commitOutboxRemovalAndEnqueueRecalcAsync,
   enqueueAndVerifyPendingRecalcAsync,
+  enqueueOutboxMutationDurableAsync,
   loadCloudCacheAsync,
   loadOutboxAsync,
   loadPendingCompletionsAsync,
@@ -11,6 +12,7 @@ export {
   makePendingCompletionKey,
   removeAndVerifyPendingRecalcAsync,
   removePendingCompletionAsync,
+  runWithOutboxLock,
   saveCloudCacheAsync,
   saveOutboxAsync,
   savePendingCompletionsAsync,

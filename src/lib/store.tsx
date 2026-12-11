@@ -27,6 +27,7 @@ import {
   commitOutboxRemovalAndEnqueueRecalcAsync,
   enqueueAndVerifyPendingRecalcAsync,
   enqueueOutboxMutation,
+  enqueueOutboxMutationDurableAsync,
   hasConflictingChanges,
   hasConflictingFinanceChanges,
   hasConflictingHearingChanges,
@@ -593,14 +594,23 @@ export function DataProvider({ children }: { children: ReactNode }) {
     }
   }, [recalcNextHearing]);
 
-  const queueMutation = useCallback((scopeKey: string, mutation: OutboxMutation) => {
-    setOutbox(prev => {
-      const nextQueue = enqueueOutboxMutation(prev, mutation);
+  const queueMutation = useCallback(async (scopeKey: string, mutation: OutboxMutation): Promise<void> => {
+    try {
+      const nextQueue = await enqueueOutboxMutationDurableAsync<OutboxMutation>(scopeKey, mutation, {
+        inMemoryQueue: outboxRef.current,
+        merge: enqueueOutboxMutation,
+      });
       outboxRef.current = nextQueue;
-      void saveOutboxAsync(scopeKey, nextQueue);
-      return nextQueue;
-    });
-    updateSyncStatus(isOfflineBrowser() ? 'offline' : 'pending');
+      setOutbox(nextQueue);
+      updateSyncStatus(isOfflineBrowser() ? 'offline' : 'pending');
+    } catch (err) {
+      const msg = err instanceof Error && err.message
+        ? err.message
+        : 'Offline changes could not be saved to device storage.';
+      setSyncError(msg);
+      updateSyncStatus('failed');
+      throw err instanceof Error ? err : new Error(msg);
+    }
   }, [updateSyncStatus]);
 
   const buildReceiptDoc = (
@@ -1526,7 +1536,7 @@ export function DataProvider({ children }: { children: ReactNode }) {
     };
 
     if (isOfflineBrowser()) {
-      queueMutation(scopeKey, mutation);
+      await queueMutation(scopeKey, mutation);
       return returned;
     }
 
@@ -1564,7 +1574,7 @@ export function DataProvider({ children }: { children: ReactNode }) {
       return returned;
     } catch (error) {
       if (isNetworkUnavailableError(error)) {
-        queueMutation(scopeKey, mutation);
+        await queueMutation(scopeKey, mutation);
         return returned;
       }
       setSyncError(formatSyncErrorMessage(error));
@@ -1626,7 +1636,7 @@ export function DataProvider({ children }: { children: ReactNode }) {
     };
 
     if (isOfflineBrowser()) {
-      queueMutation(scopeKey, mutation);
+      await queueMutation(scopeKey, mutation);
       return;
     }
 
@@ -1713,7 +1723,7 @@ export function DataProvider({ children }: { children: ReactNode }) {
         throw error;
       }
       if (isNetworkUnavailableError(error)) {
-        queueMutation(scopeKey, mutation);
+        await queueMutation(scopeKey, mutation);
         return;
       }
       setSyncError(formatSyncErrorMessage(error));
@@ -1742,7 +1752,7 @@ export function DataProvider({ children }: { children: ReactNode }) {
     };
 
     if (isOfflineBrowser()) {
-      queueMutation(scopeKey, mutation);
+      await queueMutation(scopeKey, mutation);
       return;
     }
 
@@ -1788,7 +1798,7 @@ export function DataProvider({ children }: { children: ReactNode }) {
         throw error;
       }
       if (isNetworkUnavailableError(error)) {
-        queueMutation(scopeKey, mutation);
+        await queueMutation(scopeKey, mutation);
         return;
       }
       setSyncError(formatSyncErrorMessage(error));
@@ -1834,8 +1844,8 @@ export function DataProvider({ children }: { children: ReactNode }) {
       updatedAt: isoNow,
     };
 
-    const queueAddOffline = () => {
-      queueMutation(scopeKey, {
+    const queueAddOffline = async () => {
+      await queueMutation(scopeKey, {
         mutationId,
         kind: 'addHearing',
         targetId: id,
@@ -1843,11 +1853,11 @@ export function DataProvider({ children }: { children: ReactNode }) {
         payload: returnedHearing,
         createdAtIso: isoNow,
       });
-      void enqueuePendingRecalc(scopeKey, d.caseId).catch(() => {});
+      await enqueuePendingRecalc(scopeKey, d.caseId);
     };
 
     if (isOfflineBrowser()) {
-      queueAddOffline();
+      await queueAddOffline();
       return returnedHearing;
     }
 
@@ -1898,7 +1908,7 @@ export function DataProvider({ children }: { children: ReactNode }) {
       return returnedHearing;
     } catch (error) {
       if (isNetworkUnavailableError(error)) {
-        queueAddOffline();
+        await queueAddOffline();
         return returnedHearing;
       }
       setSyncError(formatSyncErrorMessage(error));
@@ -1921,8 +1931,8 @@ export function DataProvider({ children }: { children: ReactNode }) {
     const onlineMutationId = genId();
     const parentCase = rawCases.find(c => c.id === hearing.caseId);
 
-    const queueHearingOffline = () => {
-      queueMutation(scopeKey, {
+    const queueHearingOffline = async () => {
+      await queueMutation(scopeKey, {
         mutationId: onlineMutationId,
         kind: 'updateHearing',
         targetId: id,
@@ -1932,12 +1942,12 @@ export function DataProvider({ children }: { children: ReactNode }) {
         createdAtIso: isoNow,
       });
       if (d.completed !== undefined || d.date !== undefined) {
-        void enqueuePendingRecalc(scopeKey, hearing.caseId).catch(() => {});
+        await enqueuePendingRecalc(scopeKey, hearing.caseId);
       }
     };
 
     if (isOfflineBrowser()) {
-      queueHearingOffline();
+      await queueHearingOffline();
       return;
     }
 
@@ -2016,7 +2026,7 @@ export function DataProvider({ children }: { children: ReactNode }) {
         throw error;
       }
       if (isNetworkUnavailableError(error)) {
-        queueHearingOffline();
+        await queueHearingOffline();
         return;
       }
       setSyncError(formatSyncErrorMessage(error));
@@ -2038,8 +2048,8 @@ export function DataProvider({ children }: { children: ReactNode }) {
     const parentCase = rawCases.find(c => c.id === caseId);
     const baseHearingUpdatedAt = targetHearing?.updatedAt || isoNow;
 
-    const queueDeleteOffline = () => {
-      queueMutation(scopeKey, {
+    const queueDeleteOffline = async () => {
+      await queueMutation(scopeKey, {
         mutationId: onlineMutationId,
         kind: 'deleteHearing',
         targetId: id,
@@ -2047,11 +2057,11 @@ export function DataProvider({ children }: { children: ReactNode }) {
         baseUpdatedAtIso: baseHearingUpdatedAt,
         createdAtIso: isoNow,
       });
-      void enqueuePendingRecalc(scopeKey, caseId).catch(() => {});
+      await enqueuePendingRecalc(scopeKey, caseId);
     };
 
     if (isOfflineBrowser()) {
-      queueDeleteOffline();
+      await queueDeleteOffline();
       return;
     }
 
@@ -2114,7 +2124,7 @@ export function DataProvider({ children }: { children: ReactNode }) {
         throw error;
       }
       if (isNetworkUnavailableError(error)) {
-        queueDeleteOffline();
+        await queueDeleteOffline();
         return;
       }
       setSyncError(formatSyncErrorMessage(error));
@@ -2150,7 +2160,7 @@ export function DataProvider({ children }: { children: ReactNode }) {
           : conflict.localPatch;
 
       if (isOfflineBrowser()) {
-        queueMutation(scopeKey, {
+        await queueMutation(scopeKey, {
           mutationId: genId(),
           kind: 'updateCase',
           targetId: conflict.caseId,
@@ -2231,7 +2241,7 @@ export function DataProvider({ children }: { children: ReactNode }) {
       if (conflict.isDelete && strategy === 'keep_local') {
         const resMutationId = genId();
         if (isOfflineBrowser()) {
-          queueMutation(scopeKey, {
+          await queueMutation(scopeKey, {
             mutationId: resMutationId,
             kind: 'deleteHearing',
             targetId: conflict.hearingId,
@@ -2266,7 +2276,7 @@ export function DataProvider({ children }: { children: ReactNode }) {
 
         if (isOfflineBrowser()) {
           if (conflict.serverHearing) {
-            queueMutation(scopeKey, {
+            await queueMutation(scopeKey, {
               mutationId: resMutationId,
               kind: 'updateHearing',
               targetId: conflict.hearingId,
@@ -2276,7 +2286,7 @@ export function DataProvider({ children }: { children: ReactNode }) {
               createdAtIso: nowISO(),
             });
           } else {
-            queueMutation(scopeKey, {
+            await queueMutation(scopeKey, {
               mutationId: resMutationId,
               kind: 'addHearing',
               targetId: conflict.hearingId,
@@ -2351,7 +2361,7 @@ export function DataProvider({ children }: { children: ReactNode }) {
     const { sharedPatch } = splitCasePatch(chosenPatch);
 
     if (isOfflineBrowser()) {
-      queueMutation(scopeKey, {
+      await queueMutation(scopeKey, {
         mutationId: genId(),
         kind: 'updateCase',
         targetId: conflict.caseId,
@@ -2439,7 +2449,7 @@ export function DataProvider({ children }: { children: ReactNode }) {
     if (isOfflineBrowser()) {
       const isoNow = nowISO();
       for (const c of plan.casesToAdd) {
-        queueMutation(scopeKey, {
+        await queueMutation(scopeKey, {
           mutationId: genId(),
           kind: 'addCase',
           targetId: c.id,
@@ -2450,7 +2460,7 @@ export function DataProvider({ children }: { children: ReactNode }) {
       }
       for (const c of plan.casesToUpdate) {
         const existingLocal = rawCases.find(ex => ex.id === c.id);
-        queueMutation(scopeKey, {
+        await queueMutation(scopeKey, {
           mutationId: genId(),
           kind: 'updateCase',
           targetId: c.id,
@@ -2461,7 +2471,7 @@ export function DataProvider({ children }: { children: ReactNode }) {
         });
       }
       for (const h of plan.hearingsToAdd) {
-        queueMutation(scopeKey, {
+        await queueMutation(scopeKey, {
           mutationId: genId(),
           kind: 'addHearing',
           targetId: h.id,
@@ -2472,7 +2482,7 @@ export function DataProvider({ children }: { children: ReactNode }) {
       }
       for (const h of plan.hearingsToUpdate) {
         const existingLocalH = hearings.find(ex => ex.id === h.id);
-        queueMutation(scopeKey, {
+        await queueMutation(scopeKey, {
           mutationId: genId(),
           kind: 'updateHearing',
           targetId: h.id,

@@ -22,6 +22,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { execFileSync } from 'node:child_process';
+import { resolveRollbackTargetProject, runRollbackWorkflow } from './rollback-lib.mjs';
 
 const EXPECTED_PROJECT_ID = 'adv-diary-100ff';
 const MAX_BATCH_OPS = 250;
@@ -34,7 +35,12 @@ function parseArgs(argv) {
   const args = {
     project: '',
     workspace: '',
-    journal: './migration-journal.ndjson',
+    journal: '',
+    manifest: '',
+    rollbackJournal: '',
+    targetEnv: '',
+    allowStagingProject: '',
+    allowProduction: false,
     confirmWrite: false,
     dryRun: true,
     rollback: false,
@@ -52,8 +58,20 @@ function parseArgs(argv) {
     else if (token === '--workspace' && argv[i + 1]) args.workspace = argv[++i];
     else if (token.startsWith('--journal=')) args.journal = token.slice('--journal='.length);
     else if (token === '--journal' && argv[i + 1]) args.journal = argv[++i];
+    else if (token.startsWith('--manifest=')) args.manifest = token.slice('--manifest='.length);
+    else if (token === '--manifest' && argv[i + 1]) args.manifest = argv[++i];
+    else if (token.startsWith('--rollback-journal=')) args.rollbackJournal = token.slice('--rollback-journal='.length);
+    else if (token === '--rollback-journal' && argv[i + 1]) args.rollbackJournal = argv[++i];
+    else if (token.startsWith('--target-env=')) args.targetEnv = token.slice('--target-env='.length);
+    else if (token === '--target-env' && argv[i + 1]) args.targetEnv = argv[++i];
+    else if (token.startsWith('--allow-staging-project=')) args.allowStagingProject = token.slice('--allow-staging-project='.length);
+    else if (token === '--allow-staging-project' && argv[i + 1]) args.allowStagingProject = argv[++i];
+    else if (token === '--allow-production') args.allowProduction = true;
     else if (token.startsWith('--batch-size=')) args.batchSize = Number(token.slice('--batch-size='.length));
     else if (token === '--batch-size' && argv[i + 1]) args.batchSize = Number(argv[++i]);
+  }
+  if (!args.rollback && !args.journal) {
+    args.journal = './migration-journal.ndjson';
   }
   if (!args.confirmWrite || args.dryRun) {
     args.dryRun = true;
@@ -260,7 +278,22 @@ async function commitBatchWithAmbiguityRecovery(db, journalPath, runId, actions,
 async function main() {
   const args = parseArgs(process.argv);
 
-  if (args.project !== EXPECTED_PROJECT_ID) {
+  let activeProjectId = EXPECTED_PROJECT_ID;
+  if (args.rollback) {
+    try {
+      const resolved = resolveRollbackTargetProject({
+        project: args.project,
+        targetEnv: args.targetEnv,
+        allowStagingProject: args.allowStagingProject,
+        allowProduction: args.allowProduction,
+        emulatorHost: process.env.FIRESTORE_EMULATOR_HOST || '',
+      });
+      activeProjectId = resolved.projectId;
+    } catch (err) {
+      console.error(`ERROR: ${err?.message || err}`);
+      process.exit(1);
+    }
+  } else if (args.project !== EXPECTED_PROJECT_ID) {
     console.error(`ERROR: --project must be exact match "${EXPECTED_PROJECT_ID}". Got "${args.project || '(empty)'}".`);
     process.exit(1);
   }
@@ -274,7 +307,7 @@ async function main() {
   }
 
   const identity = detectActivePrincipal();
-  console.log(`Project verified : ${EXPECTED_PROJECT_ID}`);
+  console.log(`Project verified : ${activeProjectId}`);
   console.log(`IAM Principal    : ${identity.principal} (${identity.source})`);
   console.log(`Mode             : ${args.dryRun ? 'DRY-RUN (no writes permitted)' : 'WRITE CONFIRMED'}`);
   console.log(`Direction        : ${args.rollback ? 'ROLLBACK (dest -> source)' : 'MIGRATE (source -> dest)'}`);
@@ -290,8 +323,8 @@ async function main() {
     process.exit(2);
   }
 
-  const app = initializeApp({ projectId: EXPECTED_PROJECT_ID });
-  if (app.options.projectId !== EXPECTED_PROJECT_ID) {
+  const app = initializeApp({ projectId: activeProjectId });
+  if (app.options.projectId !== activeProjectId) {
     throw new Error(`Initialized Firebase App projectId "${app.options.projectId}" mismatch.`);
   }
   const db = getFirestore(app);
@@ -318,7 +351,43 @@ async function main() {
   console.log(`Cases scanned: ${casesSnap.size} | Source hearings: ${sourceHearings.length} | Dest hearings: ${destHearings.length}`);
 
   if (args.rollback) {
-    console.log('Rollback planning requires cutover manifest verification via src/lib/migration.ts.');
+    if (!args.journal || !args.manifest) {
+      console.error('ERROR: --rollback requires explicit --journal=<path> and --manifest=<path>.');
+      process.exit(1);
+    }
+    const rbSummary = await runRollbackWorkflow({
+      db,
+      workspaceId: args.workspace,
+      journalPath: path.resolve(args.journal),
+      manifestPath: path.resolve(args.manifest),
+      rollbackJournalPath: args.rollbackJournal
+        ? path.resolve(args.rollbackJournal)
+        : `${path.resolve(args.journal)}.rollback.ndjson`,
+      dryRun: args.dryRun,
+      confirmWrite: args.confirmWrite,
+      batchSize: args.batchSize,
+      expectedProjectId: activeProjectId,
+    });
+    console.log('Rollback summary:', JSON.stringify({
+      workspaceId: rbSummary.workspaceId,
+      migrationId: rbSummary.migrationId,
+      sourceCollection: rbSummary.sourceCollection,
+      destinationCollection: rbSummary.destinationCollection,
+      toRestore: rbSummary.toRestore,
+      toDelete: rbSummary.toDelete,
+      alreadyRestored: rbSummary.alreadyRestored,
+      noAction: rbSummary.noAction,
+      anomalies: rbSummary.anomalies.length,
+      executionPermitted: rbSummary.executionPermitted,
+      dryRun: rbSummary.dryRun,
+      committedOps: rbSummary.committedOps,
+      parityOk: rbSummary.parity?.ok ?? null,
+    }, null, 2));
+    if (rbSummary.dryRun) {
+      console.log('Rollback dry-run complete (zero writes performed).');
+    } else {
+      console.log(`Rollback complete: ${rbSummary.committedOps} operation(s) committed and parity verified.`);
+    }
     return;
   }
 
