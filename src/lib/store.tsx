@@ -4,7 +4,7 @@ import {
   type ReactNode
 } from 'react';
 import {
-  collection, doc, limit, onSnapshot, onSnapshotsInSync, setDoc, updateDoc,
+  collection, doc, getDocs, limit, onSnapshot, onSnapshotsInSync, setDoc, updateDoc,
   query, orderBy, serverTimestamp, Timestamp, writeBatch, runTransaction, deleteField,
   waitForPendingWrites, type Unsubscribe
 } from 'firebase/firestore';
@@ -13,6 +13,7 @@ import { useAuth } from '@/lib/auth';
 import { toast } from '@/components/ui/toast';
 import {
   planBackupRestore,
+  type RestoreProgress,
   type RestoreSummary,
   type VerifiedBackup,
 } from './backup';
@@ -20,20 +21,25 @@ import {
   applyOutboxOverlay,
   enqueueOutboxMutation,
   hasConflictingChanges,
+  hasConflictingFinanceChanges,
   hasConflictingHearingChanges,
-  loadCloudCache,
+  loadCloudCacheAsync,
   loadConflicts,
   loadOutbox,
   mergeConflictingCases,
+  mergeConflictingFinances,
   mergeConflictingHearings,
-  saveCloudCache,
+  resolveNextHearingDateFromServer,
+  saveCloudCacheAsync,
   saveConflicts,
   saveOutbox,
+  shouldRestoreFinanceRecord,
   toMs,
   type ConflictStrategy,
   type OutboxMutation,
   type SyncCaseConflict,
   type SyncConflict,
+  type SyncFinanceConflict,
   type SyncHearingConflict,
   type SyncStatusKind,
 } from './sync';
@@ -71,6 +77,15 @@ class HearingConflictDetectedError extends Error {
     super('A newer hearing edit from another session was detected on the server.');
     this.name = 'HearingConflictDetectedError';
     this.serverHearing = serverHearing;
+  }
+}
+
+class FinanceConflictDetectedError extends Error {
+  serverFinance: CaseFinanceRecord;
+  constructor(serverFinance: CaseFinanceRecord) {
+    super('A newer fee/payment edit from another session was detected on the server.');
+    this.name = 'FinanceConflictDetectedError';
+    this.serverFinance = serverFinance;
   }
 }
 
@@ -112,16 +127,22 @@ function formatSyncErrorMessage(error: unknown): string {
   return error instanceof Error ? error.message : 'Synchronization paused. Check connection and retry.';
 }
 
-/** Convert Firestore Timestamp or string to ISO string safely */
-function toISO(val: unknown): string {
-  if (!val) return nowISO();
+/** Convert Firestore Timestamp or string to ISO string safely; returns "" when serverTimestamp is still pending. */
+function toConfirmedServerISO(val: unknown): string {
+  if (!val) return '';
   if (val instanceof Timestamp) return val.toDate().toISOString();
   if (typeof val === 'string') return val;
-  return nowISO();
+  return '';
+}
+
+/** Convert Firestore Timestamp or string to ISO string safely */
+function toISO(val: unknown): string {
+  const confirmed = toConfirmedServerISO(val);
+  return confirmed || nowISO();
 }
 
 /** Deserialise a raw Firestore doc into a typed Case */
-function docToCase(id: string, data: Record<string, unknown>): Case {
+function docToCase(id: string, data: Record<string, unknown>, hasPendingWrites = false): Case {
   return {
     id,
     clientName: (data.clientName as string) || '',
@@ -148,7 +169,7 @@ function docToCase(id: string, data: Record<string, unknown>): Case {
     updatedByName: data.updatedByName as string | undefined,
     updatedByRole: data.updatedByRole as WorkspaceRole | undefined,
     createdAt: toISO(data.createdAt),
-    updatedAt: toISO(data.updatedAt),
+    updatedAt: hasPendingWrites ? '' : toConfirmedServerISO(data.updatedAt),
     deletedAt: (data.deletedAt as string | null) ?? null,
   };
 }
@@ -171,12 +192,13 @@ function docToHearing(id: string, data: Record<string, unknown>): Hearing {
   };
 }
 
-function docToCaseFinance(id: string, data: Record<string, unknown>): CaseFinanceRecord {
+function docToCaseFinance(id: string, data: Record<string, unknown>, hasPendingWrites = false): CaseFinanceRecord {
   return {
     caseId: (data.caseId as string) || id,
     fee: typeof data.fee === 'number' && Number.isFinite(data.fee) ? data.fee : undefined,
     feesPaid: typeof data.feesPaid === 'number' && Number.isFinite(data.feesPaid) ? data.feesPaid : undefined,
-    updatedAt: toISO(data.updatedAt),
+    // Keep "" while serverTimestamp() is pending or unconfirmed so local clocks never masquerade as server versions
+    updatedAt: hasPendingWrites ? '' : toConfirmedServerISO(data.updatedAt),
   };
 }
 
@@ -234,7 +256,10 @@ interface StoreCtx {
   addHearing: (d: Partial<Hearing> & { caseId: string; date: string }) => Promise<Hearing>;
   updateHearing: (id: string, d: Partial<Hearing>) => Promise<void>;
   deleteHearing: (caseId: string, id: string) => Promise<void>;
-  restoreBackup: (backup: VerifiedBackup) => Promise<RestoreSummary>;
+  restoreBackup: (
+    backup: VerifiedBackup,
+    onProgress?: (progress: RestoreProgress) => void
+  ) => Promise<RestoreSummary>;
 }
 
 const Ctx = createContext<StoreCtx | null>(null);
@@ -429,6 +454,7 @@ export function DataProvider({ children }: { children: ReactNode }) {
   const pendingWriteSourcesRef = useRef<Set<string>>(new Set());
   const hasServerSnapshotRef = useRef(false);
   const syncStatusRef = useRef<SyncStatusKind>(syncStatus);
+  const latestCasesRef = useRef<Case[]>([]);
 
   useEffect(() => {
     workspaceRoleRef.current = workspaceRole;
@@ -503,13 +529,25 @@ export function DataProvider({ children }: { children: ReactNode }) {
     []
   );
 
-  const recalcNextHearing = useCallback(async (wsId: string, caseId: string, currentHearings: Hearing[]) => {
-    const nextDate = computeNextDate(caseId, currentHearings);
+  const recalcNextHearing = useCallback(async (wsId: string, caseId: string) => {
     const actor = actorRef.current;
-    await updateDoc(caseDoc(wsId, caseId), {
-      nextHearingDate: nextDate,
-      ...(actor.uid ? { updatedByUid: actor.uid, updatedByName: actor.name, updatedByRole: actor.role } : {}),
-      updatedAt: serverTimestamp(),
+    // Never fall back to [] if getDocs fails; propagate the error so nextHearingDate is never overwritten to null.
+    const nextDate = await resolveNextHearingDateFromServer(caseId, async () => {
+      const hSnap = await getDocs(hearingsCol(wsId, caseId));
+      return hSnap.docs.map(d => docToHearing(d.id, d.data() as Record<string, unknown>));
+    });
+    await runTransaction(db, async (tx) => {
+      const cRef = caseDoc(wsId, caseId);
+      const cSnap = await tx.get(cRef);
+      if (!cSnap.exists()) return;
+      const data = cSnap.data() as Record<string, unknown>;
+      if (data.deletedAt) return;
+      if ((data.nextHearingDate ?? null) === nextDate) return;
+      tx.update(cRef, {
+        nextHearingDate: nextDate,
+        ...(actor.uid ? { updatedByUid: actor.uid, updatedByName: actor.name, updatedByRole: actor.role } : {}),
+        updatedAt: serverTimestamp(),
+      });
     });
   }, []);
 
@@ -588,16 +626,10 @@ export function DataProvider({ children }: { children: ReactNode }) {
           await batch.commit();
         } else if (item.kind === 'updateCase') {
           const { hasFinancial, financialPatch, sharedPatch } = splitCasePatch(item.patch);
-          if (hasFinancial) {
-            if (workspaceRoleRef.current !== 'senior') {
-              throw new Error('Only the senior advocate can update fee records.');
-            }
-            await setDoc(
-              caseFinanceDoc(wsId, item.targetId),
-              buildFinanceFirestoreDoc(item.targetId, financialPatch),
-              { merge: true }
-            );
+          if (hasFinancial && workspaceRoleRef.current !== 'senior') {
+            throw new Error('Only the senior advocate can update fee records.');
           }
+          let conflictDetected = false;
           if (Object.keys(sharedPatch).length > 0) {
             try {
               await runTransaction(db, async (tx) => {
@@ -611,6 +643,7 @@ export function DataProvider({ children }: { children: ReactNode }) {
               });
             } catch (err) {
               if (err instanceof ConflictDetectedError) {
+                conflictDetected = true;
                 const conflict: SyncConflict = {
                   id: genId(),
                   caseId: item.targetId,
@@ -628,6 +661,52 @@ export function DataProvider({ children }: { children: ReactNode }) {
                   type: 'error',
                   title: 'Sync conflict detected',
                   description: `${err.serverCase.clientName} was edited on another device. Resolve conflict to avoid overwriting newer data.`,
+                });
+              } else {
+                throw err;
+              }
+            }
+          }
+          if (hasFinancial && workspaceRoleRef.current === 'senior' && !conflictDetected) {
+            try {
+              await runTransaction(db, async (tx) => {
+                const fRef = caseFinanceDoc(wsId, item.targetId);
+                const fSnap = await tx.get(fRef);
+                if (fSnap.exists()) {
+                  const serverFin = docToCaseFinance(item.targetId, fSnap.data() as Record<string, unknown>);
+                  if (hasConflictingFinanceChanges(serverFin, financialPatch, item.baseFinanceUpdatedAtIso)) {
+                    throw new FinanceConflictDetectedError(serverFin);
+                  }
+                }
+                tx.set(fRef, buildFinanceFirestoreDoc(item.targetId, financialPatch), { merge: true });
+              });
+            } catch (err) {
+              if (err instanceof FinanceConflictDetectedError) {
+                const cachedCase = latestCasesRef.current.find(c => c.id === item.targetId);
+                const fConflict: SyncFinanceConflict = {
+                  entityKind: 'finance',
+                  id: genId(),
+                  caseId: item.targetId,
+                  caseLabel: cachedCase ? `${cachedCase.clientName} (${cachedCase.caseNumber})` : `Case ${item.targetId}`,
+                  detectedAtIso: nowISO(),
+                  baseUpdatedAtIso: item.baseFinanceUpdatedAtIso || '',
+                  serverFinance: err.serverFinance,
+                  localFinance: {
+                    caseId: item.targetId,
+                    fee: 'fee' in financialPatch ? financialPatch.fee : err.serverFinance.fee,
+                    feesPaid: 'feesPaid' in financialPatch ? financialPatch.feesPaid : err.serverFinance.feesPaid,
+                    updatedAt: item.createdAtIso,
+                  },
+                  localPatch: financialPatch,
+                  mutationId: item.mutationId,
+                };
+                detectedConflicts.push(fConflict);
+                saveConflicts(scopeKey, detectedConflicts);
+                setConflicts([...detectedConflicts]);
+                toast.add({
+                  type: 'error',
+                  title: 'Financial sync conflict detected',
+                  description: `Fee records for ${fConflict.caseLabel} were updated on another device.`,
                 });
               } else {
                 throw err;
@@ -692,6 +771,7 @@ export function DataProvider({ children }: { children: ReactNode }) {
               updatedAt: serverTimestamp(),
             });
           }
+          await recalcNextHearing(wsId, item.caseId);
         } else if (item.kind === 'updateHearing') {
           try {
             await runTransaction(db, async (tx) => {
@@ -710,7 +790,7 @@ export function DataProvider({ children }: { children: ReactNode }) {
             });
           } catch (err) {
             if (err instanceof HearingConflictDetectedError) {
-              const cachedCase = loadCloudCache(scopeKey).cases.find(c => c.id === item.caseId);
+              const cachedCase = latestCasesRef.current.find(c => c.id === item.caseId);
               const baseH: Hearing = err.serverHearing ?? {
                 id: item.targetId,
                 caseId: item.caseId,
@@ -745,6 +825,7 @@ export function DataProvider({ children }: { children: ReactNode }) {
               throw err;
             }
           }
+          await recalcNextHearing(wsId, item.caseId);
         } else if (item.kind === 'deleteHearing') {
           try {
             await runTransaction(db, async (tx) => {
@@ -758,7 +839,7 @@ export function DataProvider({ children }: { children: ReactNode }) {
             });
           } catch (err) {
             if (err instanceof HearingConflictDetectedError) {
-              const cachedCase = loadCloudCache(scopeKey).cases.find(c => c.id === item.caseId);
+              const cachedCase = latestCasesRef.current.find(c => c.id === item.caseId);
               const conflict: SyncHearingConflict = {
                 entityKind: 'hearing',
                 id: genId(),
@@ -792,6 +873,7 @@ export function DataProvider({ children }: { children: ReactNode }) {
               throw err;
             }
           }
+          await recalcNextHearing(wsId, item.caseId);
         }
 
         remaining = remaining.filter(m => m.mutationId !== item.mutationId);
@@ -814,7 +896,7 @@ export function DataProvider({ children }: { children: ReactNode }) {
     } finally {
       flushingRef.current = false;
     }
-  }, [updateSyncStatus]);
+  }, [recalcNextHearing, updateSyncStatus]);
 
   const retrySync = useCallback(async () => {
     const wsId = workspaceIdRef.current;
@@ -958,22 +1040,37 @@ export function DataProvider({ children }: { children: ReactNode }) {
     const isSenior = workspaceRole === 'senior';
     uidRef.current = user.uid;
 
-    // Immediately hydrate cached cloud data + outbox + conflicts so offline reloads work cleanly.
-    const cachedCloud = loadCloudCache(scopeKey);
+    // Immediately hydrate cached cloud data (IndexedDB + idempotent localStorage migration) + outbox + conflicts.
+    let cacheHydrationCancelled = false;
     const initialOutbox = loadOutbox(scopeKey);
     const initialConflicts = loadConflicts(scopeKey);
     const hydrateTimer = window.setTimeout(() => {
       setOutbox(initialOutbox);
       setConflicts(initialConflicts);
-      if (cachedCloud.cases.length > 0 || cachedCloud.hearings.length > 0) {
-        setBaseCases(
-          isSenior
-            ? cachedCloud.cases
-            : cachedCloud.cases.map(c => ({ ...c, fee: undefined, feesPaid: undefined }))
-        );
-        setBaseHearings(cachedCloud.hearings);
-        setLoaded(true);
-      }
+      void loadCloudCacheAsync(scopeKey).then((res) => {
+        if (cacheHydrationCancelled) return;
+        if (res.warning) {
+          toast.add({
+            type: 'error',
+            title: 'Offline Cache Warning',
+            description: res.warning,
+          });
+        }
+        if (res.cache.cases.length > 0 || res.cache.hearings.length > 0) {
+          setBaseCases(prev => {
+            const next =
+              prev.length > 0
+                ? prev
+                : isSenior
+                  ? res.cache.cases
+                  : res.cache.cases.map(c => ({ ...c, fee: undefined, feesPaid: undefined }));
+            latestCasesRef.current = next;
+            return next;
+          });
+          setBaseHearings(prev => (prev.length > 0 ? prev : res.cache.hearings));
+          setLoaded(true);
+        }
+      });
       if (isOfflineBrowser()) {
         updateSyncStatus('offline');
       } else if (initialOutbox.length > 0) {
@@ -983,26 +1080,39 @@ export function DataProvider({ children }: { children: ReactNode }) {
 
     const hearingUnsubs = new Map<string, Unsubscribe>();
     let cacheSaveTimer: number | null = null;
+    let cacheWarningShown = false;
     let latestCasesSnapshot: Case[] = [];
     let latestHearingsSnapshot: Hearing[] = [];
     const scheduleCloudCacheSave = () => {
       if (cacheSaveTimer !== null) window.clearTimeout(cacheSaveTimer);
       cacheSaveTimer = window.setTimeout(() => {
         cacheSaveTimer = null;
-        saveCloudCache(
+        void saveCloudCacheAsync(
           scopeKey,
           isSenior
             ? latestCasesSnapshot
             : latestCasesSnapshot.map(c => ({ ...c, fee: undefined, feesPaid: undefined })),
           latestHearingsSnapshot
-        );
+        ).then((res) => {
+          if (!res.saved && res.warning && !cacheWarningShown) {
+            cacheWarningShown = true;
+            toast.add({
+              type: 'error',
+              title: 'Offline Cache Error',
+              description: res.warning,
+            });
+          }
+        });
       }, 150);
     };
 
     const casesQ = query(casesCol(wsId), orderBy('createdAt', 'desc'));
     const unsubCases = onSnapshot(casesQ, { includeMetadataChanges: true }, (snap) => {
-      const newCases = snap.docs.map(d => docToCase(d.id, d.data() as Record<string, unknown>));
+      const newCases = snap.docs.map(d =>
+        docToCase(d.id, d.data() as Record<string, unknown>, snap.metadata.hasPendingWrites || d.metadata.hasPendingWrites)
+      );
       latestCasesSnapshot = newCases;
+      latestCasesRef.current = newCases;
 
       // Non-destructive lazy migration of any legacy fee/feesPaid fields from shared case docs to caseFinances
       if (isSenior && navigator.onLine) {
@@ -1033,7 +1143,7 @@ export function DataProvider({ children }: { children: ReactNode }) {
       }
 
       // Never wipe cached data on an empty cache response while offline if we already had records.
-      if (newCases.length === 0 && isOfflineBrowser() && loadCloudCache(scopeKey).cases.length > 0) {
+      if (newCases.length === 0 && isOfflineBrowser() && latestCasesSnapshot.length > 0) {
         setLoaded(true);
         return;
       }
@@ -1134,10 +1244,14 @@ export function DataProvider({ children }: { children: ReactNode }) {
     // Senior-only financial subscription (never queried by juniors)
     let unsubFinances: Unsubscribe = () => {};
     if (isSenior) {
-      unsubFinances = onSnapshot(caseFinancesCol(wsId), (fSnap) => {
+      unsubFinances = onSnapshot(caseFinancesCol(wsId), { includeMetadataChanges: true }, (fSnap) => {
         const nextMap: Record<string, CaseFinanceRecord> = {};
         for (const d of fSnap.docs) {
-          nextMap[d.id] = docToCaseFinance(d.id, d.data() as Record<string, unknown>);
+          nextMap[d.id] = docToCaseFinance(
+            d.id,
+            d.data() as Record<string, unknown>,
+            fSnap.metadata.hasPendingWrites || d.metadata.hasPendingWrites
+          );
         }
         setBaseFinances(nextMap);
       });
@@ -1150,6 +1264,7 @@ export function DataProvider({ children }: { children: ReactNode }) {
     });
 
     return () => {
+      cacheHydrationCancelled = true;
       window.clearTimeout(hydrateTimer);
       if (cacheSaveTimer !== null) window.clearTimeout(cacheSaveTimer);
       unsubCases();
@@ -1293,6 +1408,7 @@ export function DataProvider({ children }: { children: ReactNode }) {
     }
 
     const existing = rawCases.find(c => c.id === id);
+    const baseFinanceUpdatedAtIso = baseFinances[id]?.updatedAt;
     const isoNow = nowISO();
     const effectivePatch = workspaceRole === 'senior' ? d : sharedPatch;
     const mutation: OutboxMutation = {
@@ -1300,6 +1416,7 @@ export function DataProvider({ children }: { children: ReactNode }) {
       kind: 'updateCase',
       targetId: id,
       baseUpdatedAtIso: existing?.updatedAt || isoNow,
+      ...(hasFinancial && baseFinanceUpdatedAtIso ? { baseFinanceUpdatedAtIso } : {}),
       patch: effectivePatch,
       createdAtIso: isoNow,
     };
@@ -1312,14 +1429,6 @@ export function DataProvider({ children }: { children: ReactNode }) {
     updateSyncStatus('syncing');
     setSyncError(null);
     try {
-      if (hasFinancial && workspaceRole === 'senior') {
-        await setDoc(
-          caseFinanceDoc(wsId, id),
-          buildFinanceFirestoreDoc(id, financialPatch),
-          { merge: true }
-        );
-      }
-
       if (Object.keys(sharedPatch).length > 0) {
         await runTransaction(db, async (tx) => {
           const snap = await tx.get(caseDoc(wsId, id));
@@ -1335,9 +1444,50 @@ export function DataProvider({ children }: { children: ReactNode }) {
         void recordCaseActivity(wsId, id, 'case_updated', `Updated case ${existing?.caseNumber || id}`);
       }
 
+      if (hasFinancial && workspaceRole === 'senior') {
+        await runTransaction(db, async (tx) => {
+          const fRef = caseFinanceDoc(wsId, id);
+          const fSnap = await tx.get(fRef);
+          if (fSnap.exists()) {
+            const serverFin = docToCaseFinance(id, fSnap.data() as Record<string, unknown>);
+            if (hasConflictingFinanceChanges(serverFin, financialPatch, baseFinanceUpdatedAtIso)) {
+              throw new FinanceConflictDetectedError(serverFin);
+            }
+          }
+          tx.set(fRef, buildFinanceFirestoreDoc(id, financialPatch), { merge: true });
+        });
+      }
+
       setSyncError(null);
       updateSyncStatus(loadOutbox(scopeKey).length > 0 ? 'pending' : 'synced');
     } catch (error) {
+      if (error instanceof FinanceConflictDetectedError) {
+        const fConflict: SyncFinanceConflict = {
+          entityKind: 'finance',
+          id: genId(),
+          caseId: id,
+          caseLabel: existing ? `${existing.clientName} (${existing.caseNumber})` : `Case ${id}`,
+          detectedAtIso: isoNow,
+          baseUpdatedAtIso: baseFinanceUpdatedAtIso || '',
+          serverFinance: error.serverFinance,
+          localFinance: {
+            caseId: id,
+            fee: 'fee' in financialPatch ? financialPatch.fee : error.serverFinance.fee,
+            feesPaid: 'feesPaid' in financialPatch ? financialPatch.feesPaid : error.serverFinance.feesPaid,
+            updatedAt: isoNow,
+          },
+          localPatch: financialPatch,
+          mutationId: mutation.mutationId,
+        };
+        setConflicts(prev => {
+          const nextConflicts = [...prev, fConflict];
+          saveConflicts(scopeKey, nextConflicts);
+          return nextConflicts;
+        });
+        setSyncError('Financial sync conflict detected. Resolve conflict to finish syncing.');
+        updateSyncStatus('failed');
+        throw error;
+      }
       if (error instanceof ConflictDetectedError) {
         const conflict: SyncConflict = {
           id: genId(),
@@ -1366,7 +1516,7 @@ export function DataProvider({ children }: { children: ReactNode }) {
       updateSyncStatus('failed');
       throw error;
     }
-  }, [user, workspaceId, workspaceRole, storageScope, rawCases, queueMutation, updateSyncStatus, recordCaseActivity]);
+  }, [user, workspaceId, workspaceRole, storageScope, rawCases, baseFinances, queueMutation, updateSyncStatus, recordCaseActivity]);
 
   const deleteCase = useCallback(async (id: string): Promise<void> => {
     if (!user || !workspaceId || !storageScope) {
@@ -1519,7 +1669,7 @@ export function DataProvider({ children }: { children: ReactNode }) {
       if (d.result) firestoreHearing.result = d.result;
 
       await setDoc(hearingDoc(wsId, d.caseId, id), firestoreHearing);
-      await recalcNextHearing(wsId, d.caseId, merged);
+      await recalcNextHearing(wsId, d.caseId);
       void recordCaseActivity(wsId, d.caseId, 'hearing_added', `Scheduled hearing on ${d.date}`);
       setSyncError(null);
       updateSyncStatus(loadOutbox(scopeKey).length > 0 ? 'pending' : 'synced');
@@ -1615,7 +1765,7 @@ export function DataProvider({ children }: { children: ReactNode }) {
         tx.update(hearingDoc(wsId, hearing.caseId, id), buildCleanHearingPatch(d, serverH, actor));
       });
       if (d.completed !== undefined || d.date !== undefined) {
-        await recalcNextHearing(wsId, hearing.caseId, updatedHearings);
+        await recalcNextHearing(wsId, hearing.caseId);
       }
       void recordCaseActivity(
         wsId,
@@ -1711,7 +1861,7 @@ export function DataProvider({ children }: { children: ReactNode }) {
         }
         tx.delete(hearingDoc(wsId, caseId, id));
       });
-      await recalcNextHearing(wsId, caseId, remaining);
+      await recalcNextHearing(wsId, caseId);
       void recordCaseActivity(wsId, caseId, 'hearing_deleted', `Deleted hearing (${targetHearing?.date || id})`);
       setSyncError(null);
       updateSyncStatus(loadOutbox(scopeKey).length > 0 ? 'pending' : 'synced');
@@ -1758,6 +1908,93 @@ export function DataProvider({ children }: { children: ReactNode }) {
     const conflict = conflicts.find(c => c.id === conflictId);
     if (!conflict) return;
 
+    if (conflict.entityKind === 'finance') {
+      if (workspaceRoleRef.current !== 'senior' || wsId !== user?.uid) {
+        throw new Error('Only the senior advocate can resolve financial conflicts.');
+      }
+      if (strategy === 'keep_server') {
+        const next = conflicts.filter(c => c.id !== conflictId);
+        saveConflicts(scopeKey, next);
+        setConflicts(next);
+        updateSyncStatus(loadOutbox(scopeKey).length > 0 ? 'pending' : 'synced');
+        toast.add({ type: 'success', title: 'Kept Server Fees', description: `${conflict.caseLabel} fees kept intact.` });
+        return;
+      }
+
+      const chosenFinPatch =
+        strategy === 'smart_merge'
+          ? mergeConflictingFinances(conflict.serverFinance, conflict.localFinance, conflict.localPatch)
+          : conflict.localPatch;
+
+      if (isOfflineBrowser()) {
+        queueMutation(scopeKey, {
+          mutationId: genId(),
+          kind: 'updateCase',
+          targetId: conflict.caseId,
+          baseUpdatedAtIso: nowISO(),
+          baseFinanceUpdatedAtIso: conflict.serverFinance.updatedAt,
+          patch: chosenFinPatch,
+          createdAtIso: nowISO(),
+        });
+      } else {
+        try {
+          await runTransaction(db, async (tx) => {
+            const fRef = caseFinanceDoc(wsId, conflict.caseId);
+            const fSnap = await tx.get(fRef);
+            const latestServer = fSnap.exists()
+              ? docToCaseFinance(conflict.caseId, fSnap.data() as Record<string, unknown>)
+              : null;
+            if (
+              strategy === 'keep_local' &&
+              latestServer &&
+              hasConflictingFinanceChanges(latestServer, chosenFinPatch, conflict.serverFinance.updatedAt)
+            ) {
+              throw new FinanceConflictDetectedError(latestServer);
+            }
+            const baseServer = latestServer ?? conflict.serverFinance;
+            const finalFinPatch =
+              strategy === 'smart_merge'
+                ? mergeConflictingFinances(baseServer, conflict.localFinance, chosenFinPatch)
+                : chosenFinPatch;
+            tx.set(fRef, buildFinanceFirestoreDoc(conflict.caseId, finalFinPatch), { merge: true });
+          });
+          updateSyncStatus(loadOutbox(scopeKey).length > 0 ? 'pending' : 'synced');
+        } catch (err) {
+          if (err instanceof FinanceConflictDetectedError) {
+            const refreshedConflict: SyncFinanceConflict = {
+              ...conflict,
+              id: genId(),
+              detectedAtIso: nowISO(),
+              baseUpdatedAtIso: conflict.serverFinance.updatedAt,
+              serverFinance: err.serverFinance,
+            };
+            const nextList = conflicts.map(c => (c.id === conflictId ? refreshedConflict : c));
+            saveConflicts(scopeKey, nextList);
+            setConflicts(nextList);
+            setSyncError('Newer financial update detected on server. Review the updated conflict.');
+            updateSyncStatus('failed');
+            toast.add({
+              type: 'error',
+              title: 'Newer fee update detected',
+              description: `${conflict.caseLabel} was updated again while resolving. Please review the latest server fees.`,
+            });
+            throw err;
+          }
+          throw err;
+        }
+      }
+
+      const next = conflicts.filter(c => c.id !== conflictId);
+      saveConflicts(scopeKey, next);
+      setConflicts(next);
+      toast.add({
+        type: 'success',
+        title: strategy === 'smart_merge' ? 'Fees Merged Safely' : 'Local Fee Changes Applied',
+        description: `${conflict.caseLabel} fee records updated.`,
+      });
+      return;
+    }
+
     if (conflict.entityKind === 'hearing') {
       if (strategy === 'keep_server') {
         const next = conflicts.filter(c => c.id !== conflictId);
@@ -1783,11 +2020,7 @@ export function DataProvider({ children }: { children: ReactNode }) {
             const snap = await tx.get(hearingDoc(wsId, conflict.caseId, conflict.hearingId));
             if (snap.exists()) tx.delete(hearingDoc(wsId, conflict.caseId, conflict.hearingId));
           });
-          await recalcNextHearing(
-            wsId,
-            conflict.caseId,
-            hearings.filter(h => !(h.caseId === conflict.caseId && h.id === conflict.hearingId))
-          );
+          await recalcNextHearing(wsId, conflict.caseId);
           updateSyncStatus(loadOutbox(scopeKey).length > 0 ? 'pending' : 'synced');
         }
       } else {
@@ -1905,12 +2138,19 @@ export function DataProvider({ children }: { children: ReactNode }) {
       title: strategy === 'smart_merge' ? 'Conflict Merged Safely' : 'Local Changes Applied',
       description: `${conflict.serverCase.clientName} updated without losing payment history.`,
     });
-  }, [conflicts, hearings, queueMutation, recalcNextHearing, updateSyncStatus]);
+  }, [user, conflicts, queueMutation, recalcNextHearing, updateSyncStatus]);
 
-  const restoreBackup = useCallback(async (backup: VerifiedBackup): Promise<RestoreSummary> => {
+  const restoreBackup = useCallback(async (
+    backup: VerifiedBackup,
+    onProgress?: (progress: RestoreProgress) => void
+  ): Promise<RestoreSummary> => {
     if (!user || !workspaceId || !storageScope) {
       throw new Error('Please sign in with Google to restore a backup.');
     }
+    if (workspaceRoleRef.current !== 'senior' || workspaceId !== user.uid) {
+      throw new Error('Only the senior workspace owner can restore backups.');
+    }
+
     const plan = planBackupRestore({
       existingCases: rawCases,
       existingHearings: hearings,
@@ -1920,8 +2160,37 @@ export function DataProvider({ children }: { children: ReactNode }) {
 
     const wsId = workspaceId;
     const scopeKey = storageScope;
-    const isSenior = workspaceRole === 'senior';
     const actor = actorRef.current;
+
+    const totalItems =
+      plan.casesToAdd.length +
+      plan.casesToUpdate.length +
+      plan.hearingsToAdd.length +
+      plan.hearingsToUpdate.length;
+
+    let casesAdded = 0;
+    let casesUpdated = 0;
+    let casesPreserved = plan.casesSkippedNewer;
+    let hearingsAdded = 0;
+    let hearingsUpdated = 0;
+    let hearingsPreserved = plan.hearingsSkippedNewer;
+    let failedCount = 0;
+    let completedItems = 0;
+
+    const emitProgress = (phase: RestoreProgress['phase']) => {
+      onProgress?.({
+        phase,
+        totalItems,
+        completedItems,
+        casesAdded,
+        casesUpdated,
+        casesPreserved,
+        hearingsAdded,
+        hearingsUpdated,
+        hearingsPreserved,
+        failedCount,
+      });
+    };
 
     if (isOfflineBrowser()) {
       const isoNow = nowISO();
@@ -1930,20 +2199,20 @@ export function DataProvider({ children }: { children: ReactNode }) {
           mutationId: genId(),
           kind: 'addCase',
           targetId: c.id,
-          payload: isSenior ? c : { ...c, fee: undefined, feesPaid: undefined },
+          payload: c,
           hasInitialHearing: false,
           createdAtIso: isoNow,
         });
       }
       for (const c of plan.casesToUpdate) {
         const existingLocal = rawCases.find(ex => ex.id === c.id);
-        const sanitized = isSenior ? c : { ...c, fee: undefined, feesPaid: undefined };
         queueMutation(scopeKey, {
           mutationId: genId(),
           kind: 'updateCase',
           targetId: c.id,
           baseUpdatedAtIso: existingLocal?.updatedAt || c.updatedAt,
-          patch: sanitized,
+          baseFinanceUpdatedAtIso: baseFinances[c.id]?.updatedAt,
+          patch: c,
           createdAtIso: isoNow,
         });
       }
@@ -1969,6 +2238,8 @@ export function DataProvider({ children }: { children: ReactNode }) {
           createdAtIso: isoNow,
         });
       }
+      completedItems = totalItems;
+      emitProgress('done');
       return {
         casesAdded: plan.casesToAdd.length,
         casesUpdated: plan.casesToUpdate.length,
@@ -1976,8 +2247,11 @@ export function DataProvider({ children }: { children: ReactNode }) {
         hearingsAdded: plan.hearingsToAdd.length,
         hearingsUpdated: plan.hearingsToUpdate.length,
         hearingsPreserved: plan.hearingsSkippedNewer,
+        failedCount: 0,
       };
     }
+
+    emitProgress('preparing');
 
     const buildCaseFields = (c: Case) => {
       const payload: Record<string, unknown> = {
@@ -2002,20 +2276,37 @@ export function DataProvider({ children }: { children: ReactNode }) {
       return payload;
     };
 
-    let casesAdded = 0;
-    let casesUpdated = 0;
-    let casesPreserved = plan.casesSkippedNewer;
-    let hearingsAdded = 0;
-    let hearingsUpdated = 0;
-    let hearingsPreserved = plan.hearingsSkippedNewer;
+    // Fetch live server cases and finances once to separate truly new records from existing ones requiring conflict checks.
+    const serverCasesMap = new Map<string, Case>();
+    const serverCaseSnap = await getDocs(casesCol(wsId));
+    for (const d of serverCaseSnap.docs) {
+      serverCasesMap.set(d.id, docToCase(d.id, d.data() as Record<string, unknown>));
+    }
 
+    const serverFinancesMap = new Map<string, CaseFinanceRecord>();
+    const serverFinSnap = await getDocs(caseFinancesCol(wsId));
+    for (const d of serverFinSnap.docs) {
+      serverFinancesMap.set(d.id, docToCaseFinance(d.id, d.data() as Record<string, unknown>));
+    }
+
+    const batchNewCases: Case[] = [];
+    const txCases: Case[] = [];
     for (const c of [...plan.casesToAdd, ...plan.casesToUpdate]) {
-      let wroteCase = false;
-      await runTransaction(db, async (tx) => {
-        const ref = caseDoc(wsId, c.id);
-        const snap = await tx.get(ref);
-        if (!snap.exists()) {
-          tx.set(ref, {
+      if (!serverCasesMap.has(c.id)) {
+        batchNewCases.push(c);
+      } else {
+        txCases.push(c);
+      }
+    }
+
+    // 1) Chunked writeBatch (200 cases max = max 400 Firestore ops including caseFinances, well below 500-op limit)
+    const CASE_BATCH_SIZE = 200;
+    for (let i = 0; i < batchNewCases.length; i += CASE_BATCH_SIZE) {
+      const chunk = batchNewCases.slice(i, i + CASE_BATCH_SIZE);
+      try {
+        const batch = writeBatch(db);
+        for (const c of chunk) {
+          batch.set(caseDoc(wsId, c.id), {
             ...buildCaseFields(c),
             ownerId: wsId,
             members: {},
@@ -2025,33 +2316,95 @@ export function DataProvider({ children }: { children: ReactNode }) {
             createdByRole: actor.role,
             createdAt: serverTimestamp(),
           });
-          casesAdded += 1;
-          wroteCase = true;
-          return;
+          if (typeof c.fee === 'number' || typeof c.feesPaid === 'number') {
+            const existingFin = serverFinancesMap.get(c.id) ?? null;
+            if (shouldRestoreFinanceRecord(existingFin, c.updatedAt)) {
+              batch.set(
+                caseFinanceDoc(wsId, c.id),
+                buildFinanceFirestoreDoc(c.id, { fee: c.fee, feesPaid: c.feesPaid }),
+                { merge: true }
+              );
+            }
+          }
         }
-        const serverCase = docToCase(c.id, snap.data() as Record<string, unknown>);
-        if (serverCase.deletedAt || toMs(c.updatedAt) > toMs(serverCase.updatedAt)) {
-          tx.update(ref, buildCaseFields(c));
-          casesUpdated += 1;
-          wroteCase = true;
-        } else {
-          casesPreserved += 1;
+        await batch.commit();
+        casesAdded += chunk.length;
+      } catch {
+        failedCount += chunk.length;
+      }
+      completedItems += chunk.length;
+      emitProgress('cases');
+    }
+
+    // 2) Transaction-protected updates for existing cases and their financial records
+    for (const c of txCases) {
+      try {
+        let wroteCase = false;
+        await runTransaction(db, async (tx) => {
+          const ref = caseDoc(wsId, c.id);
+          const snap = await tx.get(ref);
+          if (!snap.exists()) {
+            tx.set(ref, {
+              ...buildCaseFields(c),
+              ownerId: wsId,
+              members: {},
+              memberIds: [],
+              createdByUid: actor.uid,
+              createdByName: actor.name,
+              createdByRole: actor.role,
+              createdAt: serverTimestamp(),
+            });
+            casesAdded += 1;
+            wroteCase = true;
+            return;
+          }
+          const serverCase = docToCase(c.id, snap.data() as Record<string, unknown>);
+          if (serverCase.deletedAt || toMs(c.updatedAt) > toMs(serverCase.updatedAt)) {
+            tx.update(ref, buildCaseFields(c));
+            casesUpdated += 1;
+            wroteCase = true;
+          } else {
+            casesPreserved += 1;
+          }
+        });
+        if (wroteCase && (typeof c.fee === 'number' || typeof c.feesPaid === 'number')) {
+          await runTransaction(db, async (tx) => {
+            const fRef = caseFinanceDoc(wsId, c.id);
+            const fSnap = await tx.get(fRef);
+            const serverFin = fSnap.exists()
+              ? docToCaseFinance(c.id, fSnap.data() as Record<string, unknown>)
+              : null;
+            if (shouldRestoreFinanceRecord(serverFin, c.updatedAt)) {
+              tx.set(fRef, buildFinanceFirestoreDoc(c.id, { fee: c.fee, feesPaid: c.feesPaid }), { merge: true });
+            }
+          });
         }
-      });
-      if (isSenior && wroteCase && (typeof c.fee === 'number' || typeof c.feesPaid === 'number')) {
-        await setDoc(
-          caseFinanceDoc(wsId, c.id),
-          buildFinanceFirestoreDoc(c.id, { fee: c.fee, feesPaid: c.feesPaid }),
-          { merge: true }
-        );
+      } catch {
+        failedCount += 1;
+      }
+      completedItems += 1;
+      emitProgress('cases');
+    }
+
+    // 3) Chunked writeBatch for new hearings (200 per batch) + transaction-protected updates for existing hearings
+    const existingHearingIds = new Set(hearings.map(h => h.id));
+    const batchNewHearings: Hearing[] = [];
+    const txHearings: Hearing[] = [];
+    for (const h of [...plan.hearingsToAdd, ...plan.hearingsToUpdate]) {
+      if (!existingHearingIds.has(h.id) && !serverCasesMap.has(h.caseId)) {
+        batchNewHearings.push(h);
+      } else {
+        txHearings.push(h);
       }
     }
 
-    for (const h of [...plan.hearingsToAdd, ...plan.hearingsToUpdate]) {
-      await runTransaction(db, async (tx) => {
-        const ref = hearingDoc(wsId, h.caseId, h.id);
-        const snap = await tx.get(ref);
-        if (!snap.exists()) {
+    const HEARING_BATCH_SIZE = 200;
+    for (let i = 0; i < batchNewHearings.length; i += HEARING_BATCH_SIZE) {
+      const chunk = batchNewHearings.slice(i, i + HEARING_BATCH_SIZE);
+      try {
+        const batch = writeBatch(db);
+        const completedInChunk: Hearing[] = [];
+        for (const h of chunk) {
           const hPayload: Record<string, unknown> = {
             caseId: h.caseId,
             date: h.date,
@@ -2065,38 +2418,90 @@ export function DataProvider({ children }: { children: ReactNode }) {
           };
           if (h.notes) hPayload.notes = h.notes;
           if (h.result) hPayload.result = h.result;
-          tx.set(ref, hPayload);
-          hearingsAdded += 1;
-          return;
+          batch.set(hearingDoc(wsId, h.caseId, h.id), hPayload);
+          if (h.completed) completedInChunk.push(h);
         }
-        const serverH = docToHearing(h.id, snap.data() as Record<string, unknown>);
-        if (toMs(h.updatedAt) > toMs(serverH.updatedAt)) {
-          const hUpdate: Record<string, unknown> = {
-            date: h.date,
-            completed: h.completed,
+        await batch.commit();
+        if (completedInChunk.length > 0) {
+          const compBatch = writeBatch(db);
+          for (const h of completedInChunk) {
+            compBatch.update(hearingDoc(wsId, h.caseId, h.id), {
+              completed: true,
+              ...(h.result ? { result: h.result } : {}),
+              updatedByUid: actor.uid,
+              updatedByName: actor.name,
+              updatedAt: serverTimestamp(),
+            });
+          }
+          await compBatch.commit();
+        }
+        hearingsAdded += chunk.length;
+      } catch {
+        failedCount += chunk.length;
+      }
+      completedItems += chunk.length;
+      emitProgress('hearings');
+    }
+
+    for (const h of txHearings) {
+      try {
+        let needsCompletedFollowup = false;
+        await runTransaction(db, async (tx) => {
+          const ref = hearingDoc(wsId, h.caseId, h.id);
+          const snap = await tx.get(ref);
+          if (!snap.exists()) {
+            const hPayload: Record<string, unknown> = {
+              caseId: h.caseId,
+              date: h.date,
+              completed: false,
+              createdByUid: actor.uid,
+              createdByName: actor.name,
+              updatedByUid: actor.uid,
+              updatedByName: actor.name,
+              createdAt: serverTimestamp(),
+              updatedAt: serverTimestamp(),
+            };
+            if (h.notes) hPayload.notes = h.notes;
+            if (h.result) hPayload.result = h.result;
+            tx.set(ref, hPayload);
+            hearingsAdded += 1;
+            needsCompletedFollowup = Boolean(h.completed);
+            return;
+          }
+          const serverH = docToHearing(h.id, snap.data() as Record<string, unknown>);
+          if (toMs(h.updatedAt) > toMs(serverH.updatedAt)) {
+            const hUpdate: Record<string, unknown> = {
+              date: h.date,
+              completed: h.completed,
+              updatedByUid: actor.uid,
+              updatedByName: actor.name,
+              updatedAt: serverTimestamp(),
+            };
+            if (h.notes) hUpdate.notes = h.notes;
+            if (h.result) hUpdate.result = h.result;
+            tx.update(ref, hUpdate);
+            hearingsUpdated += 1;
+          } else {
+            hearingsPreserved += 1;
+          }
+        });
+        if (needsCompletedFollowup) {
+          await updateDoc(hearingDoc(wsId, h.caseId, h.id), {
+            completed: true,
+            ...(h.result ? { result: h.result } : {}),
             updatedByUid: actor.uid,
             updatedByName: actor.name,
             updatedAt: serverTimestamp(),
-          };
-          if (h.notes) hUpdate.notes = h.notes;
-          if (h.result) hUpdate.result = h.result;
-          tx.update(ref, hUpdate);
-          hearingsUpdated += 1;
-        } else {
-          hearingsPreserved += 1;
+          });
         }
-      });
-      if (h.completed) {
-        await updateDoc(hearingDoc(wsId, h.caseId, h.id), {
-          completed: true,
-          ...(h.result ? { result: h.result } : {}),
-          updatedByUid: actor.uid,
-          updatedByName: actor.name,
-          updatedAt: serverTimestamp(),
-        });
+      } catch {
+        failedCount += 1;
       }
+      completedItems += 1;
+      emitProgress('hearings');
     }
 
+    emitProgress('done');
     return {
       casesAdded,
       casesUpdated,
@@ -2104,8 +2509,9 @@ export function DataProvider({ children }: { children: ReactNode }) {
       hearingsAdded,
       hearingsUpdated,
       hearingsPreserved,
+      failedCount,
     };
-  }, [user, workspaceId, workspaceRole, storageScope, rawCases, hearings, queueMutation]);
+  }, [user, workspaceId, storageScope, rawCases, hearings, baseFinances, queueMutation]);
 
   const acceptInvitation = useCallback(async (invite: WorkspaceInvitation): Promise<void> => {
     if (!user) throw new Error('Please sign in with Google first.');

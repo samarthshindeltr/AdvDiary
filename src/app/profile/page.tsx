@@ -21,12 +21,13 @@ import {
   recordBackupCompleted,
   type BackupReminderInfo,
   type RestorePlan,
+  type RestoreProgress,
   type VerifiedBackup,
 } from '@/lib/backup';
 import { downloadBlobFile } from '@/lib/pdf';
 
 export default function ProfilePage() {
-  const { cases, hearings, restoreBackup } = useStore();
+  const { cases, hearings, restoreBackup, workspaceRole } = useStore();
   const { user, displayName, photoURL, profileError, authError, updateDisplayName, updateProfilePhoto, logout } = useAuth();
   const { isDark, toggleTheme } = useTheme();
   const [loggingOut, setLoggingOut] = useState(false);
@@ -38,6 +39,7 @@ export default function ProfilePage() {
   const [savingPhoto, setSavingPhoto] = useState(false);
   const [exportingBackup, setExportingBackup] = useState(false);
   const [restoringBackup, setRestoringBackup] = useState(false);
+  const [restoreProgress, setRestoreProgress] = useState<RestoreProgress | null>(null);
   const [pendingRestore, setPendingRestore] = useState<{ backup: VerifiedBackup; plan: RestorePlan } | null>(null);
   const [backupReminder, setBackupReminder] = useState<BackupReminderInfo>(() => getBackupReminderInfo());
   const photoInputRef = useRef<HTMLInputElement>(null);
@@ -195,13 +197,18 @@ export default function ProfilePage() {
   const handleConfirmRestore = async () => {
     if (!pendingRestore || restoringBackup) return;
     setRestoringBackup(true);
+    setRestoreProgress(null);
     try {
-      const summary = await restoreBackup(pendingRestore.backup);
+      const summary = await restoreBackup(pendingRestore.backup, (progress) => {
+        setRestoreProgress(progress);
+      });
       setPendingRestore(null);
+      setRestoreProgress(null);
+      const failedSuffix = summary.failedCount ? `, ${summary.failedCount} failed (re-run to retry)` : '';
       toast.add({
-        type: 'success',
-        title: 'Backup Restored Safely',
-        description: `${summary.casesAdded} added, ${summary.casesUpdated} updated, ${summary.casesPreserved} newer existing preserved.`,
+        type: summary.failedCount ? 'error' : 'success',
+        title: summary.failedCount ? 'Backup Partially Restored' : 'Backup Restored Safely',
+        description: `${summary.casesAdded} added, ${summary.casesUpdated} updated, ${summary.casesPreserved} newer existing preserved${failedSuffix}.`,
       });
     } catch (error: unknown) {
       toast.add({
@@ -424,7 +431,7 @@ export default function ProfilePage() {
               aria-label="Choose AdvDiary backup JSON file"
             />
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+            <div className={`grid grid-cols-1 ${workspaceRole === 'senior' ? 'sm:grid-cols-2' : ''} gap-2.5`}>
               <button
                 type="button"
                 onClick={handleExportBackup}
@@ -435,15 +442,17 @@ export default function ProfilePage() {
                 {exportingBackup ? 'Exporting…' : 'Export Verified Backup'}
               </button>
 
-              <button
-                type="button"
-                onClick={() => backupInputRef.current?.click()}
-                disabled={restoringBackup}
-                className="inline-flex min-h-10 items-center justify-center gap-2 rounded-xl border border-border bg-background px-3.5 text-xs font-semibold text-foreground hover:bg-muted transition-colors disabled:opacity-60"
-              >
-                <Upload className="size-3.5" />
-                Restore Backup (.json)
-              </button>
+              {workspaceRole === 'senior' && (
+                <button
+                  type="button"
+                  onClick={() => backupInputRef.current?.click()}
+                  disabled={restoringBackup}
+                  className="inline-flex min-h-10 items-center justify-center gap-2 rounded-xl border border-border bg-background px-3.5 text-xs font-semibold text-foreground hover:bg-muted transition-colors disabled:opacity-60"
+                >
+                  <Upload className="size-3.5" />
+                  Restore Backup (.json)
+                </button>
+              )}
             </div>
 
             <p className="text-[11px] leading-relaxed text-muted-foreground">
@@ -494,6 +503,28 @@ export default function ProfilePage() {
                 +{pendingRestore.plan.hearingsToAdd.length} / {pendingRestore.plan.hearingsToUpdate.length}
               </span>
             </div>
+            <p className="border-t border-border pt-2 text-[11px] leading-relaxed text-muted-foreground">
+              Keep this tab open until restore finishes. If the browser closes or refreshes midway, select this same backup file and run restore again — already-restored records are checked and safely skipped where newer or equal.
+            </p>
+            {restoreProgress && (
+              <div className="border-t border-border pt-2 space-y-1 text-[11px]">
+                <div className="flex justify-between font-semibold text-navy-700 dark:text-sky-400">
+                  <span>Restoring ({restoreProgress.phase})…</span>
+                  <span>
+                    {restoreProgress.completedItems} / {restoreProgress.totalItems}
+                  </span>
+                </div>
+                <div className="flex justify-between text-muted-foreground">
+                  <span>
+                    Completed: {restoreProgress.casesAdded + restoreProgress.casesUpdated + restoreProgress.hearingsAdded + restoreProgress.hearingsUpdated} · Skipped: {restoreProgress.casesPreserved + restoreProgress.hearingsPreserved}
+                  </span>
+                  <span>
+                    Pending: {Math.max(0, restoreProgress.totalItems - restoreProgress.completedItems)}
+                    {restoreProgress.failedCount > 0 ? ` · Failed: ${restoreProgress.failedCount}` : ''}
+                  </span>
+                </div>
+              </div>
+            )}
           </div>
         )}
       </ConfirmDialog>

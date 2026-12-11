@@ -38,6 +38,76 @@ export function ConflictDialog({
     }
   };
 
+  if (conflict.entityKind === "finance") {
+    const sf = conflict.serverFinance;
+    const lf = conflict.localFinance;
+
+    return (
+      <Dialog open={open} onOpenChange={(next) => { if (!resolving) onOpenChange(next); }}>
+        <DialogContent className="max-w-lg max-h-[90vh] overflow-y-auto bg-card text-card-foreground border border-border">
+          <DialogHeader>
+            <DialogTitle className="flex items-center gap-2 text-base font-bold text-foreground">
+              <AlertTriangle className="size-4 text-amber-500" />
+              Resolve Financial Sync Conflict
+            </DialogTitle>
+            <DialogDescription className="text-xs leading-relaxed text-muted-foreground">
+              Fee records for <strong>{conflict.caseLabel}</strong> were updated on another device while this device had pending changes. Choose safely without losing payment history.
+            </DialogDescription>
+          </DialogHeader>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs mt-2">
+            <div className="rounded-xl border border-border bg-background p-3 space-y-1">
+              <div className="font-bold text-sky-600 dark:text-sky-400">Server Fees (Newer)</div>
+              <div className="text-[11px] text-muted-foreground">
+                Updated: {new Date(sf.updatedAt).toLocaleString()}
+              </div>
+              <div>Agreed Fee: <strong>{typeof sf.fee === "number" ? formatINR(sf.fee) : "Not set"}</strong></div>
+              <div>Fees Paid: <strong>{typeof sf.feesPaid === "number" ? formatINR(sf.feesPaid) : "Not set"}</strong></div>
+            </div>
+
+            <div className="rounded-xl border border-amber-500/40 bg-amber-500/5 p-3 space-y-1">
+              <div className="font-bold text-amber-700 dark:text-amber-300">Your Edit</div>
+              <div className="text-[11px] text-muted-foreground">
+                Edited: {new Date(lf.updatedAt).toLocaleString()}
+              </div>
+              <div>Agreed Fee: <strong>{typeof lf.fee === "number" ? formatINR(lf.fee) : "Not set"}</strong></div>
+              <div>Fees Paid: <strong>{typeof lf.feesPaid === "number" ? formatINR(lf.feesPaid) : "Not set"}</strong></div>
+            </div>
+          </div>
+
+          <div className="mt-4 flex flex-col gap-2">
+            <button
+              type="button"
+              disabled={resolving}
+              onClick={() => void choose("smart_merge")}
+              className="min-h-10 w-full rounded-xl bg-navy-900 dark:bg-navy-600 px-4 text-xs font-semibold text-white hover:bg-navy-800 dark:hover:bg-navy-700 transition-colors disabled:opacity-60"
+            >
+              Smart Merge (Keep Higher Agreed Fee &amp; Fees Paid)
+            </button>
+            <div className="grid grid-cols-2 gap-2">
+              <button
+                type="button"
+                disabled={resolving}
+                onClick={() => void choose("keep_server")}
+                className="min-h-10 rounded-xl border border-border bg-background px-3 text-xs font-semibold text-foreground hover:bg-muted transition-colors disabled:opacity-60"
+              >
+                Keep Server
+              </button>
+              <button
+                type="button"
+                disabled={resolving}
+                onClick={() => void choose("keep_local")}
+                className="min-h-10 rounded-xl border border-border bg-background px-3 text-xs font-semibold text-foreground hover:bg-muted transition-colors disabled:opacity-60"
+              >
+                Apply My Edit
+              </button>
+            </div>
+          </div>
+        </DialogContent>
+      </Dialog>
+    );
+  }
+
   if (conflict.entityKind === "hearing") {
     const sh = conflict.serverHearing;
     const lh = conflict.localHearing;

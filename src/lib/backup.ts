@@ -37,6 +37,19 @@ export interface RestorePlan {
   mergedHearings: Hearing[];
 }
 
+export interface RestoreProgress {
+  phase: "preparing" | "cases" | "hearings" | "done";
+  totalItems: number;
+  completedItems: number;
+  casesAdded: number;
+  casesUpdated: number;
+  casesPreserved: number;
+  hearingsAdded: number;
+  hearingsUpdated: number;
+  hearingsPreserved: number;
+  failedCount: number;
+}
+
 export interface RestoreSummary {
   casesAdded: number;
   casesUpdated: number;
@@ -44,6 +57,7 @@ export interface RestoreSummary {
   hearingsAdded: number;
   hearingsUpdated: number;
   hearingsPreserved: number;
+  failedCount?: number;
 }
 
 export interface BackupReminderInfo {

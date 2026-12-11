@@ -1,4 +1,12 @@
-import type { Case, Hearing } from "./types";
+import type { Case, CaseFinanceRecord, Hearing } from "./types";
+import type { CloudSnapshotCache } from "./cloud-cache";
+export {
+  loadCloudCacheAsync,
+  saveCloudCacheAsync,
+  type CloudCacheLoadResult,
+  type CloudCacheSaveResult,
+  type CloudSnapshotCache,
+} from "./cloud-cache";
 
 export type SyncStatusKind =
   | "online"
@@ -24,6 +32,7 @@ export type OutboxMutation =
       kind: "updateCase";
       targetId: string;
       baseUpdatedAtIso: string;
+      baseFinanceUpdatedAtIso?: string;
       patch: Partial<Case>;
       createdAtIso: string;
     }
@@ -88,13 +97,20 @@ export interface SyncHearingConflict {
   mutationId: string;
 }
 
-export type SyncConflict = SyncCaseConflict | SyncHearingConflict;
-
-export interface CloudSnapshotCache {
-  cases: Case[];
-  hearings: Hearing[];
-  savedAtIso: string;
+export interface SyncFinanceConflict {
+  entityKind: "finance";
+  id: string;
+  caseId: string;
+  caseLabel: string;
+  detectedAtIso: string;
+  baseUpdatedAtIso: string;
+  serverFinance: CaseFinanceRecord;
+  localFinance: CaseFinanceRecord;
+  localPatch: { fee?: number; feesPaid?: number };
+  mutationId: string;
 }
+
+export type SyncConflict = SyncCaseConflict | SyncHearingConflict | SyncFinanceConflict;
 
 const OUTBOX_PREFIX = "advdiary-sync-outbox-v1";
 const CONFLICTS_PREFIX = "advdiary-sync-conflicts-v1";
@@ -200,6 +216,85 @@ export function mergeConflictingCases(
   }
 
   return merged;
+}
+
+/** Detect whether a local financial patch conflicts with newer server finance data. */
+export function hasConflictingFinanceChanges(
+  serverFinance: CaseFinanceRecord | null,
+  localPatch: { fee?: number; feesPaid?: number },
+  baseFinanceUpdatedAtIso?: string
+): boolean {
+  if (!serverFinance) return false;
+  const serverMs = toMs(serverFinance.updatedAt);
+  const baseMs = toMs(baseFinanceUpdatedAtIso);
+
+  // If the client had a confirmed server base timestamp and server has not advanced, no conflict.
+  if (baseMs > 0 && serverMs > 0 && serverMs <= baseMs) return false;
+
+  if ("fee" in localPatch && (localPatch.fee ?? undefined) !== (serverFinance.fee ?? undefined)) {
+    return true;
+  }
+  if ("feesPaid" in localPatch && (localPatch.feesPaid ?? undefined) !== (serverFinance.feesPaid ?? undefined)) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Determine whether a backup financial record should be written over an existing server finance record.
+ * Never overwrites a confirmed server finance record with an older or equal backup.
+ */
+export function shouldRestoreFinanceRecord(
+  serverFinance: CaseFinanceRecord | null,
+  backupUpdatedAtIso: string
+): boolean {
+  if (!serverFinance) return true;
+  const serverMs = toMs(serverFinance.updatedAt);
+  const backupMs = toMs(backupUpdatedAtIso);
+  if (serverMs === 0) return true;
+  return backupMs > serverMs;
+}
+
+/** Merge two conflicting financial records safely by retaining the higher fee and feesPaid values. */
+export function mergeConflictingFinances(
+  serverFinance: CaseFinanceRecord,
+  localFinance: CaseFinanceRecord,
+  localPatch: { fee?: number; feesPaid?: number }
+): { fee?: number; feesPaid?: number } {
+  const merged: { fee?: number; feesPaid?: number } = {};
+  if ("fee" in localPatch || typeof serverFinance.fee === "number") {
+    const sFee = typeof serverFinance.fee === "number" ? serverFinance.fee : 0;
+    const lFee = typeof localFinance.fee === "number" ? localFinance.fee : 0;
+    const chosen = Math.max(sFee, lFee);
+    merged.fee = chosen > 0 || serverFinance.fee === 0 || localFinance.fee === 0 ? chosen : undefined;
+  }
+  if ("feesPaid" in localPatch || typeof serverFinance.feesPaid === "number") {
+    const sPaid = typeof serverFinance.feesPaid === "number" ? serverFinance.feesPaid : 0;
+    const lPaid = typeof localFinance.feesPaid === "number" ? localFinance.feesPaid : 0;
+    const chosen = Math.max(sPaid, lPaid);
+    merged.feesPaid =
+      chosen > 0 || serverFinance.feesPaid === 0 || localFinance.feesPaid === 0 ? chosen : undefined;
+  }
+  return merged;
+}
+
+export function computeNextHearingDate(caseId: string, list: Hearing[]): string | null {
+  const upcoming = list
+    .filter((h) => h.caseId === caseId && !h.completed && /^\d{4}-\d{2}-\d{2}$/.test(h.date))
+    .sort((a, b) => a.date.localeCompare(b.date));
+  return upcoming[0]?.date || null;
+}
+
+/**
+ * Fetch authoritative hearings and compute nextHearingDate.
+ * Never falls back to an empty list when the fetch fails, preventing accidental null overwrites.
+ */
+export async function resolveNextHearingDateFromServer(
+  caseId: string,
+  fetchHearings: () => Promise<Hearing[]>
+): Promise<string | null> {
+  const serverHearings = await fetchHearings();
+  return computeNextHearingDate(caseId, serverHearings);
 }
 
 /** Detect whether a local hearing update/delete conflicts with newer server changes. */
