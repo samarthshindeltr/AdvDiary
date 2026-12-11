@@ -180,12 +180,12 @@ function appendJournalEvent(journalPath, event) {
   fs.appendFileSync(journalPath, `${JSON.stringify(sanitized)}\n`, 'utf8');
 }
 
-function detectActivePrincipal() {
+function detectActivePrincipal(expectedProjectId = EXPECTED_PROJECT_ID) {
   const credPath = process.env.GOOGLE_APPLICATION_CREDENTIALS;
   if (credPath && fs.existsSync(credPath)) {
     const parsed = JSON.parse(fs.readFileSync(credPath, 'utf8'));
-    if (parsed.project_id && parsed.project_id !== EXPECTED_PROJECT_ID) {
-      throw new Error(`Credential project_id "${parsed.project_id}" != expected "${EXPECTED_PROJECT_ID}".`);
+    if (parsed.project_id && parsed.project_id !== expectedProjectId) {
+      throw new Error(`Credential project_id "${parsed.project_id}" != expected "${expectedProjectId}".`);
     }
     if (parsed.client_email) return { principal: parsed.client_email, source: 'GOOGLE_APPLICATION_CREDENTIALS' };
   }
@@ -279,7 +279,8 @@ async function main() {
   const args = parseArgs(process.argv);
 
   let activeProjectId = EXPECTED_PROJECT_ID;
-  if (args.rollback) {
+  let activeTargetEnv = 'production';
+  if (args.rollback || args.targetEnv) {
     try {
       const resolved = resolveRollbackTargetProject({
         project: args.project,
@@ -289,6 +290,7 @@ async function main() {
         emulatorHost: process.env.FIRESTORE_EMULATOR_HOST || '',
       });
       activeProjectId = resolved.projectId;
+      activeTargetEnv = resolved.targetEnv;
     } catch (err) {
       console.error(`ERROR: ${err?.message || err}`);
       process.exit(1);
@@ -306,13 +308,20 @@ async function main() {
     process.exit(1);
   }
 
-  const identity = detectActivePrincipal();
-  console.log(`Project verified : ${activeProjectId}`);
-  console.log(`IAM Principal    : ${identity.principal} (${identity.source})`);
-  console.log(`Mode             : ${args.dryRun ? 'DRY-RUN (no writes permitted)' : 'WRITE CONFIRMED'}`);
-  console.log(`Direction        : ${args.rollback ? 'ROLLBACK (dest -> source)' : 'MIGRATE (source -> dest)'}`);
-  console.log(`Workspace        : ${args.workspace}`);
-  console.log(`Journal file     : ${path.resolve(args.journal)}`);
+  const identity = detectActivePrincipal(activeProjectId);
+  const prodComparison =
+    activeProjectId === EXPECTED_PROJECT_ID ? 'MATCHES_PRODUCTION' : 'ISOLATED_FROM_PRODUCTION';
+  console.log('=== MIGRATION PREFLIGHT (NON-SECRET) ===');
+  console.log(`Selected environment       : ${activeTargetEnv}`);
+  console.log(`Selected Firebase project  : ${activeProjectId}`);
+  console.log(`Expected staging project   : ${args.allowStagingProject || '(not set)'}`);
+  console.log(`Production ID comparison   : ${prodComparison} (production=${EXPECTED_PROJECT_ID})`);
+  console.log(`Authentication mode        : ${identity.source} (${identity.principal})`);
+  console.log(`Target workspace identity  : ${args.workspace}`);
+  console.log(`Dry-run/write mode         : ${args.dryRun ? 'DRY-RUN (no writes permitted)' : 'WRITE CONFIRMED'}`);
+  console.log(`Confirmation status        : ${args.confirmWrite ? 'CONFIRMED' : 'NOT_CONFIRMED'}`);
+  console.log(`Direction                  : ${args.rollback ? 'ROLLBACK (dest -> source)' : 'MIGRATE (source -> dest)'}`);
+  console.log(`Journal file               : ${path.resolve(args.journal)}`);
 
   let initializeApp, getFirestore;
   try {
@@ -462,7 +471,11 @@ async function main() {
 
   console.log(`Dry-run summary -> toCopy: ${actions.length}, skippedIdentical: ${identicalSkipped}, anomalies: ${anomalies.length}`);
   if (args.dryRun) {
-    console.log('Dry-run complete. Re-run with --execute --confirm-write --project=adv-diary-100ff to apply approved writes.');
+    const stagingFlag = activeTargetEnv === 'staging' ? ` --allow-staging-project=${activeProjectId}` : '';
+    const prodFlag = activeTargetEnv === 'production' ? ' --allow-production' : '';
+    console.log(
+      `Dry-run complete. Re-run with --execute --confirm-write --target-env=${activeTargetEnv} --project=${activeProjectId}${stagingFlag}${prodFlag} to apply approved writes.`
+    );
     return;
   }
   if (anomalies.length > 0) {
