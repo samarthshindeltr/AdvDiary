@@ -1,0 +1,57 @@
+name: Firestore Emulator Security & Reliability CI
+
+on:
+  push:
+    branches:
+      - 'feature/**'
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+jobs:
+  firestore-emulator-tests:
+    name: Firestore Rules & Reliability Suite (Isolated Emulator)
+    runs-on: ubuntu-latest
+    env:
+      # Strictly isolated Emulator-only project ID — never connects to production adv-diary-100ff
+      FIREBASE_PROJECT_ID: adv-diary-rules-test
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Setup Java JDK 17 (required by Firestore Emulator)
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Install project dependencies
+        run: npm ci
+
+      - name: Install isolated Firebase CLI and rules-unit-testing
+        run: npm install --no-save firebase-tools @firebase/rules-unit-testing
+
+      - name: TypeScript & ESLint verification
+        run: |
+          npx tsc --noEmit
+          npx eslint src
+
+      - name: Run compiled regression test suite
+        run: |
+          mkdir -p .tmp-test-out
+          npx tsc --outDir .tmp-test-out --module commonjs --moduleResolution node --target es2020 --esModuleInterop --strict --skipLibCheck src/lib/__tests__/regression.test.ts
+          NODE_PATH="$PWD/node_modules" node --test .tmp-test-out/__tests__/regression.test.js
+          rm -rf .tmp-test-out
+
+      - name: Execute Firestore Emulator security & batch-budget suite
+        run: |
+          npx firebase emulators:exec --only firestore --project adv-diary-rules-test "node scripts/emulator-rules.test.mjs"

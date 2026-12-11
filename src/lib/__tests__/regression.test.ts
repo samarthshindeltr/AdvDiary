@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
+import crypto from "node:crypto";
 import {
   validateCaseForm,
   validateCaseNumber,
@@ -12,22 +13,65 @@ import {
 import { formatINR, getCaseFeeSummary, parseFeeInput } from "../fees";
 import {
   applyOutboxOverlay,
+  areFirestoreTimestampsEqual,
+  canSafelyCompleteRestoredHearing,
+  commitOutboxRemovalAndEnqueueRecalcAsync,
+  enqueueAndVerifyPendingRecalcAsync,
   enqueueOutboxMutation,
   hasConflictingChanges,
   hasConflictingFinanceChanges,
   hasConflictingHearingChanges,
+  isOutboxMutationExpiredForAutoReplay,
+  isReceiptEligibleForTrustedCleanup,
+  loadOutboxAsync,
+  MAX_AUTO_REPLAY_AGE_MS,
   mergeConflictingCases,
   mergeConflictingFinances,
   mergeConflictingHearings,
+  RECEIPT_RETENTION_POLICY,
+  removeAndVerifyPendingRecalcAsync,
   resolveNextHearingDateFromServer,
+  saveOutboxAsync,
   shouldRestoreFinanceRecord,
   type OutboxMutation,
 } from "../sync";
 import {
   getLegacyCloudCacheKey,
+  LEGACY_OUTBOX_PREFIX,
   loadCloudCacheAsync,
+  loadPendingCompletionsAsync,
+  loadPendingRecalcAsync,
+  makePendingCompletionKey,
+  removePendingCompletionAsync,
   saveCloudCacheAsync,
+  savePendingCompletionsAsync,
+  savePendingRecalcAsync,
 } from "../cloud-cache";
+import {
+  isValidCalendarDate,
+  makeInitialHearingId,
+  normalizeHearingId,
+  toLegacyHearingId,
+  verifyPerCaseParity,
+} from "../hearing-id";
+import {
+  buildDestinationHearingPayload,
+  compareFirestoreTimestamps,
+  computeCanonicalHearingHash,
+  formatJournalEventLine,
+  parseMigrationJournalNdjson,
+  planReverseReconciliation,
+  reconcileFrozenSourceWithDestination,
+  sha256HexSync,
+} from "../migration";
+import {
+  RULE_PROPAGATION_WINDOW_MS,
+  createInitialMigrationState,
+  evaluateClientWriteGate,
+  isFreezePropagationProven,
+  markMigrationFailure,
+  transitionMigrationState,
+} from "../migration-state";
 import {
   buildBackupFile,
   parseAndVerifyBackupFile,
@@ -160,7 +204,7 @@ test("sync: coalesces offline mutations and overlays pending case/hearing state"
   assert.equal(overlaid.cases.length, 1);
   assert.equal(overlaid.cases[0].fee, 15000);
   assert.equal(overlaid.hearings.length, 1);
-  assert.equal(overlaid.hearings[0].id, "initial-2026-12-20");
+  assert.equal(overlaid.hearings[0].id, "initial-c-off-2026-12-20");
 });
 
 test("sync: detects conflicts and smart-merges feesPaid and notes without data loss", () => {
@@ -368,45 +412,127 @@ function createMemoryLocalStorage() {
   };
 }
 
-function createMockIdbFactory(options: { failWrite?: boolean } = {}): IDBFactory {
-  const stores = new Map<string, Map<string, unknown>>();
+function createMockIdbFactory(options: { failWrite?: boolean; failOnStore?: string } = {}): IDBFactory {
+  const dbs = new Map<string, Map<string, Map<string, unknown>>>();
+  const dbLocks = new Map<string, Promise<void>>();
   return {
     open(name: string) {
       const req: Record<string, unknown> = { result: null, error: null };
       queueMicrotask(() => {
-        if (!stores.has(name)) stores.set(name, new Map());
-        const map = stores.get(name)!;
+        if (!dbs.has(name)) dbs.set(name, new Map());
+        const storeMap = dbs.get(name)!;
+        const getStore = (sName: string) => {
+          if (!storeMap.has(sName)) storeMap.set(sName, new Map());
+          return storeMap.get(sName)!;
+        };
         const db = {
-          objectStoreNames: { contains: () => true },
-          createObjectStore: () => ({}),
+          objectStoreNames: { contains: (sName: string) => storeMap.has(sName) },
+          createObjectStore: (sName: string) => {
+            getStore(sName);
+            return {};
+          },
           close: () => {},
-          transaction() {
+          transaction(storeNames: string | string[], mode?: IDBTransactionMode) {
+            const names = Array.isArray(storeNames) ? storeNames : [storeNames];
             const tx: Record<string, unknown> = { error: null };
-            const objStore = {
-              get(key: string) {
-                const getReq: Record<string, unknown> = { result: map.get(key) };
-                queueMicrotask(() => {
-                  if (typeof getReq.onsuccess === "function") (getReq.onsuccess as () => void)();
-                  if (typeof tx.oncomplete === "function") (tx.oncomplete as () => void)();
-                });
-                return getReq;
-              },
-              put(val: { scopeKey: string }) {
-                queueMicrotask(() => {
-                  if (options.failWrite) {
-                    const err = new Error("QuotaExceededError");
-                    err.name = "QuotaExceededError";
-                    tx.error = err;
-                    if (typeof tx.onerror === "function") (tx.onerror as () => void)();
-                    return;
-                  }
-                  map.set(val.scopeKey, val);
-                  if (typeof tx.oncomplete === "function") (tx.oncomplete as () => void)();
-                });
-                return {};
-              },
+            let aborted = false;
+            let pendingOps = 0;
+            let settled = false;
+            let releaseLock!: () => void;
+            const prevLock = dbLocks.get(name) ?? Promise.resolve();
+            const myTurn = prevLock;
+            if (mode === "readwrite") {
+              const nextLock = new Promise<void>((resolve) => {
+                releaseLock = resolve;
+              });
+              dbLocks.set(name, nextLock);
+            } else {
+              releaseLock = () => {};
+            }
+            const finishTx = (cbKey: "oncomplete" | "onerror" | "onabort") => {
+              if (settled) return;
+              settled = true;
+              const cb = tx[cbKey];
+              if (typeof cb === "function") (cb as () => void)();
+              releaseLock();
             };
-            tx.objectStore = () => objStore;
+            const scheduleComplete = () => {
+              queueMicrotask(() => {
+                if (!aborted && pendingOps === 0) finishTx("oncomplete");
+              });
+            };
+            tx.abort = () => {
+              aborted = true;
+              tx.error = new Error("Transaction aborted");
+              finishTx("onabort");
+            };
+            const makeObjStore = (sName: string) => {
+              const map = getStore(sName);
+              return {
+                get(key: string) {
+                  pendingOps += 1;
+                  const getReq: Record<string, unknown> = { result: undefined };
+                  void myTurn.then(() => {
+                    queueMicrotask(() => {
+                      getReq.result = map.get(key);
+                      pendingOps -= 1;
+                      if (!aborted && typeof getReq.onsuccess === "function") {
+                        (getReq.onsuccess as () => void)();
+                      }
+                      scheduleComplete();
+                    });
+                  });
+                  return getReq;
+                },
+                getAll() {
+                  pendingOps += 1;
+                  const allReq: Record<string, unknown> = { result: [] };
+                  void myTurn.then(() => {
+                    queueMicrotask(() => {
+                      allReq.result = [...map.values()];
+                      pendingOps -= 1;
+                      if (!aborted && typeof allReq.onsuccess === "function") {
+                        (allReq.onsuccess as () => void)();
+                      }
+                      scheduleComplete();
+                    });
+                  });
+                  return allReq;
+                },
+                put(val: { scopeKey?: string; key?: string }) {
+                  pendingOps += 1;
+                  void myTurn.then(() => {
+                    queueMicrotask(() => {
+                      pendingOps -= 1;
+                      if (options.failWrite || (options.failOnStore && options.failOnStore === sName)) {
+                        aborted = true;
+                        const err = new Error("QuotaExceededError");
+                        err.name = "QuotaExceededError";
+                        tx.error = err;
+                        finishTx("onerror");
+                        return;
+                      }
+                      const k = val.key ?? val.scopeKey ?? "";
+                      map.set(k, val);
+                      scheduleComplete();
+                    });
+                  });
+                  return {};
+                },
+                delete(key: string) {
+                  pendingOps += 1;
+                  void myTurn.then(() => {
+                    queueMicrotask(() => {
+                      pendingOps -= 1;
+                      map.delete(key);
+                      scheduleComplete();
+                    });
+                  });
+                  return {};
+                },
+              };
+            };
+            tx.objectStore = (sName?: string) => makeObjStore(sName || names[0]);
             return tx;
           },
         };
@@ -607,4 +733,639 @@ test("finances: protects newer server finances on restore, handles pending times
   const storeSource = fs.readFileSync(path.resolve(process.cwd(), "src/lib/store.tsx"), "utf8");
   assert.doesNotMatch(storeSource, /loadCloudCache\(/);
   assert.match(storeSource, /latestCasesRef\.current\.find/);
+});
+
+test("step4: hearing ID normalization handles legacy IDs, hyphenated caseIds, malformed IDs, and rollback collisions", () => {
+  assert.equal(isValidCalendarDate("2024-02-29"), true);
+  assert.equal(isValidCalendarDate("2026-02-29"), false);
+  assert.equal(isValidCalendarDate("2026-04-31"), false);
+
+  const hyphenCaseId = "case-bom-2026-0091";
+  const normLegacy = normalizeHearingId(hyphenCaseId, "initial-2026-05-15", "2026-05-15");
+  assert.deepEqual(normLegacy, {
+    ok: true,
+    canonicalId: `initial-${hyphenCaseId}-2026-05-15`,
+    normalizedFromLegacy: true,
+  });
+
+  // Idempotent on already-normalized canonical initial ID and UUIDs
+  assert.deepEqual(
+    normalizeHearingId(hyphenCaseId, makeInitialHearingId(hyphenCaseId, "2026-05-15"), "2026-05-15"),
+    { ok: true, canonicalId: `initial-${hyphenCaseId}-2026-05-15`, normalizedFromLegacy: false }
+  );
+  const uuid = "550e8400-e29b-41d4-a716-446655440000";
+  assert.deepEqual(normalizeHearingId(hyphenCaseId, uuid, "2026-05-15"), {
+    ok: true,
+    canonicalId: uuid,
+    normalizedFromLegacy: false,
+  });
+
+  // Rejects malformed dates and embedded-vs-field date mismatches
+  const badCal = normalizeHearingId(hyphenCaseId, "initial-2026-02-29", "2026-02-29");
+  assert.equal(badCal.ok, false);
+  const mismatch = normalizeHearingId(hyphenCaseId, "initial-2026-05-15", "2026-05-16");
+  assert.equal(mismatch.ok, false);
+
+  // Reverse mapping back to legacy initial-YYYY-MM-DD and UUID preservation
+  assert.deepEqual(toLegacyHearingId(hyphenCaseId, `initial-${hyphenCaseId}-2026-05-15`, "2026-05-15"), {
+    ok: true,
+    legacyId: "initial-2026-05-15",
+  });
+  assert.deepEqual(toLegacyHearingId(hyphenCaseId, uuid, "2026-05-15"), {
+    ok: true,
+    legacyId: uuid,
+  });
+
+  // Per-case set-equality parity
+  const parityOk = verifyPerCaseParity(
+    [{ caseId: "c1", id: "initial-c1-2026-05-01", canonicalHash: "h1" }, { caseId: "c2", id: uuid, canonicalHash: "h2" }],
+    [{ caseId: "c2", id: uuid, canonicalHash: "h2" }, { caseId: "c1", id: "initial-c1-2026-05-01", canonicalHash: "h1" }]
+  );
+  assert.equal(parityOk.ok, true);
+
+  const parityDiff = verifyPerCaseParity(
+    [{ caseId: "c1", id: "h1", canonicalHash: "h1" }, { caseId: "c2", id: "h2", canonicalHash: "h2" }],
+    [{ caseId: "c1", id: "h1", canonicalHash: "h1" }, { caseId: "c1", id: "h2", canonicalHash: "h2" }]
+  );
+  assert.equal(parityDiff.ok, false);
+});
+
+test("step4: canonical SHA-256 matches node:crypto, preserves unknown legacy fields and timestamp nanoseconds", () => {
+  const sample = JSON.stringify({ b: 2, a: "advocate-test" });
+  const nodeSha = crypto.createHash("sha256").update(sample).digest("hex");
+  assert.equal(sha256HexSync(sample), nodeSha);
+
+  const srcData = {
+    caseId: "case-1",
+    date: "2026-06-01",
+    completed: false,
+    legacyBenchCode: "HC-BOM-4",
+    updatedAt: { seconds: 1780000000, nanoseconds: 123456789 },
+  };
+  const destPayload = buildDestinationHearingPayload(srcData, "ws-1");
+  assert.equal(destPayload.ownerId, "ws-1");
+  assert.equal(destPayload.legacyBenchCode, "HC-BOM-4");
+
+  const hashA = computeCanonicalHearingHash(srcData, "ws-1");
+  const hashB = computeCanonicalHearingHash(destPayload, "ws-1");
+  const hashDiffNano = computeCanonicalHearingHash(
+    { ...srcData, updatedAt: { seconds: 1780000000, nanoseconds: 123456790 } },
+    "ws-1"
+  );
+  assert.equal(hashA, hashB);
+  assert.notEqual(hashA, hashDiffNano);
+
+  const cmp = compareFirestoreTimestamps(
+    { seconds: 1780000000, nanoseconds: 100 },
+    { seconds: 1780000000, nanoseconds: 200 }
+  );
+  assert.deepEqual(cmp, { comparable: true, order: -1 });
+});
+
+test("step4: NDJSON journal handles truncated tail, preserves multi-hash observations, and detects all reconciliation anomalies", () => {
+  const ev1 = {
+    eventId: "e1",
+    runId: "r1",
+    type: "SOURCE_OBSERVED" as const,
+    timestampIso: "2026-06-01T10:00:00Z",
+    workspaceId: "ws-1",
+    caseId: "c1",
+    sourcePath: "users/ws-1/cases/c1/hearings/initial-2026-06-01",
+    originalDocId: "initial-2026-06-01",
+    canonicalDocId: "initial-c1-2026-06-01",
+    contentHash: "hash-1",
+    action: "copy" as const,
+  };
+  const ev2 = { ...ev1, eventId: "e2", contentHash: "hash-2" };
+  const rawWithTruncatedTail = formatJournalEventLine(ev1) + formatJournalEventLine(ev2) + '{"eventId":"partial-crash';
+
+  const parsed = parseMigrationJournalNdjson(rawWithTruncatedTail);
+  assert.equal(parsed.truncatedTailWarning, true);
+  assert.equal(parsed.events.length, 2);
+  assert.deepEqual(parsed.observedBySourcePath.get(ev1.sourcePath)?.hashes, ["hash-1", "hash-2"]);
+
+  const parentCases = new Map([
+    ["c1", { caseId: "c1", exists: true, ownerId: "ws-1", deletedAt: null }],
+    ["c-dup", { caseId: "c-dup", exists: true, ownerId: "ws-1", deletedAt: null }],
+    ["c-del", { caseId: "c-del", exists: true, ownerId: "ws-1", deletedAt: "2026-05-01T00:00:00Z" }],
+  ]);
+
+  const tsSame = { seconds: 1780000100, nanoseconds: 500 };
+  const frozenSource = [
+    // 1. Clean legacy initial hearing to copy
+    {
+      workspaceId: "ws-1",
+      caseId: "c1",
+      docId: "initial-2026-06-01",
+      path: "users/ws-1/cases/c1/hearings/initial-2026-06-01",
+      data: { caseId: "c1", date: "2026-06-01", completed: false, updatedAt: tsSame },
+    },
+    // 2. Identical record already in dest (soft-deleted parent case preserved)
+    {
+      workspaceId: "ws-1",
+      caseId: "c-del",
+      docId: "h-del-kept",
+      path: "users/ws-1/cases/c-del/hearings/h-del-kept",
+      data: { caseId: "c-del", date: "2026-04-10", completed: true, updatedAt: tsSame },
+    },
+    // 3. Same timestamp, different content
+    {
+      workspaceId: "ws-1",
+      caseId: "c1",
+      docId: "h-same-ts",
+      path: "users/ws-1/cases/c1/hearings/h-same-ts",
+      data: { caseId: "c1", date: "2026-06-05", completed: false, notes: "Source A", updatedAt: tsSame },
+    },
+    // 4. Duplicate normalized IDs (both legacy initial-2026-07-01 and initial-c-dup-2026-07-01 exist)
+    {
+      workspaceId: "ws-1",
+      caseId: "c-dup",
+      docId: "initial-2026-07-01",
+      path: "users/ws-1/cases/c-dup/hearings/initial-2026-07-01",
+      data: { caseId: "c-dup", date: "2026-07-01", completed: false, updatedAt: tsSame },
+    },
+    {
+      workspaceId: "ws-1",
+      caseId: "c-dup",
+      docId: "initial-c-dup-2026-07-01",
+      path: "users/ws-1/cases/c-dup/hearings/initial-c-dup-2026-07-01",
+      data: { caseId: "c-dup", date: "2026-07-01", completed: false, updatedAt: tsSame },
+    },
+    // 5. Ownership conflict
+    {
+      workspaceId: "ws-1",
+      caseId: "c1",
+      docId: "h-bad-owner",
+      path: "users/ws-1/cases/c1/hearings/h-bad-owner",
+      data: { ownerId: "other-ws", caseId: "c1", date: "2026-06-09", completed: false, updatedAt: tsSame },
+    },
+    // 6. Orphaned hearing
+    {
+      workspaceId: "ws-1",
+      caseId: "c-missing",
+      docId: "h-orphan",
+      path: "users/ws-1/cases/c-missing/hearings/h-orphan",
+      data: { caseId: "c-missing", date: "2026-06-10", completed: false, updatedAt: tsSame },
+    },
+  ];
+
+  const liveDestination = [
+    {
+      workspaceId: "ws-1",
+      caseId: "c-del",
+      docId: "h-del-kept",
+      path: "users/ws-1/hearings/h-del-kept",
+      data: { ownerId: "ws-1", caseId: "c-del", date: "2026-04-10", completed: true, updatedAt: tsSame },
+    },
+    {
+      workspaceId: "ws-1",
+      caseId: "c1",
+      docId: "h-same-ts",
+      path: "users/ws-1/hearings/h-same-ts",
+      data: { ownerId: "ws-1", caseId: "c1", date: "2026-06-05", completed: false, notes: "Dest B", updatedAt: tsSame },
+    },
+    {
+      workspaceId: "ws-1",
+      caseId: "c1",
+      docId: "h-dest-only",
+      path: "users/ws-1/hearings/h-dest-only",
+      data: { ownerId: "ws-1", caseId: "c1", date: "2026-08-01", completed: false, updatedAt: tsSame },
+    },
+  ];
+
+  const report = reconcileFrozenSourceWithDestination({
+    workspaceId: "ws-1",
+    frozenSource,
+    liveDestination,
+    parentCases,
+    priorObserved: new Map([
+      ["users/ws-1/cases/c1/hearings/deleted-mid-scan", { hashes: ["h-old"], latestEvent: ev1 }],
+    ]),
+  });
+
+  assert.equal(report.toCopy.length, 1);
+  assert.equal(report.toCopy[0].canonicalDocId, "initial-c1-2026-06-01");
+  assert.equal(report.skippedIdentical.length, 1);
+  assert.equal(report.skippedIdentical[0].canonicalDocId, "h-del-kept");
+  assert.deepEqual(report.deletedDuringInitialCopy, ["users/ws-1/cases/c1/hearings/deleted-mid-scan"]);
+
+  const codes = new Set(report.anomalies.map((a) => a.code));
+  assert.equal(codes.has("SAME_TIMESTAMP_CONTENT_MISMATCH"), true);
+  assert.equal(codes.has("DUPLICATE_NORMALIZED_ID"), true);
+  assert.equal(codes.has("OWNERSHIP_CONFLICT"), true);
+  assert.equal(codes.has("ORPHANED_HEARING"), true);
+  assert.equal(codes.has("DEST_ONLY"), true);
+  assert.equal(report.safeToCutover, false);
+  assert.equal(report.parity.ok, false);
+});
+
+test("step4: rollback detects collisions, propagates post-cutover deletions, and migration state enforces 10-minute freeze lock", () => {
+  const ts = { seconds: 1780000200, nanoseconds: 0 };
+  const rollbackPlan = planReverseReconciliation({
+    workspaceId: "ws-1",
+    liveDestination: [
+      {
+        workspaceId: "ws-1",
+        caseId: "c1",
+        docId: "initial-c1-2026-06-01",
+        path: "users/ws-1/hearings/initial-c1-2026-06-01",
+        data: { ownerId: "ws-1", caseId: "c1", date: "2026-06-01", completed: true, updatedAt: ts },
+      },
+    ],
+    currentOldSource: [
+      {
+        workspaceId: "ws-1",
+        caseId: "c1",
+        docId: "initial-2026-06-01",
+        path: "users/ws-1/cases/c1/hearings/initial-2026-06-01",
+        data: { caseId: "c1", date: "2026-06-01", completed: false, updatedAt: { seconds: 1780000100, nanoseconds: 0 } },
+      },
+      // Deleted post-cutover in destination -> must be deleted on rollback
+      {
+        workspaceId: "ws-1",
+        caseId: "c1",
+        docId: "h-deleted-after-cutover",
+        path: "users/ws-1/cases/c1/hearings/h-deleted-after-cutover",
+        data: { caseId: "c1", date: "2026-06-02", completed: false, updatedAt: ts },
+      },
+    ],
+    cutoverManifestKeys: new Set(["c1::initial-c1-2026-06-01", "c1::h-deleted-after-cutover"]),
+  });
+
+  assert.equal(rollbackPlan.safeToExecute, true);
+  assert.equal(rollbackPlan.sourceWrites.length, 1);
+  assert.equal(rollbackPlan.sourceWrites[0].legacyDocId, "initial-2026-06-01");
+  assert.equal(rollbackPlan.sourceDeletes.length, 1);
+  assert.equal(rollbackPlan.sourceDeletes[0].legacyDocId, "h-deleted-after-cutover");
+
+  // Collision scenario: slot occupied by unrelated ID/date
+  const collisionPlan = planReverseReconciliation({
+    workspaceId: "ws-1",
+    liveDestination: [
+      {
+        workspaceId: "ws-1",
+        caseId: "c1",
+        docId: "initial-c1-2026-06-01",
+        path: "users/ws-1/hearings/initial-c1-2026-06-01",
+        data: { ownerId: "ws-1", caseId: "c1", date: "2026-06-01", completed: false, updatedAt: ts },
+      },
+    ],
+    currentOldSource: [
+      {
+        workspaceId: "ws-1",
+        caseId: "c1",
+        docId: "initial-2026-06-01",
+        path: "users/ws-1/cases/c1/hearings/initial-2026-06-01",
+        data: { caseId: "c1", date: "2099-01-01", completed: false, updatedAt: ts },
+      },
+    ],
+    cutoverManifestKeys: new Set(),
+  });
+  assert.equal(collisionPlan.safeToExecute, false);
+  assert.equal(collisionPlan.anomalies[0].code, "ROLLBACK_ID_COLLISION");
+
+  // Freeze state machine + 10-minute rule propagation window + error lock
+  const t0 = 1_780_000_000_000;
+  let st = createInitialMigrationState("2026-06-01T00:00:00Z");
+  st = transitionMigrationState(st, "SOURCE_COPY", t0, "2026-06-01T00:01:00Z");
+  st = transitionMigrationState(st, "SOURCE_FREEZE", t0 + 1000, "2026-06-01T00:02:00Z");
+
+  // Before 10 minutes: must fail
+  assert.equal(isFreezePropagationProven(st, t0 + 1000 + 60_000).proven, false);
+  assert.throws(() => transitionMigrationState(st, "DELTA_RECONCILIATION", t0 + 1000 + 60_000, "2026-06-01T00:03:00Z"));
+
+  // After 10 minutes + verified probe with 0 writes: passes
+  const afterWindow = t0 + 1000 + RULE_PROPAGATION_WINDOW_MS + 5000;
+  st = { ...st, lastVerifiedFreezeProbeAtMs: afterWindow, observedSourceWritesDuringProbe: 0 };
+  assert.equal(isFreezePropagationProven(st, afterWindow).proven, true);
+
+  // Error locks state permanently until explicit manual clearance and preserves outbox
+  const locked = markMigrationFailure(st, "Simulated batch checksum mismatch", "2026-06-01T00:15:00Z");
+  const gate = evaluateClientWriteGate(locked, 4, 3);
+  assert.equal(gate.allowed, false);
+  assert.equal(gate.preserveOutbox, true);
+});
+
+test("step4: IndexedDB durable queues persist pendingRecalc and restorePendingCompletions and abort restore on failure", async () => {
+  const prevStorage = (globalThis as Record<string, unknown>).localStorage;
+  const mockIdb = createMockIdbFactory();
+  delete (globalThis as Record<string, unknown>).localStorage;
+
+  try {
+    await savePendingRecalcAsync("uid-test-step4", ["c1", "c2", "c1"], mockIdb);
+    const loadedRecalc = await loadPendingRecalcAsync("uid-test-step4", mockIdb);
+    assert.deepEqual(loadedRecalc, ["c1", "c2"]);
+
+    const compKey = makePendingCompletionKey("sha256-abc", "ws-1", "c1", "h-1");
+    await savePendingCompletionsAsync(
+      [
+        {
+          key: compKey,
+          backupChecksum: "sha256-abc",
+          workspaceId: "ws-1",
+          caseId: "c1",
+          canonicalHearingId: "h-1",
+          mutationId: "mut-comp-1",
+          actorUid: "ws-1",
+          expectedDate: "2026-06-01",
+          result: "Adjourned",
+          backupUpdatedAtIso: "2026-06-01T00:00:00Z",
+          createdAtIso: "2026-06-01T00:00:00Z",
+        },
+      ],
+      mockIdb
+    );
+    const loadedComps = await loadPendingCompletionsAsync("ws-1", mockIdb);
+    assert.equal(loadedComps.length, 1);
+    assert.equal(loadedComps[0].key, compKey);
+
+    await removePendingCompletionAsync(compKey, mockIdb);
+    const afterRemove = await loadPendingCompletionsAsync("ws-1", mockIdb);
+    assert.equal(afterRemove.length, 0);
+
+    // Durable persistence failure when both IDB and localStorage fail must throw so restore aborts BEFORE DB writes
+    const failingIdb = createMockIdbFactory({ failWrite: true });
+    await assert.rejects(() =>
+      savePendingCompletionsAsync(
+        [
+          {
+            key: compKey,
+            backupChecksum: "sha256-abc",
+            workspaceId: "ws-1",
+            caseId: "c1",
+            canonicalHearingId: "h-1",
+            mutationId: "mut-comp-1",
+            actorUid: "ws-1",
+            expectedDate: "2026-06-01",
+            backupUpdatedAtIso: "2026-06-01T00:00:00Z",
+            createdAtIso: "2026-06-01T00:00:00Z",
+          },
+        ],
+        failingIdb
+      )
+    );
+  } finally {
+    (globalThis as Record<string, unknown>).localStorage = prevStorage;
+  }
+
+  // Offline overlay normalizes legacy initial-YYYY-MM-DD mutations and recomputes nextHearingDate without queueing stale updateCase
+  const baseCase = makeCase({ id: "c-outbox", nextHearingDate: "2026-06-15" });
+  const queuedAdd = applyOutboxOverlay([baseCase], [], [
+    {
+      mutationId: "mut-legacy-1",
+      kind: "addHearing",
+      targetId: "initial-2026-06-10",
+      caseId: "c-outbox",
+      payload: makeHearing({ id: "initial-2026-06-10", caseId: "c-outbox", date: "2026-06-10", completed: false }),
+      createdAtIso: "2026-06-01T00:00:00Z",
+    },
+  ]);
+  assert.equal(queuedAdd.hearings[0].id, "initial-c-outbox-2026-06-10");
+  assert.equal(queuedAdd.cases[0].nextHearingDate, "2026-06-10");
+});
+
+test("step4: firestore.rules and store.tsx satisfy workspace-scoped hearings, receipt receipts, batch-8/10 budget, and no collectionGroup rules", () => {
+  const rulesSource = fs.readFileSync(path.resolve(process.cwd(), "firestore.rules"), "utf8");
+  const storeSource = fs.readFileSync(path.resolve(process.cwd(), "src/lib/store.tsx"), "utf8");
+
+  // Physical path rules + single-get active junior helper + no collectionGroup rules
+  assert.doesNotMatch(rulesSource, /match \/\{path=\*\*\/hearings/);
+  assert.match(rulesSource, /match \/hearings\/\{hearingId\}/);
+  assert.match(rulesSource, /match \/hearingMutationReceipts\/\{mutationId\}/);
+  assert.match(rulesSource, /let member = get\(/);
+  assert.match(rulesSource, /function validCalendarDate\(d\)/);
+  assert.match(rulesSource, /function validActiveParentCase\(workspaceId, caseId\)/);
+  assert.match(rulesSource, /getAfter\(\/databases\/\$\(database\)\/documents\/users\/\$\(workspaceId\)\/cases\/\$\(caseId\)\)\.data/);
+  assert.match(rulesSource, /request\.resource\.data\.ownerId == workspaceId/);
+  assert.match(rulesSource, /resource\.data\.ownerId == workspaceId/);
+
+  // Store uses workspaceHearingsCol, hearingReceiptDoc transactions, pendingRecalc decoupling, and batch size 8
+  assert.doesNotMatch(storeSource, /function hearingsCol\(|const hearingsCol =|const hearingDoc =/);
+  assert.match(storeSource, /workspaceHearingsCol/);
+  assert.match(storeSource, /hearingReceiptDoc/);
+  assert.match(storeSource, /enqueuePendingRecalc/);
+  assert.match(storeSource, /savePendingCompletionsAsync/);
+  assert.match(storeSource, /HEARING_BATCH_SIZE = 8/);
+});
+
+test("step4.1: mutation receipt rules enforce docId/field match, anti-fabrication atomic binding, delete persistence, and retention", () => {
+  const rulesSource = fs.readFileSync(path.resolve(process.cwd(), "firestore.rules"), "utf8");
+  const emulatorTestSource = fs.readFileSync(path.resolve(process.cwd(), "scripts/emulator-rules.test.mjs"), "utf8");
+
+  // Receipt create requires ownerId, docId == mutationId, actorUid == auth.uid, createdAt == request.time, and atomic kind bindings
+  assert.match(rulesSource, /request\.resource\.data\.mutationId == mutationId/);
+  assert.match(rulesSource, /validAddHearingReceipt\(workspaceId, request\.resource\.data\)/);
+  assert.match(rulesSource, /validUpdateHearingReceipt\(workspaceId, request\.resource\.data\)/);
+  assert.match(rulesSource, /validRestoreCompleteReceipt\(workspaceId, request\.resource\.data\)/);
+  assert.match(rulesSource, /validDeleteHearingReceipt\(workspaceId, request\.resource\.data\)/);
+  assert.match(rulesSource, /!existsAfter\(\/databases\/\$\(database\)\/documents\/users\/\$\(workspaceId\)\/hearings\/\$\(reqData\.hearingId\)\)/);
+  assert.match(rulesSource, /allow update, delete: if false;/);
+
+  // Emulator suite asserts mismatch denial, anti-fabrication, atomic add/update/delete, junior restoreComplete denial, and delete receipt readability
+  assert.match(emulatorTestSource, /mut-fake/);
+  assert.match(emulatorTestSource, /mut-different-field/);
+  assert.match(emulatorTestSource, /mut-tx-s-add/);
+  assert.match(emulatorTestSource, /mut-tx-s-upd/);
+  assert.match(emulatorTestSource, /mut-tx-s-del/);
+  assert.match(emulatorTestSource, /mut-tx-j-res/);
+
+  // Two sequential mutations carry distinct mutationIds and older retries are preserved independently without overwriting newer state
+  const h1 = makeHearing({ id: "h-seq", caseId: "c1", date: "2026-06-10", updatedAt: "2026-06-01T10:00:00.000Z" });
+  const h1Updated = { ...h1, notes: "Second sequential edit", updatedAt: "2026-06-01T10:05:00.000Z" };
+  assert.equal(hasConflictingHearingChanges(h1Updated, { notes: "Old first edit" }, false, "2026-06-01T10:00:00.000Z"), true);
+
+  // Receipt retention policy: preserve indefinitely unless explicit bounded-replay policy approved AND zero offline/pending work
+  assert.equal(RECEIPT_RETENTION_POLICY, "preserve_indefinitely_until_safe_cleanup");
+  const nowMs = Date.parse("2026-08-01T00:00:00Z");
+  const recentMs = nowMs - MAX_AUTO_REPLAY_AGE_MS + 60_000;
+  const expiredMs = nowMs - MAX_AUTO_REPLAY_AGE_MS - 60_000;
+  assert.equal(isReceiptEligibleForTrustedCleanup(new Date(recentMs).toISOString(), nowMs, false, true), false);
+  assert.equal(isReceiptEligibleForTrustedCleanup(new Date(expiredMs).toISOString(), nowMs, false, false), false);
+  assert.equal(isReceiptEligibleForTrustedCleanup(new Date(expiredMs).toISOString(), nowMs, true, true), false);
+  assert.equal(
+    isReceiptEligibleForTrustedCleanup({ seconds: Math.floor(expiredMs / 1000), nanoseconds: 0 }, nowMs, false, true),
+    true
+  );
+  assert.equal(isOutboxMutationExpiredForAutoReplay(new Date(recentMs).toISOString(), nowMs), false);
+  assert.equal(isOutboxMutationExpiredForAutoReplay(new Date(expiredMs).toISOString(), nowMs), true);
+});
+
+test("step4.1: completed-hearing restore recovery uses value-based Timestamp comparison and rejects independent edits/reopenings/other restores", async () => {
+  // Two separate JS objects with identical Firestore Timestamp values
+  const tsObj1 = {
+    seconds: 1780000000,
+    nanoseconds: 987654321,
+    isEqual(other: { seconds: number; nanoseconds: number }) {
+      return this.seconds === other.seconds && this.nanoseconds === other.nanoseconds;
+    },
+  };
+  const tsObj2 = {
+    seconds: 1780000000,
+    nanoseconds: 987654321,
+    isEqual(other: { seconds: number; nanoseconds: number }) {
+      return this.seconds === other.seconds && this.nanoseconds === other.nanoseconds;
+    },
+  };
+  assert.notEqual(tsObj1, tsObj2);
+  assert.equal(areFirestoreTimestampsEqual(tsObj1, tsObj2), true);
+  assert.equal(areFirestoreTimestampsEqual(tsObj1, { seconds: 1780000000, nanoseconds: 987654322 }), false);
+
+  const pendingRec = {
+    key: "chk1::ws-1::c1::h-1",
+    backupChecksum: "chk1",
+    workspaceId: "ws-1",
+    caseId: "c1",
+    canonicalHearingId: "h-1",
+    mutationId: "restore_cmp_chk1_h-1",
+    actorUid: "ws-1",
+    expectedDate: "2026-06-15",
+    expectedNotes: "Restored note",
+    result: "Disposed",
+    backupUpdatedAtIso: "2026-06-01T00:00:00Z",
+    createdAtIso: "2026-06-15T10:00:00Z",
+  };
+
+  // 1. Crash after initial creation (completed: false, equal Timestamps across separate JS instances, no receipt yet) -> SAFE
+  const untouchedRaw = {
+    ownerId: "ws-1",
+    caseId: "c1",
+    date: "2026-06-15",
+    notes: "Restored note",
+    completed: false,
+    createdByUid: "ws-1",
+    updatedByUid: "ws-1",
+    createdAt: tsObj1,
+    updatedAt: tsObj2,
+  };
+  assert.deepEqual(canSafelyCompleteRestoredHearing(untouchedRaw, pendingRec, false), { safe: true });
+
+  // 2. Crash after completion update BEFORE pending-record removal (receipt already exists) -> blocked & retired safely
+  const alreadyReceipted = canSafelyCompleteRestoredHearing({ ...untouchedRaw, completed: true }, pendingRec, true);
+  assert.equal(alreadyReceipted.safe, false);
+  if (!alreadyReceipted.safe) assert.equal(alreadyReceipted.retirePendingRecord, true);
+
+  // 3. Independent user edit or reopening (updatedAt advances past createdAt) -> blocked & retired safely
+  const editedAfter = canSafelyCompleteRestoredHearing(
+    { ...untouchedRaw, updatedAt: { seconds: 1780000005, nanoseconds: 0 } },
+    pendingRec,
+    false
+  );
+  assert.equal(editedAfter.safe, false);
+  if (!editedAfter.safe) assert.equal(editedAfter.retirePendingRecord, true);
+
+  // 4. Reopened hearing where receipt exists OR user changed notes/actor -> blocked
+  const differentRestoreActor = canSafelyCompleteRestoredHearing(
+    { ...untouchedRaw, notes: "Modified independently" },
+    pendingRec,
+    false
+  );
+  assert.equal(differentRestoreActor.safe, false);
+
+  // 5. Saving a newer backup's pending completion record does NOT silently abandon an older incomplete restore
+  const mockIdb = createMockIdbFactory();
+  await savePendingCompletionsAsync([pendingRec], mockIdb);
+  const newerRec = {
+    ...pendingRec,
+    key: "chk2::ws-1::c1::h-1",
+    backupChecksum: "chk2",
+    mutationId: "restore_cmp_chk2_h-1",
+  };
+  await savePendingCompletionsAsync([newerRec], mockIdb);
+  const loaded = await loadPendingCompletionsAsync("ws-1", mockIdb);
+  assert.equal(loaded.length, 2);
+  assert.deepEqual(loaded.map((r) => r.backupChecksum).sort(), ["chk1", "chk2"]);
+});
+
+test("step4.1: pendingRecalc enforces persist -> verify -> remove outbox -> retry recalc -> verify removal ordering", async () => {
+  const prevStorage = (globalThis as Record<string, unknown>).localStorage;
+  delete (globalThis as Record<string, unknown>).localStorage;
+
+  try {
+    const mockIdb = createMockIdbFactory();
+    const failingIdb = createMockIdbFactory({ failWrite: true });
+
+    // Step 1 & 2: Enqueue & verify succeeds in IndexedDB
+    const enqueued = await enqueueAndVerifyPendingRecalcAsync("scope-order", "case-1", mockIdb);
+    assert.deepEqual(enqueued, ["case-1"]);
+
+    // Atomic IDB commit of outbox removal + pendingRecalc enqueue succeeds cleanly
+    const afterAtomic = await commitOutboxRemovalAndEnqueueRecalcAsync("scope-order", "case-2", [], mockIdb);
+    assert.deepEqual(afterAtomic, ["case-1", "case-2"]);
+    assert.deepEqual(await loadPendingRecalcAsync("scope-order", mockIdb), ["case-1", "case-2"]);
+
+    // Persistence failure throws explicitly instead of silently discarding mutation or pending task
+    await assert.rejects(() => enqueueAndVerifyPendingRecalcAsync("scope-order", "case-fail", failingIdb));
+    await assert.rejects(() => commitOutboxRemovalAndEnqueueRecalcAsync("scope-order", "case-fail", [], failingIdb));
+
+    // Step 5: Successful server verification removes ONLY the verified caseId, keeping other queued cases intact
+    const remainingAfterCase1 = await removeAndVerifyPendingRecalcAsync("scope-order", "case-1", mockIdb);
+    assert.deepEqual(remainingAfterCase1, ["case-2"]);
+  } finally {
+    (globalThis as Record<string, unknown>).localStorage = prevStorage;
+  }
+});
+
+test("step4.2: IndexedDB outbox is authoritative, migrates and deduplicates legacy localStorage, and multi-tab pendingRecalc preserves concurrent cases", async () => {
+  const prevStorage = (globalThis as Record<string, unknown>).localStorage;
+  const memStorage = createMemoryLocalStorage();
+  (globalThis as Record<string, unknown>).localStorage = memStorage;
+
+  try {
+    const scope = "u-outbox:ws-outbox";
+    const legacyKey = `${LEGACY_OUTBOX_PREFIX}:${scope}`;
+    const m1: OutboxMutation = {
+      mutationId: "mut-legacy-1",
+      kind: "addHearing",
+      targetId: "h-1",
+      caseId: "c1",
+      payload: makeHearing({ id: "h-1", caseId: "c1" }),
+      createdAtIso: "2026-07-01T10:00:00Z",
+    };
+    const m2: OutboxMutation = {
+      mutationId: "mut-idb-2",
+      kind: "deleteHearing",
+      targetId: "h-2",
+      caseId: "c1",
+      baseUpdatedAtIso: "2026-07-01T09:00:00Z",
+      createdAtIso: "2026-07-01T10:05:00Z",
+    };
+
+    // Seed legacy localStorage BEFORE IndexedDB failure test: failing IDB must NOT discard or clear legacy entries
+    memStorage.setItem(legacyKey, JSON.stringify([m1]));
+    const failingIdb = createMockIdbFactory({ failWrite: true });
+    const loadedOnIdbFail = await loadOutboxAsync<OutboxMutation>(scope, failingIdb);
+    assert.equal(loadedOnIdbFail.length, 1);
+    assert.equal(loadedOnIdbFail[0].mutationId, "mut-legacy-1");
+    assert.ok(memStorage.getItem(legacyKey), "Legacy localStorage outbox must stay intact when IDB fails");
+
+    // Pre-populate IndexedDB with m1 (duplicate) + m2 (new); loadOutboxAsync must deduplicate & clear verified legacy key
+    const workingIdb = createMockIdbFactory();
+    await saveOutboxAsync(scope, [m1, m2], workingIdb);
+    memStorage.setItem(legacyKey, JSON.stringify([m1])); // re-seed legacy duplicate to test migration deduplication
+
+    const migrated = await loadOutboxAsync<OutboxMutation>(scope, workingIdb);
+    assert.deepEqual(migrated.map((m) => m.mutationId), ["mut-legacy-1", "mut-idb-2"]);
+    assert.equal(memStorage.getItem(legacyKey), null, "Legacy localStorage cleared only after verified IDB write");
+
+    // Reload when localStorage is unavailable -> loads cleanly from IndexedDB alone
+    const reloaded = await loadOutboxAsync<OutboxMutation>(scope, workingIdb);
+    assert.deepEqual(reloaded.map((m) => m.mutationId), ["mut-legacy-1", "mut-idb-2"]);
+
+    // Fallback to localStorage when IndexedDB is null/unavailable
+    const savedFallback = await saveOutboxAsync(scope, [m1], null);
+    assert.equal(savedFallback, true);
+    const loadedFallback = await loadOutboxAsync<OutboxMutation>(scope, null);
+    assert.deepEqual(loadedFallback.map((m) => m.mutationId), ["mut-legacy-1"]);
+
+    // Multi-tab concurrent pendingRecalc updates preserve both cases across serialized IDB transactions
+    const tabIdb = createMockIdbFactory();
+    await Promise.all([
+      enqueueAndVerifyPendingRecalcAsync("multi-tab-scope", "case-tab-1", tabIdb),
+      enqueueAndVerifyPendingRecalcAsync("multi-tab-scope", "case-tab-2", tabIdb),
+    ]);
+    const bothTabs = await loadPendingRecalcAsync("multi-tab-scope", tabIdb);
+    assert.deepEqual([...bothTabs].sort(), ["case-tab-1", "case-tab-2"]);
+  } finally {
+    (globalThis as Record<string, unknown>).localStorage = prevStorage;
+  }
 });

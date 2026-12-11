@@ -1,12 +1,37 @@
 import type { Case, CaseFinanceRecord, Hearing } from "./types";
-import type { CloudSnapshotCache } from "./cloud-cache";
+import type { CloudSnapshotCache, PendingCompletionRecord } from "./cloud-cache";
+import { makeInitialHearingId } from "./hearing-id";
 export {
+  commitOutboxRemovalAndEnqueueRecalcAsync,
+  enqueueAndVerifyPendingRecalcAsync,
   loadCloudCacheAsync,
+  loadOutboxAsync,
+  loadPendingCompletionsAsync,
+  loadPendingRecalcAsync,
+  makePendingCompletionKey,
+  removeAndVerifyPendingRecalcAsync,
+  removePendingCompletionAsync,
   saveCloudCacheAsync,
+  saveOutboxAsync,
+  savePendingCompletionsAsync,
+  savePendingRecalcAsync,
   type CloudCacheLoadResult,
   type CloudCacheSaveResult,
   type CloudSnapshotCache,
+  type PendingCompletionRecord,
 } from "./cloud-cache";
+
+/**
+ * Normalize legacy `initial-YYYY-MM-DD` outbox target IDs into case-scoped `initial-${caseId}-YYYY-MM-DD`
+ * without requiring the hearing date field to be present on delete/patch mutations.
+ */
+export function normalizeOutboxHearingTargetId(caseId: string, rawTargetId: string): string {
+  const m = /^initial-(\d{4}-\d{2}-\d{2})$/.exec(rawTargetId.trim());
+  if (m && caseId.trim()) {
+    return makeInitialHearingId(caseId.trim(), m[1]);
+  }
+  return rawTargetId;
+}
 
 export type SyncStatusKind =
   | "online"
@@ -470,14 +495,18 @@ export function applyOutboxOverlay(
   const caseMap = new Map(baseCases.map((c) => [c.id, { ...c }]));
   const hearingMap = new Map(baseHearings.map((h) => [h.id, { ...h }]));
 
+  const affectedHearingCases = new Set<string>();
+  const explicitNextDateCases = new Set<string>();
+
   for (const m of outbox) {
     if (m.kind === "addCase") {
       caseMap.set(m.payload.id, { ...m.payload });
       if (m.hasInitialHearing && m.payload.nextHearingDate) {
-        const hId = `initial-${m.payload.nextHearingDate}`;
+        const hId = makeInitialHearingId(m.payload.id, m.payload.nextHearingDate);
         if (!hearingMap.has(hId)) {
           hearingMap.set(hId, {
             id: hId,
+            ownerId: m.payload.ownerId,
             caseId: m.payload.id,
             date: m.payload.nextHearingDate,
             completed: false,
@@ -488,6 +517,9 @@ export function applyOutboxOverlay(
       }
     } else if (m.kind === "updateCase") {
       const existing = caseMap.get(m.targetId);
+      if ("nextHearingDate" in m.patch) {
+        explicitNextDateCases.add(m.targetId);
+      }
       if (existing) {
         caseMap.set(m.targetId, {
           ...existing,
@@ -501,15 +533,32 @@ export function applyOutboxOverlay(
         caseMap.set(m.targetId, { ...existing, deletedAt: m.deletedAtIso, updatedAt: m.deletedAtIso });
       }
     } else if (m.kind === "addHearing") {
-      hearingMap.set(m.payload.id, { ...m.payload });
+      const targetId = normalizeOutboxHearingTargetId(m.caseId, m.targetId);
+      hearingMap.set(targetId, { ...m.payload, id: targetId });
+      affectedHearingCases.add(m.caseId);
     } else if (m.kind === "updateHearing") {
-      const existing = hearingMap.get(m.targetId);
+      const targetId = normalizeOutboxHearingTargetId(m.caseId, m.targetId);
+      const existing = hearingMap.get(targetId);
       if (existing) {
-        hearingMap.set(m.targetId, { ...existing, ...m.patch, updatedAt: m.createdAtIso });
+        hearingMap.set(targetId, { ...existing, ...m.patch, id: targetId, updatedAt: m.createdAtIso });
       }
+      affectedHearingCases.add(m.caseId);
     } else if (m.kind === "deleteHearing") {
-      hearingMap.delete(m.targetId);
+      const targetId = normalizeOutboxHearingTargetId(m.caseId, m.targetId);
+      hearingMap.delete(targetId);
+      affectedHearingCases.add(m.caseId);
     }
+  }
+
+  for (const caseId of affectedHearingCases) {
+    if (explicitNextDateCases.has(caseId)) continue;
+    const c = caseMap.get(caseId);
+    if (!c || c.deletedAt) continue;
+    const nextDate =
+      [...hearingMap.values()]
+        .filter((h) => h.caseId === caseId && !h.completed)
+        .sort((a, b) => a.date.localeCompare(b.date))[0]?.date ?? null;
+    caseMap.set(caseId, { ...c, nextHearingDate: nextDate });
   }
 
   return {
@@ -556,6 +605,154 @@ export function saveConflicts(uid: string, list: SyncConflict[]): void {
   } catch {
     // Ignore quota errors
   }
+}
+
+export const RECEIPT_RETENTION_POLICY = "preserve_indefinitely_until_safe_cleanup" as const;
+export const MAX_AUTO_REPLAY_AGE_DAYS = 90;
+export const MAX_AUTO_REPLAY_AGE_MS = MAX_AUTO_REPLAY_AGE_DAYS * 24 * 60 * 60 * 1000;
+
+/**
+ * Determine whether an offline outbox mutation has exceeded the maximum automatic replay
+ * age and must be held for manual recovery review instead of silent automatic replay.
+ */
+export function isOutboxMutationExpiredForAutoReplay(createdAtIso: string, nowMs: number): boolean {
+  const createdMs = Date.parse(createdAtIso);
+  if (!Number.isFinite(createdMs)) return false;
+  return nowMs - createdMs > MAX_AUTO_REPLAY_AGE_MS;
+}
+
+function extractTimestampParts(value: unknown): { seconds: number; nanoseconds: number } | null {
+  if (!value || typeof value !== "object") return null;
+  const obj = value as Record<string, unknown>;
+  if (
+    typeof obj.seconds === "number" &&
+    typeof obj.nanoseconds === "number" &&
+    Number.isInteger(obj.seconds) &&
+    Number.isInteger(obj.nanoseconds)
+  ) {
+    return { seconds: obj.seconds, nanoseconds: obj.nanoseconds };
+  }
+  if (
+    typeof obj._seconds === "number" &&
+    typeof obj._nanoseconds === "number" &&
+    Number.isInteger(obj._seconds) &&
+    Number.isInteger(obj._nanoseconds)
+  ) {
+    return { seconds: obj._seconds, nanoseconds: obj._nanoseconds };
+  }
+  return null;
+}
+
+/**
+ * Value-based Firestore Timestamp equality (uses Timestamp.isEqual() when present,
+ * otherwise exact integer seconds + nanoseconds — NEVER JS `===` object identity).
+ */
+export function areFirestoreTimestampsEqual(a: unknown, b: unknown): boolean {
+  if (!a || !b) return false;
+  if (typeof (a as { isEqual?: unknown }).isEqual === "function") {
+    try {
+      return Boolean((a as { isEqual: (other: unknown) => boolean }).isEqual(b));
+    } catch {
+      return false;
+    }
+  }
+  const aParts = extractTimestampParts(a);
+  const bParts = extractTimestampParts(b);
+  if (aParts && bParts) {
+    return aParts.seconds === bParts.seconds && aParts.nanoseconds === bParts.nanoseconds;
+  }
+  if (typeof a === "string" && typeof b === "string" && a.length > 0) {
+    return a === b;
+  }
+  return false;
+}
+
+/**
+ * Determine whether an interrupted completed-hearing restore operation can safely apply
+ * its completion update without overwriting independent user edits, reopenings, or
+ * a different restore operation.
+ */
+export function canSafelyCompleteRestoredHearing(
+  rawDocData: Record<string, unknown> | null,
+  pendingRecord: PendingCompletionRecord,
+  receiptExists: boolean
+): { safe: true } | { safe: false; reason: string; retirePendingRecord: boolean } {
+  if (receiptExists) {
+    return {
+      safe: false,
+      reason: "Restore completion receipt already committed.",
+      retirePendingRecord: true,
+    };
+  }
+  if (!rawDocData) {
+    return {
+      safe: false,
+      reason: "Restored hearing document no longer exists on server.",
+      retirePendingRecord: true,
+    };
+  }
+  if (rawDocData.completed !== false) {
+    return {
+      safe: false,
+      reason: "Hearing is already completed or modified.",
+      retirePendingRecord: true,
+    };
+  }
+  if (
+    rawDocData.caseId !== pendingRecord.caseId ||
+    rawDocData.date !== pendingRecord.expectedDate ||
+    (rawDocData.notes ?? undefined) !== (pendingRecord.expectedNotes ?? undefined)
+  ) {
+    return {
+      safe: false,
+      reason: "Hearing fields differ from expected restore baseline (independent edit or different restore).",
+      retirePendingRecord: true,
+    };
+  }
+  if (
+    typeof rawDocData.createdByUid === "string" &&
+    (rawDocData.createdByUid !== pendingRecord.actorUid ||
+      (typeof rawDocData.updatedByUid === "string" && rawDocData.updatedByUid !== pendingRecord.actorUid))
+  ) {
+    return {
+      safe: false,
+      reason: "Hearing was created or modified by another actor.",
+      retirePendingRecord: true,
+    };
+  }
+  if (!areFirestoreTimestampsEqual(rawDocData.createdAt, rawDocData.updatedAt)) {
+    return {
+      safe: false,
+      reason: "Server updatedAt differs from createdAt (hearing edited or reopened after restore create).",
+      retirePendingRecord: true,
+    };
+  }
+  return { safe: true };
+}
+
+/**
+ * Trusted cleanup predicate for mutation receipts.
+ * Because the server cannot observe offline devices' pending outbox queues, receipts
+ * must NEVER be auto-deleted unless an explicit bounded-replay policy is active
+ * AND no pending/offline/restore work remains anywhere in the workspace.
+ */
+export function isReceiptEligibleForTrustedCleanup(
+  createdAtValue: unknown,
+  nowMs: number,
+  hasPendingOutboxOrRestoreWork: boolean,
+  explicitSafeCleanupApproved = false
+): boolean {
+  if (!explicitSafeCleanupApproved || hasPendingOutboxOrRestoreWork) return false;
+  const tsParts = extractTimestampParts(createdAtValue);
+  let createdMs: number | null = null;
+  if (tsParts) {
+    createdMs = tsParts.seconds * 1000 + Math.floor(tsParts.nanoseconds / 1_000_000);
+  } else if (typeof createdAtValue === "string") {
+    const parsed = Date.parse(createdAtValue);
+    if (Number.isFinite(parsed)) createdMs = parsed;
+  }
+  if (createdMs === null) return false;
+  return nowMs - createdMs >= MAX_AUTO_REPLAY_AGE_MS;
 }
 
 export function loadCloudCache(uid: string): CloudSnapshotCache {

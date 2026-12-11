@@ -20,9 +20,42 @@ export interface CloudCacheSaveResult {
 }
 
 export const CLOUD_CACHE_PREFIX = "advdiary-cloud-cache-v1";
+export const LEGACY_OUTBOX_PREFIX = "advdiary-outbox-v1";
+const PENDING_RECALC_PREFIX = "advdiary-pending-recalc-v1";
+const RESTORE_PENDING_COMPLETIONS_KEY = "advdiary-restore-pending-completions-v1";
 const DB_NAME = "advdiary-cloud-cache-db";
-const DB_VERSION = 1;
+const DB_VERSION = 3;
 const STORE_NAME = "snapshots";
+const RECALC_STORE = "pendingRecalc";
+const OUTBOX_STORE = "outbox";
+const RESTORE_COMPLETIONS_STORE = "restorePendingCompletions";
+
+export interface PendingCompletionRecord {
+  key: string;
+  backupChecksum: string;
+  workspaceId: string;
+  caseId: string;
+  canonicalHearingId: string;
+  mutationId: string;
+  actorUid: string;
+  expectedDate: string;
+  expectedNotes?: string;
+  result?: string;
+  backupUpdatedAtIso: string;
+  createdAtIso: string;
+}
+
+interface OutboxStoreRecord {
+  scopeKey: string;
+  queue: unknown[];
+  updatedAtIso: string;
+}
+
+interface PendingRecalcRecord {
+  scopeKey: string;
+  caseIds: string[];
+  updatedAtIso: string;
+}
 
 interface StoredSnapshotRecord extends CloudSnapshotCache {
   scopeKey: string;
@@ -78,6 +111,15 @@ function openCacheDb(idb: IDBFactory): Promise<IDBDatabase> {
       const database = req.result;
       if (!database.objectStoreNames.contains(STORE_NAME)) {
         database.createObjectStore(STORE_NAME, { keyPath: "scopeKey" });
+      }
+      if (!database.objectStoreNames.contains(RECALC_STORE)) {
+        database.createObjectStore(RECALC_STORE, { keyPath: "scopeKey" });
+      }
+      if (!database.objectStoreNames.contains(OUTBOX_STORE)) {
+        database.createObjectStore(OUTBOX_STORE, { keyPath: "scopeKey" });
+      }
+      if (!database.objectStoreNames.contains(RESTORE_COMPLETIONS_STORE)) {
+        database.createObjectStore(RESTORE_COMPLETIONS_STORE, { keyPath: "key" });
       }
     };
     req.onsuccess = () => resolve(req.result);
@@ -307,3 +349,637 @@ export async function saveCloudCacheAsync(
     warning: "Offline cache storage is unavailable in this browser.",
   };
 }
+
+function getPendingRecalcLsKey(scopeKey: string): string {
+  return `${PENDING_RECALC_PREFIX}:${scopeKey}`;
+}
+
+export async function loadPendingRecalcAsync(
+  scopeKey: string,
+  customIdb?: IDBFactory | null
+): Promise<string[]> {
+  if (!scopeKey) return [];
+  const idb = resolveIdb(customIdb);
+  if (idb) {
+    try {
+      const database = await openCacheDb(idb);
+      const list = await new Promise<string[]>((resolve, reject) => {
+        const tx = database.transaction(RECALC_STORE, "readonly");
+        const req = tx.objectStore(RECALC_STORE).get(scopeKey) as IDBRequest<PendingRecalcRecord | undefined>;
+        let ids: string[] = [];
+        req.onsuccess = () => {
+          if (req.result && Array.isArray(req.result.caseIds)) {
+            ids = req.result.caseIds.filter((x): x is string => typeof x === "string" && x.length > 0);
+          }
+        };
+        tx.oncomplete = () => {
+          database.close();
+          resolve(ids);
+        };
+        tx.onerror = () => {
+          database.close();
+          reject(tx.error ?? new Error("Failed to read pending recalculation queue."));
+        };
+        tx.onabort = () => {
+          database.close();
+          reject(tx.error ?? new Error("Pending recalculation read aborted."));
+        };
+      });
+      return list;
+    } catch {
+      // Fall through to localStorage
+    }
+  }
+  if (typeof localStorage !== "undefined") {
+    try {
+      const raw = localStorage.getItem(getPendingRecalcLsKey(scopeKey));
+      const parsed = raw ? JSON.parse(raw) : [];
+      return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === "string") : [];
+    } catch {
+      return [];
+    }
+  }
+  return [];
+}
+
+export async function savePendingRecalcAsync(
+  scopeKey: string,
+  caseIds: string[],
+  customIdb?: IDBFactory | null
+): Promise<void> {
+  if (!scopeKey) return;
+  const unique = [...new Set(caseIds.filter(Boolean))];
+  const idb = resolveIdb(customIdb);
+  if (idb) {
+    try {
+      const database = await openCacheDb(idb);
+      await new Promise<void>((resolve, reject) => {
+        const tx = database.transaction(RECALC_STORE, "readwrite");
+        tx.objectStore(RECALC_STORE).put({
+          scopeKey,
+          caseIds: unique,
+          updatedAtIso: new Date().toISOString(),
+        } satisfies PendingRecalcRecord);
+        tx.oncomplete = () => {
+          database.close();
+          resolve();
+        };
+        tx.onerror = () => {
+          database.close();
+          reject(tx.error ?? new Error("Failed to persist pending recalculation queue."));
+        };
+        tx.onabort = () => {
+          database.close();
+          reject(tx.error ?? new Error("Pending recalculation write aborted."));
+        };
+      });
+      return;
+    } catch {
+      // Fallback to localStorage below
+    }
+  }
+  if (typeof localStorage !== "undefined") {
+    localStorage.setItem(getPendingRecalcLsKey(scopeKey), JSON.stringify(unique));
+    return;
+  }
+  throw new Error("Could not persist pending next-hearing recalculation queue.");
+}
+
+export function makePendingCompletionKey(
+  backupChecksum: string,
+  workspaceId: string,
+  caseId: string,
+  canonicalHearingId: string
+): string {
+  return `${backupChecksum}::${workspaceId}::${caseId}::${canonicalHearingId}`;
+}
+
+function readPendingCompletionsFromLs(): PendingCompletionRecord[] {
+  if (typeof localStorage === "undefined") return [];
+  try {
+    const raw = localStorage.getItem(RESTORE_PENDING_COMPLETIONS_KEY);
+    const parsed = raw ? JSON.parse(raw) : [];
+    return Array.isArray(parsed) ? (parsed as PendingCompletionRecord[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+function writePendingCompletionsToLs(records: PendingCompletionRecord[]): void {
+  if (typeof localStorage === "undefined") {
+    throw new Error("Durable local storage is unavailable for restore pending completions.");
+  }
+  localStorage.setItem(RESTORE_PENDING_COMPLETIONS_KEY, JSON.stringify(records));
+}
+
+export async function loadPendingCompletionsAsync(
+  workspaceId: string,
+  customIdb?: IDBFactory | null
+): Promise<PendingCompletionRecord[]> {
+  if (!workspaceId) return [];
+  const idb = resolveIdb(customIdb);
+  if (idb) {
+    try {
+      const database = await openCacheDb(idb);
+      const records = await new Promise<PendingCompletionRecord[]>((resolve, reject) => {
+        const tx = database.transaction(RESTORE_COMPLETIONS_STORE, "readonly");
+        const store = tx.objectStore(RESTORE_COMPLETIONS_STORE);
+        const req = store.getAll() as IDBRequest<PendingCompletionRecord[]>;
+        let list: PendingCompletionRecord[] = [];
+        req.onsuccess = () => {
+          if (Array.isArray(req.result)) {
+            list = req.result.filter((r) => r && r.workspaceId === workspaceId);
+          }
+        };
+        tx.oncomplete = () => {
+          database.close();
+          resolve(list);
+        };
+        tx.onerror = () => {
+          database.close();
+          reject(tx.error ?? new Error("Failed to read pending restore completions."));
+        };
+        tx.onabort = () => {
+          database.close();
+          reject(tx.error ?? new Error("Pending restore completions read aborted."));
+        };
+      });
+      return records;
+    } catch {
+      // Fallback to localStorage
+    }
+  }
+  return readPendingCompletionsFromLs().filter((r) => r.workspaceId === workspaceId);
+}
+
+/**
+ * Durably persist pending completion records BEFORE creating completed hearings.
+ * Throws explicitly if persistence fails so restoreBackup aborts without partial DB writes.
+ */
+export async function savePendingCompletionsAsync(
+  records: PendingCompletionRecord[],
+  customIdb?: IDBFactory | null
+): Promise<void> {
+  if (records.length === 0) return;
+  const idb = resolveIdb(customIdb);
+  if (idb) {
+    try {
+      const database = await openCacheDb(idb);
+      await new Promise<void>((resolve, reject) => {
+        const tx = database.transaction(RESTORE_COMPLETIONS_STORE, "readwrite");
+        const store = tx.objectStore(RESTORE_COMPLETIONS_STORE);
+        for (const rec of records) {
+          store.put(rec);
+        }
+        tx.oncomplete = () => {
+          database.close();
+          resolve();
+        };
+        tx.onerror = () => {
+          database.close();
+          reject(tx.error ?? new Error("Failed to persist pending restore completions."));
+        };
+        tx.onabort = () => {
+          database.close();
+          reject(tx.error ?? new Error("Pending restore completions write aborted."));
+        };
+      });
+      return;
+    } catch (err) {
+      // Try localStorage fallback; if that fails too, throw so restore aborts safely
+      try {
+        const existing = readPendingCompletionsFromLs();
+        const byKey = new Map(existing.map((r) => [r.key, r]));
+        for (const rec of records) byKey.set(rec.key, rec);
+        writePendingCompletionsToLs([...byKey.values()]);
+        return;
+      } catch {
+        throw err instanceof Error ? err : new Error("Could not durably persist restore pending state.");
+      }
+    }
+  }
+  const existing = readPendingCompletionsFromLs();
+  const byKey = new Map(existing.map((r) => [r.key, r]));
+  for (const rec of records) byKey.set(rec.key, rec);
+  writePendingCompletionsToLs([...byKey.values()]);
+}
+
+function getLegacyOutboxLsKey(scopeKey: string): string {
+  return `${LEGACY_OUTBOX_PREFIX}:${scopeKey}`;
+}
+
+function readLegacyOutboxFromLs<T extends { mutationId: string }>(scopeKey: string): T[] {
+  if (typeof localStorage === "undefined" || !scopeKey) return [];
+  try {
+    const raw = localStorage.getItem(getLegacyOutboxLsKey(scopeKey));
+    const parsed = raw ? JSON.parse(raw) : [];
+    return Array.isArray(parsed)
+      ? (parsed.filter((x) => x && typeof x.mutationId === "string") as T[])
+      : [];
+  } catch {
+    return [];
+  }
+}
+
+function deduplicateByMutationId<T extends { mutationId: string }>(...lists: T[][]): T[] {
+  const seen = new Set<string>();
+  const merged: T[] = [];
+  for (const list of lists) {
+    for (const item of list) {
+      if (!item || typeof item.mutationId !== "string" || seen.has(item.mutationId)) continue;
+      seen.add(item.mutationId);
+      merged.push(item);
+    }
+  }
+  return merged;
+}
+
+/**
+ * Load outbox with IndexedDB as the primary source of truth.
+ * Idempotently migrates any legacy localStorage outbox entries into IndexedDB,
+ * verifies every mutationId is stored before clearing the legacy localStorage key,
+ * and falls back to localStorage only if IndexedDB is unavailable/fails.
+ */
+export async function loadOutboxAsync<T extends { mutationId: string }>(
+  scopeKey: string,
+  customIdb?: IDBFactory | null
+): Promise<T[]> {
+  if (!scopeKey) return [];
+  const legacyItems = readLegacyOutboxFromLs<T>(scopeKey);
+  const idb = resolveIdb(customIdb);
+
+  if (idb) {
+    try {
+      const database = await openCacheDb(idb);
+      const idbItems = await new Promise<T[]>((resolve, reject) => {
+        const tx = database.transaction(OUTBOX_STORE, "readonly");
+        const req = tx.objectStore(OUTBOX_STORE).get(scopeKey) as IDBRequest<OutboxStoreRecord | undefined>;
+        let found: T[] = [];
+        req.onsuccess = () => {
+          if (req.result && Array.isArray(req.result.queue)) {
+            found = req.result.queue.filter(
+              (x): x is T => Boolean(x && typeof (x as { mutationId?: unknown }).mutationId === "string")
+            );
+          }
+        };
+        tx.oncomplete = () => {
+          database.close();
+          resolve(found);
+        };
+        tx.onerror = () => {
+          database.close();
+          reject(tx.error ?? new Error("Failed to read IndexedDB outbox."));
+        };
+        tx.onabort = () => {
+          database.close();
+          reject(tx.error ?? new Error("IndexedDB outbox read aborted."));
+        };
+      });
+
+      const merged = deduplicateByMutationId(idbItems, legacyItems);
+      if (legacyItems.length > 0) {
+        // saveOutboxAsync clears legacy localStorage ONLY if IndexedDB write + readback succeeds.
+        await saveOutboxAsync(scopeKey, merged, customIdb);
+      }
+      return merged;
+    } catch {
+      // IndexedDB unavailable or failed -> fall through safely to legacy localStorage without clearing
+    }
+  }
+
+  return legacyItems;
+}
+
+/**
+ * Persist outbox queue to IndexedDB (primary) and verify every mutationId before
+ * clearing legacy localStorage; falls back to localStorage only if IndexedDB fails.
+ */
+export async function saveOutboxAsync<T extends { mutationId: string }>(
+  scopeKey: string,
+  queue: T[],
+  customIdb?: IDBFactory | null
+): Promise<boolean> {
+  if (!scopeKey) return false;
+  const deduped = deduplicateByMutationId(queue);
+  const expectedIds = deduped.map((m) => m.mutationId);
+  const idb = resolveIdb(customIdb);
+
+  if (idb) {
+    try {
+      const database = await openCacheDb(idb);
+      const verified = await new Promise<boolean>((resolve, reject) => {
+        const tx = database.transaction(OUTBOX_STORE, "readwrite");
+        const store = tx.objectStore(OUTBOX_STORE);
+        store.put({
+          scopeKey,
+          queue: deduped,
+          updatedAtIso: new Date().toISOString(),
+        } satisfies OutboxStoreRecord);
+        let allIdsVerified = false;
+        const verifyReq = store.get(scopeKey) as IDBRequest<OutboxStoreRecord | undefined>;
+        verifyReq.onsuccess = () => {
+          const savedQueue = Array.isArray(verifyReq.result?.queue) ? verifyReq.result.queue : [];
+          const savedIdSet = new Set(
+            savedQueue
+              .map((x) => (x && typeof (x as { mutationId?: unknown }).mutationId === "string" ? (x as { mutationId: string }).mutationId : ""))
+              .filter(Boolean)
+          );
+          allIdsVerified =
+            savedIdSet.size === expectedIds.length && expectedIds.every((id) => savedIdSet.has(id));
+        };
+        tx.oncomplete = () => {
+          database.close();
+          resolve(allIdsVerified);
+        };
+        tx.onerror = () => {
+          database.close();
+          reject(tx.error ?? new Error("Failed to write IndexedDB outbox."));
+        };
+        tx.onabort = () => {
+          database.close();
+          reject(tx.error ?? new Error("IndexedDB outbox write aborted."));
+        };
+      });
+      if (verified) {
+        if (typeof localStorage !== "undefined") {
+          try {
+            localStorage.removeItem(getLegacyOutboxLsKey(scopeKey));
+          } catch {
+            // Ignore cleanup failure; IDB is authoritative
+          }
+        }
+        return true;
+      }
+    } catch {
+      // Fallback to localStorage only when IndexedDB is unavailable or fails
+    }
+  }
+
+  if (typeof localStorage !== "undefined") {
+    try {
+      localStorage.setItem(getLegacyOutboxLsKey(scopeKey), JSON.stringify(deduped));
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
+/**
+ * 1. Persist caseId into pendingRecalc.
+ * 2. Re-read and verify queue persistence inside the SAME transaction (or storage readback).
+ * 3. Only after verification succeeds does the caller (or multi-store IDB tx) remove the committed mutation from outbox.
+ */
+export async function enqueueAndVerifyPendingRecalcAsync(
+  scopeKey: string,
+  caseId: string,
+  customIdb?: IDBFactory | null
+): Promise<string[]> {
+  if (!scopeKey || !caseId) throw new Error("Missing scopeKey or caseId for pending recalculation.");
+  const idb = resolveIdb(customIdb);
+  if (idb) {
+    try {
+      const database = await openCacheDb(idb);
+      const verified = await new Promise<string[]>((resolve, reject) => {
+        const tx = database.transaction(RECALC_STORE, "readwrite");
+        const store = tx.objectStore(RECALC_STORE);
+        const readReq = store.get(scopeKey) as IDBRequest<PendingRecalcRecord | undefined>;
+        let targetList: string[] = [caseId];
+        let verifiedPresent = false;
+        readReq.onsuccess = () => {
+          const prev = Array.isArray(readReq.result?.caseIds) ? readReq.result.caseIds : [];
+          targetList = [...new Set([...prev.filter((x): x is string => typeof x === "string" && x.length > 0), caseId])];
+          store.put({
+            scopeKey,
+            caseIds: targetList,
+            updatedAtIso: new Date().toISOString(),
+          } satisfies PendingRecalcRecord);
+          const verifyReq = store.get(scopeKey) as IDBRequest<PendingRecalcRecord | undefined>;
+          verifyReq.onsuccess = () => {
+            verifiedPresent = Boolean(verifyReq.result?.caseIds?.includes(caseId));
+          };
+        };
+        tx.oncomplete = () => {
+          database.close();
+          if (!verifiedPresent) {
+            reject(new Error("Pending recalculation queue persistence verification failed."));
+            return;
+          }
+          resolve(targetList);
+        };
+        tx.onerror = () => {
+          database.close();
+          reject(tx.error ?? new Error("Failed to enqueue pending recalculation."));
+        };
+        tx.onabort = () => {
+          database.close();
+          reject(tx.error ?? new Error("Pending recalculation enqueue aborted."));
+        };
+      });
+      return verified;
+    } catch {
+      // Fallback to verified localStorage write below
+    }
+  }
+  if (typeof localStorage !== "undefined") {
+    const key = getPendingRecalcLsKey(scopeKey);
+    const prevRaw = localStorage.getItem(key);
+    const prevParsed = prevRaw ? JSON.parse(prevRaw) : [];
+    const nextList = [
+      ...new Set([
+        ...(Array.isArray(prevParsed) ? prevParsed.filter((x): x is string => typeof x === "string" && x.length > 0) : []),
+        caseId,
+      ]),
+    ];
+    localStorage.setItem(key, JSON.stringify(nextList));
+    const checkRaw = localStorage.getItem(key);
+    const checkParsed = checkRaw ? JSON.parse(checkRaw) : [];
+    if (!Array.isArray(checkParsed) || !checkParsed.includes(caseId)) {
+      throw new Error("LocalStorage pending recalculation persistence verification failed.");
+    }
+    return nextList;
+  }
+  throw new Error("Could not persist pending next-hearing recalculation queue.");
+}
+
+/**
+ * Atomically persist caseId in pendingRecalc, verify persistence, and update the IndexedDB
+ * outbox store within a single multi-store IndexedDB transaction (when IndexedDB is available).
+ */
+export async function commitOutboxRemovalAndEnqueueRecalcAsync(
+  scopeKey: string,
+  caseId: string,
+  nextOutboxQueue: unknown[],
+  customIdb?: IDBFactory | null
+): Promise<string[]> {
+  if (!scopeKey || !caseId) throw new Error("Missing scopeKey or caseId.");
+  const idb = resolveIdb(customIdb);
+  if (idb) {
+    try {
+      const database = await openCacheDb(idb);
+      const result = await new Promise<string[]>((resolve, reject) => {
+        const tx = database.transaction([RECALC_STORE, OUTBOX_STORE], "readwrite");
+        const recalcStore = tx.objectStore(RECALC_STORE);
+        const outboxStore = tx.objectStore(OUTBOX_STORE);
+        const readReq = recalcStore.get(scopeKey) as IDBRequest<PendingRecalcRecord | undefined>;
+        let targetList: string[] = [caseId];
+        let verifiedPresent = false;
+        readReq.onsuccess = () => {
+          const prev = Array.isArray(readReq.result?.caseIds) ? readReq.result.caseIds : [];
+          targetList = [...new Set([...prev.filter((x): x is string => typeof x === "string" && x.length > 0), caseId])];
+          recalcStore.put({
+            scopeKey,
+            caseIds: targetList,
+            updatedAtIso: new Date().toISOString(),
+          } satisfies PendingRecalcRecord);
+          const verifyReq = recalcStore.get(scopeKey) as IDBRequest<PendingRecalcRecord | undefined>;
+          verifyReq.onsuccess = () => {
+            verifiedPresent = Boolean(verifyReq.result?.caseIds?.includes(caseId));
+            if (!verifiedPresent) {
+              try {
+                tx.abort();
+              } catch {
+                // ignore abort error
+              }
+              return;
+            }
+            outboxStore.put({
+              scopeKey,
+              queue: nextOutboxQueue,
+              updatedAtIso: new Date().toISOString(),
+            } satisfies OutboxStoreRecord);
+          };
+        };
+        tx.oncomplete = () => {
+          database.close();
+          if (!verifiedPresent) {
+            reject(new Error("Pending recalculation verification failed before outbox removal."));
+            return;
+          }
+          resolve(targetList);
+        };
+        tx.onerror = () => {
+          database.close();
+          reject(tx.error ?? new Error("Atomic pendingRecalc + outbox update failed."));
+        };
+        tx.onabort = () => {
+          database.close();
+          reject(tx.error ?? new Error("Atomic pendingRecalc + outbox update aborted."));
+        };
+      });
+      return result;
+    } catch {
+      // Fallback to verified enqueue before caller mutates localStorage outbox
+    }
+  }
+  return enqueueAndVerifyPendingRecalcAsync(scopeKey, caseId, customIdb);
+}
+
+/**
+ * Remove caseId from pendingRecalc ONLY after server recalculation verification succeeds.
+ */
+export async function removeAndVerifyPendingRecalcAsync(
+  scopeKey: string,
+  caseId: string,
+  customIdb?: IDBFactory | null
+): Promise<string[]> {
+  if (!scopeKey || !caseId) return [];
+  const idb = resolveIdb(customIdb);
+  if (idb) {
+    try {
+      const database = await openCacheDb(idb);
+      const remaining = await new Promise<string[]>((resolve, reject) => {
+        const tx = database.transaction(RECALC_STORE, "readwrite");
+        const store = tx.objectStore(RECALC_STORE);
+        const readReq = store.get(scopeKey) as IDBRequest<PendingRecalcRecord | undefined>;
+        let nextList: string[] = [];
+        let verifiedRemoved = false;
+        readReq.onsuccess = () => {
+          const prev = Array.isArray(readReq.result?.caseIds) ? readReq.result.caseIds : [];
+          nextList = prev.filter((x): x is string => typeof x === "string" && x.length > 0 && x !== caseId);
+          store.put({
+            scopeKey,
+            caseIds: nextList,
+            updatedAtIso: new Date().toISOString(),
+          } satisfies PendingRecalcRecord);
+          const verifyReq = store.get(scopeKey) as IDBRequest<PendingRecalcRecord | undefined>;
+          verifyReq.onsuccess = () => {
+            verifiedRemoved = !verifyReq.result?.caseIds?.includes(caseId);
+          };
+        };
+        tx.oncomplete = () => {
+          database.close();
+          if (!verifiedRemoved) {
+            reject(new Error("Pending recalculation removal verification failed."));
+            return;
+          }
+          resolve(nextList);
+        };
+        tx.onerror = () => {
+          database.close();
+          reject(tx.error ?? new Error("Failed to remove pending recalculation entry."));
+        };
+        tx.onabort = () => {
+          database.close();
+          reject(tx.error ?? new Error("Pending recalculation removal aborted."));
+        };
+      });
+      return remaining;
+    } catch {
+      // Fallback to localStorage cleanup below
+    }
+  }
+  if (typeof localStorage !== "undefined") {
+    const key = getPendingRecalcLsKey(scopeKey);
+    const prevRaw = localStorage.getItem(key);
+    const prevParsed = prevRaw ? JSON.parse(prevRaw) : [];
+    const nextList = Array.isArray(prevParsed)
+      ? prevParsed.filter((x): x is string => typeof x === "string" && x.length > 0 && x !== caseId)
+      : [];
+    localStorage.setItem(key, JSON.stringify(nextList));
+    return nextList;
+  }
+  throw new Error("Could not update pending recalculation queue after server verification.");
+}
+
+export async function removePendingCompletionAsync(
+  key: string,
+  customIdb?: IDBFactory | null
+): Promise<void> {
+  if (!key) return;
+  const idb = resolveIdb(customIdb);
+  if (idb) {
+    try {
+      const database = await openCacheDb(idb);
+      await new Promise<void>((resolve, reject) => {
+        const tx = database.transaction(RESTORE_COMPLETIONS_STORE, "readwrite");
+        tx.objectStore(RESTORE_COMPLETIONS_STORE).delete(key);
+        tx.oncomplete = () => {
+          database.close();
+          resolve();
+        };
+        tx.onerror = () => {
+          database.close();
+          reject(tx.error ?? new Error("Failed to remove pending restore completion."));
+        };
+        tx.onabort = () => {
+          database.close();
+          reject(tx.error ?? new Error("Pending restore completion delete aborted."));
+        };
+      });
+      return;
+    } catch {
+      // Fallback to localStorage cleanup
+    }
+  }
+  if (typeof localStorage !== "undefined") {
+    try {
+      const filtered = readPendingCompletionsFromLs().filter((r) => r.key !== key);
+      writePendingCompletionsToLs(filtered);
+    } catch {
+      // Ignore cleanup error on fallback
+    }
+  }
+}
+

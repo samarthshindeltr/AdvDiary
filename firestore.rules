@@ -19,10 +19,11 @@ service cloud.firestore {
     }
 
     function isActiveJunior(workspaceId) {
+      let member = get(/databases/$(database)/documents/workspaces/$(workspaceId)/members/$(request.auth.uid));
       return isSignedIn()
-        && exists(/databases/$(database)/documents/workspaces/$(workspaceId)/members/$(request.auth.uid))
-        && get(/databases/$(database)/documents/workspaces/$(workspaceId)/members/$(request.auth.uid)).data.status == 'active'
-        && get(/databases/$(database)/documents/workspaces/$(workspaceId)/members/$(request.auth.uid)).data.role == 'junior';
+        && member != null
+        && member.data.status == 'active'
+        && member.data.role == 'junior';
     }
 
     function isWorkspaceMember(workspaceId) {
@@ -41,10 +42,31 @@ service cloud.firestore {
       return !(field in data) || (data[field] is string && data[field].size() <= maxLen);
     }
 
+    function validCalendarDate(d) {
+      return d is string
+        && d.size() == 10
+        && d.matches('^[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])$')
+        && !(d[5:7] in ['04', '06', '09', '11'] && d[8:10] == '31')
+        && (
+          d[5:7] != '02'
+          || (
+            d[8:10] != '30'
+            && d[8:10] != '31'
+            && (
+              d[8:10] != '29'
+              || (
+                (int(d[0:4]) % 400 == 0)
+                || (int(d[0:4]) % 4 == 0 && int(d[0:4]) % 100 != 0)
+              )
+            )
+          )
+        );
+    }
+
     function validDateOrNull(data, field) {
       return !(field in data)
         || data[field] == null
-        || (data[field] is string && data[field].matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$'));
+        || validCalendarDate(data[field]);
     }
 
     function validFeeOrNull(data, field) {
@@ -65,6 +87,55 @@ service cloud.firestore {
 
     function hasOnlyFields(data, fields) {
       return data.keys().hasOnly(fields);
+    }
+
+    function validActiveParentCase(workspaceId, caseId) {
+      let parentCase = getAfter(/databases/$(database)/documents/users/$(workspaceId)/cases/$(caseId)).data;
+      return parentCase.ownerId == workspaceId
+        && (!('deletedAt' in parentCase) || parentCase.deletedAt == null);
+    }
+
+    function validAddHearingReceipt(workspaceId, reqData) {
+      let hBeforeExists = exists(/databases/$(database)/documents/users/$(workspaceId)/hearings/$(reqData.hearingId));
+      let hAfter = getAfter(/databases/$(database)/documents/users/$(workspaceId)/hearings/$(reqData.hearingId)).data;
+      return !hBeforeExists
+        && hAfter.ownerId == workspaceId
+        && hAfter.caseId == reqData.caseId
+        && hAfter.createdAt == request.time
+        && hAfter.updatedAt == request.time
+        && hAfter.createdByUid == request.auth.uid
+        && hAfter.updatedByUid == request.auth.uid;
+    }
+
+    function validUpdateHearingReceipt(workspaceId, reqData) {
+      let hBeforeExists = exists(/databases/$(database)/documents/users/$(workspaceId)/hearings/$(reqData.hearingId));
+      let hAfter = getAfter(/databases/$(database)/documents/users/$(workspaceId)/hearings/$(reqData.hearingId)).data;
+      return hBeforeExists
+        && hAfter.ownerId == workspaceId
+        && hAfter.caseId == reqData.caseId
+        && hAfter.updatedAt == request.time
+        && hAfter.updatedByUid == request.auth.uid;
+    }
+
+    function validRestoreCompleteReceipt(workspaceId, reqData) {
+      let hBefore = get(/databases/$(database)/documents/users/$(workspaceId)/hearings/$(reqData.hearingId)).data;
+      let hAfter = getAfter(/databases/$(database)/documents/users/$(workspaceId)/hearings/$(reqData.hearingId)).data;
+      return isWorkspaceOwner(workspaceId)
+        && hBefore.ownerId == workspaceId
+        && hBefore.caseId == reqData.caseId
+        && hBefore.completed == false
+        && hAfter.ownerId == workspaceId
+        && hAfter.caseId == reqData.caseId
+        && hAfter.completed == true
+        && hAfter.updatedAt == request.time
+        && hAfter.updatedByUid == request.auth.uid;
+    }
+
+    function validDeleteHearingReceipt(workspaceId, reqData) {
+      let hBefore = get(/databases/$(database)/documents/users/$(workspaceId)/hearings/$(reqData.hearingId)).data;
+      return hBefore.ownerId == workspaceId
+        && hBefore.caseId == reqData.caseId
+        && !existsAfter(/databases/$(database)/documents/users/$(workspaceId)/hearings/$(reqData.hearingId));
     }
 
     // ══════════════════════════════════════════════════════════════════
@@ -364,6 +435,86 @@ service cloud.firestore {
 
           allow delete: if isWorkspaceMember(workspaceId);
         }
+      }
+
+      // ── WORKSPACE-SCOPED HEARINGS (CANONICAL COLLECTION) ───────────
+      match /hearings/{hearingId} {
+        allow read: if isWorkspaceMember(workspaceId);
+
+        allow create: if isWorkspaceMember(workspaceId)
+          && hasOnlyFields(request.resource.data, [
+            'ownerId', 'caseId', 'date', 'time', 'notes', 'result', 'completed',
+            'createdByUid', 'createdByName', 'updatedByUid', 'updatedByName',
+            'createdAt', 'updatedAt'
+          ])
+          && request.resource.data.ownerId == workspaceId
+          && validStr(request.resource.data.caseId, 128)
+          && validActiveParentCase(workspaceId, request.resource.data.caseId)
+          && (!('createdByUid' in request.resource.data) || request.resource.data.createdByUid == request.auth.uid)
+          && (!('updatedByUid' in request.resource.data) || request.resource.data.updatedByUid == request.auth.uid)
+          && request.resource.data.createdAt == request.time
+          && request.resource.data.updatedAt == request.time
+          && validCalendarDate(request.resource.data.date)
+          && request.resource.data.completed == false
+          && validOptStr(request.resource.data, 'time', 20)
+          && validOptStr(request.resource.data, 'notes', 2000)
+          && validOptStr(request.resource.data, 'result', 500)
+          && validOptStr(request.resource.data, 'createdByName', 100)
+          && validOptStr(request.resource.data, 'updatedByName', 100);
+
+        allow update: if isWorkspaceMember(workspaceId)
+          && resource.data.ownerId == workspaceId
+          && request.resource.data.ownerId == workspaceId
+          && request.resource.data.caseId == resource.data.caseId
+          && request.resource.data.createdAt == resource.data.createdAt
+          && !request.resource.data.diff(resource.data).affectedKeys()
+            .hasAny(['ownerId', 'caseId', 'createdAt', 'createdByUid', 'createdByName'])
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+            'date', 'time', 'notes', 'result', 'completed',
+            'updatedByUid', 'updatedByName', 'updatedAt'
+          ])
+          && (!('updatedByUid' in request.resource.data) || request.resource.data.updatedByUid == request.auth.uid)
+          && request.resource.data.updatedAt == request.time
+          && validCalendarDate(request.resource.data.date)
+          && request.resource.data.completed is bool
+          && validOptStr(request.resource.data, 'time', 20)
+          && validOptStr(request.resource.data, 'notes', 2000)
+          && validOptStr(request.resource.data, 'result', 500)
+          && validOptStr(request.resource.data, 'updatedByName', 100);
+
+        allow delete: if isWorkspaceMember(workspaceId)
+          && resource.data.ownerId == workspaceId;
+      }
+
+      // ── HEARING MUTATION RECEIPTS (IDEMPOTENT RETRY PROOFS) ─────────
+      match /hearingMutationReceipts/{mutationId} {
+        allow read: if isWorkspaceMember(workspaceId)
+          && (resource == null || resource.data.ownerId == workspaceId);
+
+        allow create: if isWorkspaceMember(workspaceId)
+          && hasOnlyFields(request.resource.data, [
+            'ownerId', 'mutationId', 'kind', 'caseId', 'hearingId', 'actorUid', 'createdAt'
+          ])
+          && request.resource.data.ownerId == workspaceId
+          && validStr(mutationId, 128)
+          && request.resource.data.mutationId == mutationId
+          && request.resource.data.kind in ['addHearing', 'updateHearing', 'deleteHearing', 'restoreComplete']
+          && validStr(request.resource.data.caseId, 128)
+          && validStr(request.resource.data.hearingId, 128)
+          && request.resource.data.actorUid == request.auth.uid
+          && request.resource.data.createdAt == request.time
+          && (
+            (request.resource.data.kind == 'addHearing'
+              && validAddHearingReceipt(workspaceId, request.resource.data))
+            || (request.resource.data.kind == 'updateHearing'
+              && validUpdateHearingReceipt(workspaceId, request.resource.data))
+            || (request.resource.data.kind == 'restoreComplete'
+              && validRestoreCompleteReceipt(workspaceId, request.resource.data))
+            || (request.resource.data.kind == 'deleteHearing'
+              && validDeleteHearingReceipt(workspaceId, request.resource.data))
+          );
+
+        allow update, delete: if false;
       }
 
       // ── SENIOR-ONLY FINANCIAL RECORDS (STRICTLY DENIED TO JUNIORS) ──

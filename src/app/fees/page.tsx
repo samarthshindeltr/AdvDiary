@@ -142,6 +142,7 @@ export default function FeesPage() {
   const router = useRouter();
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState<'all' | 'due' | 'paid' | 'unset'>('all');
+  const [visibleLimit, setVisibleLimit] = useState(50);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [agreedDraft, setAgreedDraft] = useState('');
   const [paidDraft, setPaidDraft] = useState('');
@@ -171,6 +172,9 @@ export default function FeesPage() {
     return list.filter(caseData => [caseData.clientName, caseData.caseNumber, caseData.court, caseData.clientPhone]
       .some(value => value?.toLocaleLowerCase().includes(query)));
   }, [cases, search, statusFilter]);
+
+  const visibleCases = useMemo(() => filtered.slice(0, visibleLimit), [filtered, visibleLimit]);
+  const hasMore = filtered.length > visibleLimit;
 
   const startRowEdit = (c: Case) => {
     setEditingId(c.id);
@@ -284,7 +288,7 @@ export default function FeesPage() {
               className="min-h-10 w-full rounded-xl border border-border bg-background pl-9 pr-3 text-sm text-foreground outline-none placeholder:text-muted-foreground focus:border-navy-700"
               placeholder="Search client name, case number, or court…"
               value={search}
-              onChange={event => setSearch(event.target.value)}
+              onChange={event => { setSearch(event.target.value); setVisibleLimit(50); }}
               aria-label="Search clients or cases"
             />
           </label>
@@ -298,7 +302,7 @@ export default function FeesPage() {
               <button
                 key={pill.key}
                 type="button"
-                onClick={() => setStatusFilter(pill.key)}
+                onClick={() => { setStatusFilter(pill.key); setVisibleLimit(50); }}
                 className={`min-h-9 rounded-lg px-3 text-xs font-semibold transition-colors ${
                   statusFilter === pill.key
                     ? 'bg-navy-900 text-white dark:bg-navy-600 dark:text-white'
@@ -330,7 +334,7 @@ export default function FeesPage() {
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-border text-sm">
-                  {filtered.map(c => {
+                  {visibleCases.map(c => {
                     const f = getCaseFeeSummary(c);
                     const isEditing = editingId === c.id;
                     return (
@@ -459,13 +463,32 @@ export default function FeesPage() {
 
       {/* Mobile Fee Cards */}
       <div className="md:hidden motion-stagger space-y-3 px-4 pb-6">
-        {filtered.length ? filtered.map(caseData => <FeeCaseCard key={caseData.id} caseData={caseData} onOpen={() => router.push(`/case/?id=${encodeURIComponent(caseData.id)}`)} />) : (
+        {visibleCases.length ? visibleCases.map(caseData => <FeeCaseCard key={caseData.id} caseData={caseData} onOpen={() => router.push(`/case/?id=${encodeURIComponent(caseData.id)}`)} />) : (
           <div className="surface-card px-4 py-12 text-center">
             <div className="text-sm font-semibold text-foreground">{cases.length ? 'No matching clients' : 'No cases yet'}</div>
             <p className="mt-1 text-xs text-muted-foreground">{cases.length ? 'Try another search or filter.' : 'Add a case first, then record its fees here.'}</p>
           </div>
         )}
       </div>
+
+      {hasMore && (
+        <div className="px-4 lg:px-0 pb-6 flex items-center justify-center gap-3">
+          <button
+            type="button"
+            onClick={() => setVisibleLimit(v => v + 50)}
+            className="min-h-10 rounded-xl border border-border bg-card px-4 text-xs font-semibold text-foreground hover:bg-muted transition-colors"
+          >
+            Show 50 more ({filtered.length - visibleCases.length} remaining)
+          </button>
+          <button
+            type="button"
+            onClick={() => setVisibleLimit(filtered.length)}
+            className="min-h-10 rounded-xl border border-border bg-background px-3 text-xs font-medium text-muted-foreground hover:text-foreground transition-colors"
+          >
+            Show all ({filtered.length})
+          </button>
+        </div>
+      )}
     </div>
   );
 }

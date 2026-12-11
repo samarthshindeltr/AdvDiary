@@ -1,4 +1,5 @@
 import { format } from "date-fns";
+import { normalizeHearingId } from "./hearing-id";
 import type { Case, Hearing } from "./types";
 
 export const BACKUP_FORMAT = "advdiary-backup-v1" as const;
@@ -21,6 +22,7 @@ export interface BackupDataEnvelope {
 export interface VerifiedBackup {
   exportedAt: string;
   accountLabel: string;
+  checksumSha256: string;
   checksumVerified: boolean;
   cases: Case[];
   hearings: Hearing[];
@@ -112,13 +114,23 @@ function normalizeCaseRecord(raw: Record<string, unknown>): Case {
 }
 
 function normalizeHearingRecord(raw: Record<string, unknown>): Hearing {
+  const ownerId =
+    typeof raw.ownerId === "string" && raw.ownerId.trim() ? raw.ownerId.trim() : undefined;
+  const time =
+    typeof raw.time === "string" && raw.time.trim() ? raw.time.trim().slice(0, 20) : undefined;
   return {
     id: String(raw.id),
+    ...(ownerId ? { ownerId } : {}),
     caseId: String(raw.caseId),
     date: String(raw.date),
+    ...(time ? { time } : {}),
     notes: typeof raw.notes === "string" && raw.notes.trim() ? raw.notes.trim().slice(0, 2000) : undefined,
     result: typeof raw.result === "string" && raw.result.trim() ? raw.result.trim().slice(0, 500) : undefined,
     completed: Boolean(raw.completed),
+    ...(typeof raw.createdByUid === "string" ? { createdByUid: raw.createdByUid } : {}),
+    ...(typeof raw.createdByName === "string" ? { createdByName: raw.createdByName } : {}),
+    ...(typeof raw.updatedByUid === "string" ? { updatedByUid: raw.updatedByUid } : {}),
+    ...(typeof raw.updatedByName === "string" ? { updatedByName: raw.updatedByName } : {}),
     createdAt: typeof raw.createdAt === "string" && raw.createdAt ? raw.createdAt : new Date().toISOString(),
     updatedAt: typeof raw.updatedAt === "string" && raw.updatedAt ? raw.updatedAt : new Date().toISOString(),
   };
@@ -265,6 +277,7 @@ export async function parseAndVerifyBackupFile(rawText: string): Promise<Verifie
   return {
     exportedAt: typeof record.exportedAt === "string" ? record.exportedAt : new Date().toISOString(),
     accountLabel: typeof record.accountLabel === "string" ? record.accountLabel : "Unknown account",
+    checksumSha256: record.checksumSha256,
     checksumVerified,
     cases: normalizedCases,
     hearings: normalizedHearings,
@@ -327,16 +340,23 @@ export function planBackupRestore({
   let hearingsSkippedNewer = 0;
 
   for (const bHearing of backupHearings) {
-    const existing = existingHearingMap.get(bHearing.id);
-    if (!existing) {
-      hearingsToAdd.push(bHearing);
+    const norm = normalizeHearingId(bHearing.caseId, bHearing.id, bHearing.date);
+    if (!norm.ok) {
+      hearingsSkippedNewer += 1;
       continue;
     }
-    if (toTimestampMs(bHearing.updatedAt) > toTimestampMs(existing.updatedAt)) {
+    const normalizedHearing: Hearing =
+      norm.canonicalId === bHearing.id ? bHearing : { ...bHearing, id: norm.canonicalId };
+    const existing = existingHearingMap.get(normalizedHearing.id);
+    if (!existing) {
+      hearingsToAdd.push(normalizedHearing);
+      continue;
+    }
+    if (toTimestampMs(normalizedHearing.updatedAt) > toTimestampMs(existing.updatedAt)) {
       hearingsToUpdate.push({
         ...existing,
-        ...bHearing,
-        createdAt: existing.createdAt || bHearing.createdAt,
+        ...normalizedHearing,
+        createdAt: existing.createdAt || normalizedHearing.createdAt,
       });
     } else {
       hearingsSkippedNewer += 1;
