@@ -52,6 +52,35 @@ jobs:
           NODE_PATH="$PWD/node_modules" node --test .tmp-test-out/__tests__/regression.test.js
           rm -rf .tmp-test-out
 
+      - name: Initialize Emulator report directory
+        run: mkdir -p artifacts/firestore-emulator-report
+
       - name: Execute Firestore Emulator security & batch-budget suite
+        id: emulator_tests
+        env:
+          EMULATOR_RAW_RESULTS_PATH: artifacts/firestore-emulator-report/raw-emulator-results.json
         run: |
           npx firebase emulators:exec --only firestore --project adv-diary-rules-test "node scripts/emulator-rules.test.mjs"
+
+      - name: Finalize Firestore Emulator report & job summary
+        if: always()
+        env:
+          EMULATOR_STEP_OUTCOME: ${{ steps.emulator_tests.outcome }}
+          EMULATOR_REPORT_DIR: artifacts/firestore-emulator-report
+          EMULATOR_RAW_RESULTS_PATH: artifacts/firestore-emulator-report/raw-emulator-results.json
+        run: |
+          JAVA_VERSION_INFO="$(java -version 2>&1 | head -n 1 || echo 'unknown')"
+          NODE_VERSION_INFO="$(node -v || echo 'unknown')"
+          export JAVA_VERSION_INFO NODE_VERSION_INFO
+          node scripts/finalize-emulator-report.mjs
+
+      - name: Upload Firestore Emulator report artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: firestore-emulator-report-${{ github.run_id }}
+          path: |
+            artifacts/firestore-emulator-report/emulator-results.json
+            artifacts/firestore-emulator-report/emulator-report.md
+          retention-days: 14
+          if-no-files-found: error

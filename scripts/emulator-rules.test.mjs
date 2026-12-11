@@ -1,8 +1,8 @@
 /**
- * Firebase Emulator Security Rules Verification Suite (Step 4.5)
+ * Firebase Emulator Security Rules Verification Suite (Step 4.6.7)
  *
  * Requires:
- *   1. Java JDK 17+ installed on PATH (for Firestore Local Emulator)
+ *   1. Java JDK 25+ installed on PATH (for Firestore Local Emulator)
  *   2. Packages: firebase-tools & @firebase/rules-unit-testing
  *
  * Run via:
@@ -12,6 +12,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import assert from 'node:assert/strict';
+import { createStructuredCollector } from './emulator-report-lib.mjs';
 
 const PROJECT_ID = 'adv-diary-rules-test';
 const SENIOR_UID = 'senior-ws-1';
@@ -19,7 +20,42 @@ const JUNIOR_ACTIVE_UID = 'junior-active-1';
 const JUNIOR_REVOKED_UID = 'junior-revoked-1';
 const OUTSIDER_UID = 'outsider-ws-2';
 
+const REGISTERED_TESTS = [
+  'Senior & active junior create hearings with full store.tsx payload (null & missing deletedAt)',
+  'Hearing update supports date changes, completed: true, updatedByName, and deleteField() optional removal',
+  'Invalid Gregorian dates rejected (2026-02-29 non-leap & 2026-04-31)',
+  'Soft-deleted, missing, and cross-workspace parent cases rejected',
+  'Normal create cannot force completed: true',
+  'Revoked junior and outsider denied reads and writes; active junior & senior reads succeed',
+  'ownerId and caseId are immutable on hearing update',
+  'Missing receipt transaction reads succeed for Senior & Active Junior',
+  'Receipt anti-fabrication rejects standalone receipt, wrong hearing binding, and ID mismatch',
+  'Senior atomic add/update/restoreComplete/delete receipt runTransaction lifecycle & immutability',
+  'Active Junior atomic add/update/delete receipt runTransaction lifecycle & restoreComplete denial',
+  '[APP-MATCH] Senior 8-hearing-only batch across 8 distinct cases',
+  '[APP-MATCH] Active Junior 8-hearing-only batch across 8 distinct cases',
+  '[APP-MATCH] Senior 10-hearing-only batch across 10 distinct cases',
+  '[APP-MATCH] Active Junior 10-hearing-only batch across 10 distinct cases',
+  '[APP-MATCH] Batch atomicity rolls back all 8 writes on single soft-deleted parent violation',
+  '[STRESS] Combined 4-case hearing+receipt batch (Senior & Active Junior)',
+  '[STRESS] Combined 6-case hearing+receipt batch (Senior & Active Junior)',
+  'Financial isolation denies junior and allows senior',
+  'Overlapping concurrent runTransaction updates from Senior & Junior keep valid final state and single receipt per commit',
+];
+
+function writeRawResults(rawPath, payload) {
+  fs.mkdirSync(path.dirname(rawPath), { recursive: true });
+  fs.writeFileSync(rawPath, `${JSON.stringify(payload, null, 2)}\n`, 'utf8');
+}
+
 async function main() {
+  const suiteStartMs = Date.now();
+  const suiteStartedAt = new Date(suiteStartMs).toISOString();
+  const rawResultsPath = path.resolve(
+    process.env.EMULATOR_RAW_RESULTS_PATH || 'artifacts/firestore-emulator-report/raw-emulator-results.json'
+  );
+  const collector = createStructuredCollector(REGISTERED_TESTS);
+
   let initializeTestEnvironment, assertFails, assertSucceeds;
   let doc, getDoc, setDoc, updateDoc, deleteDoc, deleteField, collection, getDocs, query, where, orderBy, writeBatch, runTransaction, serverTimestamp;
 
@@ -27,29 +63,78 @@ async function main() {
     ({ initializeTestEnvironment, assertFails, assertSucceeds } = await import('@firebase/rules-unit-testing'));
     ({ doc, getDoc, setDoc, updateDoc, deleteDoc, deleteField, collection, getDocs, query, where, orderBy, writeBatch, runTransaction, serverTimestamp } = await import('firebase/firestore'));
   } catch (err) {
-    console.error('Missing @firebase/rules-unit-testing or firebase client SDK:', err?.message || err);
+    const msg = `Missing @firebase/rules-unit-testing or firebase client SDK: ${err?.message || err}`;
+    collector.addError(msg);
+    writeRawResults(
+      rawResultsPath,
+      collector.snapshot({
+        startedAt: suiteStartedAt,
+        completedAt: new Date().toISOString(),
+        durationMs: Date.now() - suiteStartMs,
+        exitCode: 2,
+        runnerCompleted: false,
+      })
+    );
+    console.error(msg);
     process.exit(2);
   }
 
   let passedCount = 0;
   let failedCount = 0;
-  async function runCase(label, fn) {
+  async function runCase(label, fn, category = 'security') {
+    const startMs = Date.now();
+    const startedAt = new Date(startMs).toISOString();
     try {
       await fn();
       passedCount += 1;
+      collector.recordResult({
+        name: label,
+        category,
+        status: 'passed',
+        startedAt,
+        durationMs: Date.now() - startMs,
+        error: null,
+      });
       console.log(`PASS: ${label}`);
     } catch (err) {
       failedCount += 1;
-      console.error(`FAIL: ${label} -> ${err?.code || ''} ${err?.message || err}`);
+      const errMsg = `${err?.code ? `${err.code}: ` : ''}${err?.message || err}`;
+      collector.recordResult({
+        name: label,
+        category,
+        status: 'failed',
+        startedAt,
+        durationMs: Date.now() - startMs,
+        error: errMsg,
+      });
+      console.error(`FAIL: ${label} -> ${errMsg}`);
     }
   }
 
-  const rules = fs.readFileSync(path.resolve('firestore.rules'), 'utf8');
-  const testEnv = await initializeTestEnvironment({
-    projectId: PROJECT_ID,
-    firestore: { rules },
-  });
+  let testEnv;
+  try {
+    const rules = fs.readFileSync(path.resolve('firestore.rules'), 'utf8');
+    testEnv = await initializeTestEnvironment({
+      projectId: PROJECT_ID,
+      firestore: { rules },
+    });
+  } catch (err) {
+    const msg = `Emulator initialization / rules load failed: ${err?.message || err}`;
+    collector.addError(msg);
+    writeRawResults(
+      rawResultsPath,
+      collector.snapshot({
+        startedAt: suiteStartedAt,
+        completedAt: new Date().toISOString(),
+        durationMs: Date.now() - suiteStartMs,
+        exitCode: 1,
+        runnerCompleted: false,
+      })
+    );
+    throw err;
+  }
 
+  let fatalError = null;
   try {
     await testEnv.withSecurityRulesDisabled(async (ctx) => {
       const db = ctx.firestore();
@@ -168,12 +253,12 @@ async function main() {
     });
 
     // ── SECTION 1: Application payload compatibility & parent-case validation ──
-    await runCase('Senior & active junior create hearings with full store.tsx payload (null & missing deletedAt)', async () => {
+    await runCase(REGISTERED_TESTS[0], async () => {
       await assertSucceeds(setDoc(doc(seniorDb, `users/${SENIOR_UID}/hearings/h-s-full`), baseHearingPayload('case-active-null', '2026-05-15', SENIOR_UID, 'Senior Adv')));
       await assertSucceeds(setDoc(doc(juniorDb, `users/${SENIOR_UID}/hearings/h-j-full`), baseHearingPayload('case-legacy-no-deletedAt', '2024-02-29', JUNIOR_ACTIVE_UID, 'Junior Adv')));
-    });
+    }, 'security');
 
-    await runCase('Hearing update supports date changes, completed: true, updatedByName, and deleteField() optional removal', async () => {
+    await runCase(REGISTERED_TESTS[1], async () => {
       await assertSucceeds(setDoc(doc(seniorDb, `users/${SENIOR_UID}/hearings/h-upd-fields`), baseHearingPayload('case-active-null', '2026-05-15', SENIOR_UID, 'Senior Adv')));
       await assertSucceeds(updateDoc(doc(juniorDb, `users/${SENIOR_UID}/hearings/h-upd-fields`), {
         date: '2026-06-22',
@@ -185,35 +270,35 @@ async function main() {
         updatedByName: 'Junior Adv',
         updatedAt: serverTimestamp(),
       }));
-    });
+    }, 'security');
 
-    await runCase('Invalid Gregorian dates rejected (2026-02-29 non-leap & 2026-04-31)', async () => {
+    await runCase(REGISTERED_TESTS[2], async () => {
       await assertFails(setDoc(doc(seniorDb, `users/${SENIOR_UID}/hearings/h-bad-feb29`), baseHearingPayload('case-active-null', '2026-02-29', SENIOR_UID)));
       await assertFails(setDoc(doc(seniorDb, `users/${SENIOR_UID}/hearings/h-bad-apr31`), baseHearingPayload('case-active-null', '2026-04-31', SENIOR_UID)));
-    });
+    }, 'security');
 
-    await runCase('Soft-deleted, missing, and cross-workspace parent cases rejected', async () => {
+    await runCase(REGISTERED_TESTS[3], async () => {
       await assertFails(setDoc(doc(seniorDb, `users/${SENIOR_UID}/hearings/h-del-parent`), baseHearingPayload('case-deleted', '2026-05-15', SENIOR_UID)));
       await assertFails(setDoc(doc(seniorDb, `users/${SENIOR_UID}/hearings/h-missing-parent`), baseHearingPayload('does-not-exist', '2026-05-15', SENIOR_UID)));
       await assertFails(setDoc(doc(seniorDb, `users/${SENIOR_UID}/hearings/h-cross-ws`), baseHearingPayload('outsider-case-1', '2026-05-15', SENIOR_UID)));
-    });
+    }, 'security');
 
-    await runCase('Normal create cannot force completed: true', async () => {
+    await runCase(REGISTERED_TESTS[4], async () => {
       await assertFails(setDoc(doc(seniorDb, `users/${SENIOR_UID}/hearings/h-completed-create`), {
         ...baseHearingPayload('case-active-null', '2026-05-16', SENIOR_UID),
         completed: true,
       }));
-    });
+    }, 'security');
 
-    await runCase('Revoked junior and outsider denied reads and writes; active junior & senior reads succeed', async () => {
+    await runCase(REGISTERED_TESTS[5], async () => {
       await assertFails(getDocs(query(collection(revokedDb, `users/${SENIOR_UID}/hearings`), orderBy('date', 'asc'))));
       await assertFails(getDocs(query(collection(outsiderDb, `users/${SENIOR_UID}/hearings`), orderBy('date', 'asc'))));
       await assertFails(setDoc(doc(revokedDb, `users/${SENIOR_UID}/hearings/h-rev`), baseHearingPayload('case-active-null', '2026-05-18', JUNIOR_REVOKED_UID)));
       await assertSucceeds(getDocs(query(collection(juniorDb, `users/${SENIOR_UID}/hearings`), orderBy('date', 'asc'))));
       await assertSucceeds(getDocs(query(collection(seniorDb, `users/${SENIOR_UID}/hearings`), where('caseId', '==', 'case-active-null'))));
-    });
+    }, 'security');
 
-    await runCase('ownerId and caseId are immutable on hearing update', async () => {
+    await runCase(REGISTERED_TESTS[6], async () => {
       await assertSucceeds(setDoc(doc(seniorDb, `users/${SENIOR_UID}/hearings/h-immut`), baseHearingPayload('case-active-null', '2026-05-17', SENIOR_UID)));
       await assertFails(updateDoc(doc(juniorDb, `users/${SENIOR_UID}/hearings/h-immut`), {
         ownerId: OUTSIDER_UID,
@@ -225,15 +310,15 @@ async function main() {
         updatedByUid: JUNIOR_ACTIVE_UID,
         updatedAt: serverTimestamp(),
       }));
-    });
+    }, 'security');
 
     // ── SECTION 2: Receipt security & Application-matching receipt transactions ──
-    await runCase('Missing receipt transaction reads succeed for Senior & Active Junior', async () => {
+    await runCase(REGISTERED_TESTS[7], async () => {
       await assertSucceeds(getDoc(doc(seniorDb, `users/${SENIOR_UID}/hearingMutationReceipts/mut-nonexistent`)));
       await assertSucceeds(getDoc(doc(juniorDb, `users/${SENIOR_UID}/hearingMutationReceipts/mut-nonexistent`)));
-    });
+    }, 'security');
 
-    await runCase('Receipt anti-fabrication rejects standalone receipt, wrong hearing binding, and ID mismatch', async () => {
+    await runCase(REGISTERED_TESTS[8], async () => {
       await assertFails(setDoc(doc(seniorDb, `users/${SENIOR_UID}/hearingMutationReceipts/mut-fake`), makeReceiptPayload('mut-fake', 'addHearing', 'case-active-null', 'h-s-full', SENIOR_UID)));
 
       const wrongBindBatch = writeBatch(seniorDb);
@@ -245,9 +330,9 @@ async function main() {
       mismatchBatch.set(doc(seniorDb, `users/${SENIOR_UID}/hearings/h-s-mismatch`), baseHearingPayload('case-active-null', '2026-05-19', SENIOR_UID));
       mismatchBatch.set(doc(seniorDb, `users/${SENIOR_UID}/hearingMutationReceipts/mut-doc-id`), makeReceiptPayload('mut-different-field', 'addHearing', 'case-active-null', 'h-s-mismatch', SENIOR_UID));
       await assertFails(mismatchBatch.commit());
-    });
+    }, 'security');
 
-    await runCase('Senior atomic add/update/restoreComplete/delete receipt runTransaction lifecycle & immutability', async () => {
+    await runCase(REGISTERED_TESTS[9], async () => {
       const hRef = doc(seniorDb, `users/${SENIOR_UID}/hearings/h-tx-senior`);
       const rAdd = doc(seniorDb, `users/${SENIOR_UID}/hearingMutationReceipts/mut-tx-s-add`);
       const rUpd = doc(seniorDb, `users/${SENIOR_UID}/hearingMutationReceipts/mut-tx-s-upd`);
@@ -261,12 +346,10 @@ async function main() {
         tx.set(rAdd, makeReceiptPayload('mut-tx-s-add', 'addHearing', 'case-active-null', 'h-tx-senior', SENIOR_UID));
       }));
 
-      // Duplicate setDoc, updateDoc, and deleteDoc on existing receipt must all FAIL
       await assertFails(setDoc(rAdd, makeReceiptPayload('mut-tx-s-add', 'addHearing', 'case-active-null', 'h-tx-senior', SENIOR_UID)));
       await assertFails(updateDoc(rAdd, { caseId: 'case-legacy-no-deletedAt' }));
       await assertFails(deleteDoc(rAdd));
 
-      // Duplicate mutation replay sees existing receipt cleanly
       await assertSucceeds(runTransaction(seniorDb, async (tx) => {
         const rSnap = await tx.get(rAdd);
         assert.equal(rSnap.exists(), true);
@@ -289,13 +372,12 @@ async function main() {
         tx.set(rDel, makeReceiptPayload('mut-tx-s-del', 'deleteHearing', 'case-active-null', 'h-tx-senior', SENIOR_UID));
       }));
 
-      // Delete receipt remains readable after hearing removal, and cannot be deleted
       const persistedDel = await assertSucceeds(getDoc(rDel));
       assert.equal(persistedDel.exists(), true);
       await assertFails(deleteDoc(rDel));
-    });
+    }, 'security');
 
-    await runCase('Active Junior atomic add/update/delete receipt runTransaction lifecycle & restoreComplete denial', async () => {
+    await runCase(REGISTERED_TESTS[10], async () => {
       const hRef = doc(juniorDb, `users/${SENIOR_UID}/hearings/h-tx-junior`);
       const rAdd = doc(juniorDb, `users/${SENIOR_UID}/hearingMutationReceipts/mut-tx-j-add`);
       const rUpd = doc(juniorDb, `users/${SENIOR_UID}/hearingMutationReceipts/mut-tx-j-upd`);
@@ -312,7 +394,6 @@ async function main() {
         tx.set(rUpd, makeReceiptPayload('mut-tx-j-upd', 'updateHearing', 'case-active-null', 'h-tx-junior', JUNIOR_ACTIVE_UID));
       }));
 
-      // Junior CANNOT issue restoreComplete receipt
       await assertFails(runTransaction(juniorDb, async (tx) => {
         tx.update(hRef, { completed: true, updatedByUid: JUNIOR_ACTIVE_UID, updatedByName: 'Junior Adv', updatedAt: serverTimestamp() });
         tx.set(rRes, makeReceiptPayload('mut-tx-j-res', 'restoreComplete', 'case-active-null', 'h-tx-junior', JUNIOR_ACTIVE_UID));
@@ -326,28 +407,47 @@ async function main() {
       const persistedJDel = await assertSucceeds(getDoc(rDel));
       assert.equal(persistedJDel.exists(), true);
       await assertFails(deleteDoc(rDel));
-    });
+    }, 'security');
 
     // ── SECTION 3A: Application-matching hearing-only restore batches ──
-    for (const batchCount of [8, 10]) {
-      await runCase(`[APP-MATCH] Senior ${batchCount}-hearing-only batch across ${batchCount} distinct cases`, async () => {
-        const sBatch = writeBatch(seniorDb);
-        for (let i = 1; i <= batchCount; i++) {
-          sBatch.set(doc(seniorDb, `users/${SENIOR_UID}/hearings/sb-app-${batchCount}-${i}`), baseHearingPayload(`batch-case-${i}`, '2026-06-01', SENIOR_UID, 'Senior Adv'));
-        }
-        await assertSucceeds(sBatch.commit());
-      });
+    const appMatchSpecs = [
+      { idx: 11, batchCount: 8, actor: 'senior', db: seniorDb, uid: SENIOR_UID, name: 'Senior Adv', date: '2026-06-01', prefix: 'sb-app-8' },
+      { idx: 12, batchCount: 8, actor: 'junior', db: juniorDb, uid: JUNIOR_ACTIVE_UID, name: 'Junior Adv', date: '2026-06-02', prefix: 'jb-app-8' },
+      { idx: 13, batchCount: 10, actor: 'senior', db: seniorDb, uid: SENIOR_UID, name: 'Senior Adv', date: '2026-06-01', prefix: 'sb-app-10' },
+      { idx: 14, batchCount: 10, actor: 'junior', db: juniorDb, uid: JUNIOR_ACTIVE_UID, name: 'Junior Adv', date: '2026-06-02', prefix: 'jb-app-10' },
+    ];
 
-      await runCase(`[APP-MATCH] Active Junior ${batchCount}-hearing-only batch across ${batchCount} distinct cases`, async () => {
-        const jBatch = writeBatch(juniorDb);
-        for (let i = 1; i <= batchCount; i++) {
-          jBatch.set(doc(juniorDb, `users/${SENIOR_UID}/hearings/jb-app-${batchCount}-${i}`), baseHearingPayload(`batch-case-${i}`, '2026-06-02', JUNIOR_ACTIVE_UID, 'Junior Adv'));
+    for (const spec of appMatchSpecs) {
+      await runCase(REGISTERED_TESTS[spec.idx], async () => {
+        const batch = writeBatch(spec.db);
+        for (let i = 1; i <= spec.batchCount; i++) {
+          batch.set(doc(spec.db, `users/${SENIOR_UID}/hearings/${spec.prefix}-${i}`), baseHearingPayload(`batch-case-${i}`, spec.date, spec.uid, spec.name));
         }
-        await assertSucceeds(jBatch.commit());
-      });
+        try {
+          await assertSucceeds(batch.commit());
+          collector.recordAppMatchBatch({
+            batchSize: spec.batchCount,
+            actor: spec.actor,
+            operation: 'hearing-only restore batch',
+            outcome: 'succeeded',
+            passed: true,
+            error: null,
+          });
+        } catch (err) {
+          collector.recordAppMatchBatch({
+            batchSize: spec.batchCount,
+            actor: spec.actor,
+            operation: 'hearing-only restore batch',
+            outcome: 'failed',
+            passed: false,
+            error: err?.message || err,
+          });
+          throw err;
+        }
+      }, 'app-match');
     }
 
-    await runCase('[APP-MATCH] Batch atomicity rolls back all 8 writes on single soft-deleted parent violation', async () => {
+    await runCase(REGISTERED_TESTS[15], async () => {
       const mixedBatch = writeBatch(seniorDb);
       for (let i = 1; i <= 7; i++) {
         mixedBatch.set(doc(seniorDb, `users/${SENIOR_UID}/hearings/atomic-fail-${i}`), baseHearingPayload(`batch-case-${i}`, '2026-06-09', SENIOR_UID));
@@ -356,50 +456,120 @@ async function main() {
       await assertFails(mixedBatch.commit());
       const firstItem = await getDoc(doc(seniorDb, `users/${SENIOR_UID}/hearings/atomic-fail-1`));
       assert.equal(firstItem.exists(), false, 'No partial write allowed on failed batch');
-    });
+      collector.recordAppMatchBatch({
+        batchSize: 8,
+        actor: 'senior',
+        operation: 'mixed 7 active + 1 soft-deleted rollback atomicity',
+        outcome: 'rejected_atomically_zero_partial_writes',
+        passed: true,
+        error: null,
+      });
+    }, 'app-match');
 
     // ── SECTION 3B: Stress tests (combined hearing + receipt batches, not normal app behavior) ──
-    for (const stressCount of [4, 6]) {
-      await runCase(`[STRESS] Combined ${stressCount}-case hearing+receipt batch (Senior & Active Junior)`, async () => {
+    for (const [stressIdx, stressCount] of [[16, 4], [17, 6]]) {
+      await runCase(REGISTERED_TESTS[stressIdx], async () => {
         const sStress = writeBatch(seniorDb);
         for (let i = 1; i <= stressCount; i++) {
           sStress.set(doc(seniorDb, `users/${SENIOR_UID}/hearings/sstr-${stressCount}-${i}`), baseHearingPayload(`batch-case-${i}`, '2026-06-03', SENIOR_UID));
           sStress.set(doc(seniorDb, `users/${SENIOR_UID}/hearingMutationReceipts/mut-sstr-${stressCount}-${i}`), makeReceiptPayload(`mut-sstr-${stressCount}-${i}`, 'addHearing', `batch-case-${i}`, `sstr-${stressCount}-${i}`, SENIOR_UID));
         }
-        await assertSucceeds(sStress.commit());
+        try {
+          await assertSucceeds(sStress.commit());
+          collector.recordStressBatch({
+            batchSize: stressCount,
+            actor: 'senior',
+            operation: 'combined hearing+receipt batch',
+            observationType: 'assertion',
+            outcome: 'succeeded',
+            accessCallLimitHit: false,
+            error: null,
+          });
+        } catch (err) {
+          collector.recordStressBatch({
+            batchSize: stressCount,
+            actor: 'senior',
+            operation: 'combined hearing+receipt batch',
+            observationType: 'assertion',
+            outcome: 'denied',
+            accessCallLimitHit: /limit|evaluation|permission-denied/i.test(String(err?.message || err)),
+            error: err?.message || err,
+          });
+          throw err;
+        }
 
         const jStress = writeBatch(juniorDb);
         for (let i = 1; i <= stressCount; i++) {
           jStress.set(doc(juniorDb, `users/${SENIOR_UID}/hearings/jstr-${stressCount}-${i}`), baseHearingPayload(`batch-case-${i}`, '2026-06-04', JUNIOR_ACTIVE_UID));
           jStress.set(doc(juniorDb, `users/${SENIOR_UID}/hearingMutationReceipts/mut-jstr-${stressCount}-${i}`), makeReceiptPayload(`mut-jstr-${stressCount}-${i}`, 'addHearing', `batch-case-${i}`, `jstr-${stressCount}-${i}`, JUNIOR_ACTIVE_UID));
         }
-        await assertSucceeds(jStress.commit());
-      });
+        try {
+          await assertSucceeds(jStress.commit());
+          collector.recordStressBatch({
+            batchSize: stressCount,
+            actor: 'junior',
+            operation: 'combined hearing+receipt batch',
+            observationType: 'assertion',
+            outcome: 'succeeded',
+            accessCallLimitHit: false,
+            error: null,
+          });
+        } catch (err) {
+          collector.recordStressBatch({
+            batchSize: stressCount,
+            actor: 'junior',
+            operation: 'combined hearing+receipt batch',
+            observationType: 'assertion',
+            outcome: 'denied',
+            accessCallLimitHit: /limit|evaluation|permission-denied/i.test(String(err?.message || err)),
+            error: err?.message || err,
+          });
+          throw err;
+        }
+      }, 'stress');
     }
 
-    await runCase('[STRESS] Probe combined 8- and 10-case hearing+receipt batch access-call ceiling (reported only, rules unchanged)', async () => {
-      for (const stressCount of [8, 10]) {
-        const probeBatch = writeBatch(juniorDb);
-        for (let i = 1; i <= stressCount; i++) {
-          probeBatch.set(doc(juniorDb, `users/${SENIOR_UID}/hearings/jprobe-${stressCount}-${i}`), baseHearingPayload(`batch-case-${i}`, '2026-06-05', JUNIOR_ACTIVE_UID));
-          probeBatch.set(doc(juniorDb, `users/${SENIOR_UID}/hearingMutationReceipts/mut-jprobe-${stressCount}-${i}`), makeReceiptPayload(`mut-jprobe-${stressCount}-${i}`, 'addHearing', `batch-case-${i}`, `jprobe-${stressCount}-${i}`, JUNIOR_ACTIVE_UID));
-        }
-        try {
-          await probeBatch.commit();
-          console.log(`STRESS PROBE INFO: Junior combined ${stressCount}-case batch succeeded.`);
-        } catch (err) {
-          console.log(`STRESS PROBE INFO: Junior combined ${stressCount}-case batch rejected by Emulator as expected at 20-call ceiling (${err?.code || err?.message}).`);
-        }
+    // Observation-only ceiling probe (never counted as an assertion pass in tests[] or passedCount)
+    for (const stressCount of [8, 10]) {
+      const probeBatch = writeBatch(juniorDb);
+      for (let i = 1; i <= stressCount; i++) {
+        probeBatch.set(doc(juniorDb, `users/${SENIOR_UID}/hearings/jprobe-${stressCount}-${i}`), baseHearingPayload(`batch-case-${i}`, '2026-06-05', JUNIOR_ACTIVE_UID));
+        probeBatch.set(doc(juniorDb, `users/${SENIOR_UID}/hearingMutationReceipts/mut-jprobe-${stressCount}-${i}`), makeReceiptPayload(`mut-jprobe-${stressCount}-${i}`, 'addHearing', `batch-case-${i}`, `jprobe-${stressCount}-${i}`, JUNIOR_ACTIVE_UID));
       }
-    });
+      try {
+        await probeBatch.commit();
+        collector.recordStressBatch({
+          batchSize: stressCount,
+          actor: 'junior',
+          operation: 'combined hearing+receipt ceiling probe',
+          observationType: 'probe',
+          outcome: 'succeeded',
+          accessCallLimitHit: false,
+          error: null,
+        });
+        console.log(`STRESS PROBE INFO: Junior combined ${stressCount}-case batch succeeded.`);
+      } catch (err) {
+        const errMsg = `${err?.code || ''} ${err?.message || err}`.trim();
+        collector.recordStressBatch({
+          batchSize: stressCount,
+          actor: 'junior',
+          operation: 'combined hearing+receipt ceiling probe',
+          observationType: 'probe',
+          outcome: 'denied_at_ceiling',
+          accessCallLimitHit: true,
+          error: errMsg,
+        });
+        console.log(`STRESS PROBE INFO: Junior combined ${stressCount}-case batch rejected by Emulator as expected at 20-call ceiling (${errMsg}).`);
+      }
+    }
 
     // ── SECTION 4: Financial privacy & overlapping concurrency ──
-    await runCase('Financial isolation denies junior and allows senior', async () => {
+    await runCase(REGISTERED_TESTS[18], async () => {
       await assertFails(getDoc(doc(juniorDb, `users/${SENIOR_UID}/caseFinances/case-active-null`)));
       await assertSucceeds(getDoc(doc(seniorDb, `users/${SENIOR_UID}/caseFinances/case-active-null`)));
-    });
+    }, 'security');
 
-    await runCase('Overlapping concurrent runTransaction updates from Senior & Junior keep valid final state and single receipt per commit', async () => {
+    await runCase(REGISTERED_TESTS[19], async () => {
       const hConcRefSenior = doc(seniorDb, `users/${SENIOR_UID}/hearings/h-overlap-1`);
       const hConcRefJunior = doc(juniorDb, `users/${SENIOR_UID}/hearings/h-overlap-1`);
       await assertSucceeds(setDoc(hConcRefSenior, baseHearingPayload('case-active-null', '2026-07-01', SENIOR_UID, 'Senior Adv')));
@@ -437,13 +607,30 @@ async function main() {
       const finalDoc = await getDoc(hConcRefSenior);
       assert.equal(finalDoc.exists(), true);
       assert.ok(['Commit A', 'Commit B'].includes(finalDoc.data().notes));
-    });
+    }, 'concurrency');
 
-    console.log(`EMULATOR SUMMARY -> Passed: ${passedCount}, Failed: ${failedCount}`);
+    console.log(`EMULATOR SUMMARY -> Passed: ${passedCount}, Failed: ${failedCount}, Registered: ${REGISTERED_TESTS.length}`);
     if (failedCount > 0) {
       process.exitCode = 1;
     }
+  } catch (err) {
+    fatalError = err;
+    collector.addError(`Unexpected suite execution error: ${err?.message || err}`);
+    process.exitCode = 1;
+    throw err;
   } finally {
+    const completedMs = Date.now();
+    const finalExitCode = fatalError || failedCount > 0 ? 1 : 0;
+    writeRawResults(
+      rawResultsPath,
+      collector.snapshot({
+        startedAt: suiteStartedAt,
+        completedAt: new Date(completedMs).toISOString(),
+        durationMs: completedMs - suiteStartMs,
+        exitCode: finalExitCode,
+        runnerCompleted: !fatalError,
+      })
+    );
     await testEnv.cleanup();
   }
 }

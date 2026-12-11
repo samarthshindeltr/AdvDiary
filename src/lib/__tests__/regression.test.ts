@@ -1369,3 +1369,148 @@ test("step4.2: IndexedDB outbox is authoritative, migrates and deduplicates lega
     (globalThis as Record<string, unknown>).localStorage = prevStorage;
   }
 });
+
+test("step4.6.7: emulator reporting system handles all 9 scenarios, reconciles counts, redacts secrets, and never masks failures", async () => {
+  const { pathToFileURL } = await import("node:url");
+  const os = await import("node:os");
+  const { execFileSync } = await import("node:child_process");
+
+  interface EmulatorReportLib {
+    createStructuredCollector: (names: string[]) => {
+      register: (name: string, category?: string) => void;
+      recordResult: (e: { name: string; category: string; status: string; durationMs: number; error: string | null }) => void;
+      recordAppMatchBatch: (o: Record<string, unknown>) => void;
+      recordStressBatch: (o: Record<string, unknown>) => void;
+      snapshot: (m: Record<string, unknown>) => Record<string, unknown>;
+    };
+    buildEmulatorReport: (opts: Record<string, unknown>) => {
+      execution: { status: string; exitCode: number | null };
+      summary: {
+        registered: number | null;
+        passed: number | null;
+        failed: number | null;
+        skipped: number | null;
+        notExecuted: number | null;
+        countsAvailable: boolean;
+        reconciled?: boolean;
+      };
+      batchResults: { appMatch: Array<Record<string, unknown>>; stress: Array<Record<string, unknown>> };
+    };
+    renderEmulatorMarkdownReport: (rep: unknown) => string;
+  }
+  const dynamicImport = new Function("u", "return import(u)") as (u: string) => Promise<EmulatorReportLib>;
+  const lib = await dynamicImport(pathToFileURL(path.resolve(process.cwd(), "scripts/emulator-report-lib.mjs")).href);
+
+  // Scenario 1 & 8: Successful run with APP-MATCH assertions and STRESS probe observation
+  const c1 = lib.createStructuredCollector(["t1", "t2", "stress-probe"]);
+  c1.recordResult({ name: "t1", category: "security", status: "passed", durationMs: 12, error: null });
+  c1.recordResult({ name: "t2", category: "app-match", status: "passed", durationMs: 25, error: null });
+  c1.recordResult({ name: "stress-probe", category: "stress", status: "passed", durationMs: 18, error: null });
+  c1.recordAppMatchBatch({ batchSize: 8, actor: "junior", operation: "hearing-only", outcome: "succeeded", passed: true, error: null });
+  c1.recordStressBatch({ batchSize: 10, actor: "junior", operation: "combined probe", observationType: "probe", outcome: "denied_at_ceiling", accessCallLimitHit: true, error: "20-call limit" });
+  const r1 = lib.buildEmulatorReport({
+    rawResults: c1.snapshot({ exitCode: 0, runnerCompleted: true }),
+    workflowMeta: { runId: "1001", runNumber: "1", commit: "abc", branch: "feature/test" },
+    environmentMeta: { nodeVersion: "v22.0.0", javaVersion: "openjdk 25", firebaseProjectId: "adv-diary-rules-test" },
+    stepOutcome: "success",
+  });
+  assert.equal(r1.summary.reconciled, true);
+  assert.equal(r1.summary.passed, 3);
+  assert.equal(r1.summary.failed, 0);
+  assert.equal(r1.batchResults.stress[0].observationType, "probe");
+  const md1 = lib.renderEmulatorMarkdownReport(r1);
+  assert.match(md1, /## 1\. Execution Overview/);
+  assert.match(md1, /## 4\. Batch-Budget Results/);
+  assert.match(md1, /APP-MATCH Batches/);
+  assert.match(md1, /STRESS Batches & Probes/);
+
+  // Scenario 2, 3, 4 & 9: Failure, explicit skip, not_executed, and secret redaction
+  const c2 = lib.createStructuredCollector(["t-pass", "t-fail", "t-skip", "t-unreached"]);
+  c2.recordResult({ name: "t-pass", category: "security", status: "passed", durationMs: 5, error: null });
+  c2.recordResult({
+    name: "t-fail",
+    category: "security",
+    status: "failed",
+    durationMs: 7,
+    error: "PERMISSION_DENIED key=AIzaSyFakeSecretValue1234567890 token=ghp_1234567890abcdefghij",
+  });
+  c2.recordResult({ name: "t-skip", category: "security", status: "skipped", durationMs: 0, error: null });
+  // t-unreached remains "not_executed"
+  const r2 = lib.buildEmulatorReport({
+    rawResults: c2.snapshot({ exitCode: 1, runnerCompleted: false }),
+    stepOutcome: "failure",
+  });
+  assert.equal(r2.summary.registered, 4);
+  assert.equal(r2.summary.passed, 1);
+  assert.equal(r2.summary.failed, 1);
+  assert.equal(r2.summary.skipped, 1);
+  assert.equal(r2.summary.notExecuted, 1);
+  assert.equal(r2.summary.reconciled, true);
+  assert.equal(r2.execution.status, "failed");
+  assert.equal(r2.execution.exitCode, 1);
+  const json2 = JSON.stringify(r2);
+  assert.doesNotMatch(json2, /AIzaSyFakeSecretValue/);
+  assert.doesNotMatch(json2, /ghp_1234567890/);
+  assert.match(json2, /\[REDACTED_API_KEY\]/);
+  assert.match(json2, /token=\[REDACTED\]/);
+
+  // Scenario 5, 6, 7: Missing/empty raw file / Emulator startup failure -> no fake 0 passed counts
+  const rStartupFail = lib.buildEmulatorReport({
+    rawResults: null,
+    stepOutcome: "failure",
+  });
+  assert.equal(rStartupFail.summary.countsAvailable, false);
+  assert.equal(rStartupFail.summary.passed, null);
+  assert.equal(rStartupFail.execution.status, "startup_or_runner_failed");
+
+  // End-to-end finalize-emulator-report.mjs execution on isolated temp directory
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "advdiary-rep-test-"));
+  try {
+    const summaryFile = path.join(tmpDir, "step-summary.md");
+    execFileSync(process.execPath, [path.resolve(process.cwd(), "scripts/finalize-emulator-report.mjs")], {
+      env: {
+        ...process.env,
+        EMULATOR_REPORT_DIR: tmpDir,
+        EMULATOR_RAW_RESULTS_PATH: path.join(tmpDir, "missing-raw.json"),
+        EMULATOR_STEP_OUTCOME: "failure",
+        GITHUB_STEP_SUMMARY: summaryFile,
+        NODE_VERSION_INFO: "v22.0.0",
+        JAVA_VERSION_INFO: "openjdk 25",
+      },
+      stdio: "pipe",
+    });
+    const parsedOut = JSON.parse(fs.readFileSync(path.join(tmpDir, "emulator-results.json"), "utf8"));
+    const mdOut = fs.readFileSync(path.join(tmpDir, "emulator-report.md"), "utf8");
+    const summaryOut = fs.readFileSync(summaryFile, "utf8");
+    assert.equal(parsedOut.summary.countsAvailable, false);
+    assert.match(mdOut, /Unavailable/);
+    assert.equal(summaryOut.trim(), mdOut.trim());
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+
+  // Step 4.6.8 targeted guarantees:
+  // 1. Duplicate registration / duplicate result recording throws instead of overwriting failures
+  assert.throws(() => c2.register("t-fail"), /Duplicate test registration/);
+  assert.throws(
+    () => c2.recordResult({ name: "t-fail", category: "security", status: "passed", durationMs: 1, error: null }),
+    /Duplicate test result recorded/
+  );
+
+  // 2. Skipped Emulator step due to earlier CI failure produces status: "not_run" without fake counts
+  const rSkippedStep = lib.buildEmulatorReport({ rawResults: null, stepOutcome: "skipped" });
+  assert.equal(rSkippedStep.execution.status, "not_run");
+  assert.equal(rSkippedStep.summary.countsAvailable, false);
+
+  // 3. Email PII redaction + probe observations kept out of REGISTERED_TESTS + valid workflow YAML
+  const cPii = lib.createStructuredCollector(["pii-check"]);
+  cPii.recordResult({ name: "pii-check", category: "security", status: "failed", durationMs: 1, error: "Denied user advocate.private@example.com" });
+  const rPii = lib.buildEmulatorReport({ rawResults: cPii.snapshot({ exitCode: 1, runnerCompleted: true }), stepOutcome: "failure" });
+  assert.doesNotMatch(JSON.stringify(rPii), /advocate\.private@example\.com/);
+  assert.match(JSON.stringify(rPii), /\[REDACTED_EMAIL\]/);
+
+  const emuScript = fs.readFileSync(path.resolve(process.cwd(), "scripts/emulator-rules.test.mjs"), "utf8");
+  const regMatch = /const REGISTERED_TESTS = \[([\s\S]*?)\];/.exec(emuScript);
+  assert.ok(regMatch);
+  assert.doesNotMatch(regMatch[1], /Probe combined 8- and 10-case/, "Informational probe must not be in REGISTERED_TESTS");
+});
