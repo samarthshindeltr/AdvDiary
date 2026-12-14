@@ -30,6 +30,7 @@ import {
   mergeConflictingCases,
   mergeConflictingFinances,
   mergeConflictingHearings,
+  migrateLegacyCaseFinanceTransaction,
   RECEIPT_RETENTION_POLICY,
   removeAndVerifyPendingRecalcAsync,
   replayUpdateHearingTransaction,
@@ -1773,4 +1774,153 @@ test("replayUpdateHearingTransaction writes hearing, receipt, and junior hearing
   const storeSrc = fs.readFileSync(path.resolve(process.cwd(), "src/lib/store.tsx"), "utf8");
   assert.match(storeSrc, /replayUpdateHearingTransaction\(\{/);
   assert.match(storeSrc, /caseActivityDoc\(wsId,\s*item\.mutationId\)/);
+});
+
+test("migrateLegacyCaseFinanceTransaction handles A-G: atomic create, newer-value preservation, partial backfill, idempotency, rollback, concurrency, and Senior-only guard", async () => {
+  // A. Legacy case with no finance document -> creates caseFinances and removes legacy fields
+  {
+    const caseDoc: Record<string, unknown> | null = { clientName: "A", fee: 5000, feesPaid: 2000 };
+    let financeDoc: Record<string, unknown> | null = null;
+    const res = await migrateLegacyCaseFinanceTransaction({
+      getCaseDoc: async () => caseDoc,
+      getFinanceDoc: async () => financeDoc,
+      writeFinanceDoc: (patch, merge) => {
+        assert.equal(merge, false);
+        financeDoc = { ...patch };
+      },
+      clearLegacyCaseFields: () => {
+        if (caseDoc) {
+          delete caseDoc.fee;
+          delete caseDoc.feesPaid;
+        }
+      },
+    });
+    assert.equal(res, "migrated");
+    assert.deepEqual(financeDoc, { fee: 5000, feesPaid: 2000 });
+    assert.equal("fee" in (caseDoc || {}), false);
+    assert.equal("feesPaid" in (caseDoc || {}), false);
+  }
+
+  // B. Existing finance document with newer values -> never overwritten; legacy fields removed
+  {
+    const caseDoc: Record<string, unknown> | null = { clientName: "B", fee: 1000, feesPaid: 500 };
+    const financeDoc: Record<string, unknown> = { caseId: "c-b", fee: 9000, feesPaid: 4500 };
+    let financeWriteCount = 0;
+    const res = await migrateLegacyCaseFinanceTransaction({
+      getCaseDoc: async () => caseDoc,
+      getFinanceDoc: async () => financeDoc,
+      writeFinanceDoc: () => {
+        financeWriteCount += 1;
+      },
+      clearLegacyCaseFields: () => {
+        if (caseDoc) {
+          delete caseDoc.fee;
+          delete caseDoc.feesPaid;
+        }
+      },
+    });
+    assert.equal(res, "cleaned_stale_only");
+    assert.equal(financeWriteCount, 0);
+    assert.equal(financeDoc.fee, 9000);
+    assert.equal(financeDoc.feesPaid, 4500);
+    assert.equal("fee" in (caseDoc || {}), false);
+    assert.equal("feesPaid" in (caseDoc || {}), false);
+  }
+
+  // C. Partial finance document (including 0) -> preserves existing field and backfills only missing field
+  {
+    const caseDoc: Record<string, unknown> | null = { clientName: "C", fee: 3000, feesPaid: 1200 };
+    let financeDoc: Record<string, unknown> = { caseId: "c-c", fee: 0 };
+    let mergeFlag: boolean | null = null;
+    const res = await migrateLegacyCaseFinanceTransaction({
+      getCaseDoc: async () => caseDoc,
+      getFinanceDoc: async () => financeDoc,
+      writeFinanceDoc: (patch, merge) => {
+        mergeFlag = merge;
+        financeDoc = { ...financeDoc, ...patch };
+      },
+      clearLegacyCaseFields: () => {
+        if (caseDoc) {
+          delete caseDoc.fee;
+          delete caseDoc.feesPaid;
+        }
+      },
+    });
+    assert.equal(res, "backfilled");
+    assert.equal(mergeFlag, true);
+    assert.equal(financeDoc.fee, 0, "Existing fee: 0 must be preserved");
+    assert.equal(financeDoc.feesPaid, 1200, "Missing feesPaid must be backfilled");
+    assert.equal("fee" in (caseDoc || {}), false);
+    assert.equal("feesPaid" in (caseDoc || {}), false);
+
+    // D. Idempotency -> repeated run exits with zero writes
+    let repeatedWrites = 0;
+    const repeat = await migrateLegacyCaseFinanceTransaction({
+      getCaseDoc: async () => caseDoc,
+      getFinanceDoc: async () => financeDoc,
+      writeFinanceDoc: () => { repeatedWrites += 1; },
+      clearLegacyCaseFields: () => { repeatedWrites += 1; },
+    });
+    assert.equal(repeat, "no_legacy_fields");
+    assert.equal(repeatedWrites, 0);
+  }
+
+  // E. Transaction failure -> neither source nor destination is partially modified
+  {
+    const committedCase: Record<string, unknown> = { clientName: "E", fee: 2000, feesPaid: 100 };
+    const committedFinance: Record<string, unknown> | null = null;
+    let stagedFinance: Record<string, unknown> | null = null;
+    await assert.rejects(async () => {
+      await migrateLegacyCaseFinanceTransaction({
+        getCaseDoc: async () => committedCase,
+        getFinanceDoc: async () => committedFinance,
+        writeFinanceDoc: (patch) => {
+          stagedFinance = { ...patch };
+        },
+        clearLegacyCaseFields: () => {
+          throw new Error("SIMULATED_TX_ABORT");
+        },
+      });
+    }, /SIMULATED_TX_ABORT/);
+    assert.ok(stagedFinance !== null);
+    assert.equal(committedFinance, null);
+    assert.equal(committedCase.fee, 2000);
+    assert.equal(committedCase.feesPaid, 100);
+  }
+
+  // F. Concurrent execution -> serialized transaction retries never overwrite newer financial values
+  {
+    const sharedCase: Record<string, unknown> = { clientName: "F", fee: 1500, feesPaid: 500 };
+    const sharedFinance: Record<string, unknown> = { caseId: "c-f", fee: 8000, feesPaid: 6000 };
+    const runAtomicAttempt = async () => {
+      const cSnap = { ...sharedCase };
+      const fSnap = { ...sharedFinance };
+      return migrateLegacyCaseFinanceTransaction({
+        getCaseDoc: async () => cSnap,
+        getFinanceDoc: async () => fSnap,
+        writeFinanceDoc: (patch) => {
+          Object.assign(sharedFinance, patch);
+        },
+        clearLegacyCaseFields: () => {
+          delete sharedCase.fee;
+          delete sharedCase.feesPaid;
+        },
+      });
+    };
+    const [r1, r2] = await Promise.all([runAtomicAttempt(), runAtomicAttempt()]);
+    assert.ok([r1, r2].includes("cleaned_stale_only"));
+    assert.equal(sharedFinance.fee, 8000);
+    assert.equal(sharedFinance.feesPaid, 6000);
+    assert.equal("fee" in sharedCase, false);
+    assert.equal("feesPaid" in sharedCase, false);
+  }
+
+  // G. Senior-only guard in store.tsx & firestore.rules
+  {
+    const storeSrc = fs.readFileSync(path.resolve(process.cwd(), "src/lib/store.tsx"), "utf8");
+    const rulesSrc = fs.readFileSync(path.resolve(process.cwd(), "firestore.rules"), "utf8");
+    assert.match(storeSrc, /if\s*\(isSenior\s*&&\s*navigator\.onLine\)\s*\{[\s\S]*?migrateLegacyCaseFinanceTransaction\(/);
+    assert.doesNotMatch(storeSrc, /setDoc\(\s*caseFinanceDoc\(wsId,\s*c\.id\)/);
+    assert.match(rulesSrc, /match \/caseFinances\/\{caseId\}[\s\S]*?allow read, delete: if isWorkspaceOwner\(workspaceId\);/);
+  }
 });

@@ -50,6 +50,7 @@ const REGISTERED_TESTS = [
   'Legacy hearing subcollection rejects invalid Gregorian dates',
   'Legacy hearing subcollection rejects missing and soft-deleted parent cases',
   'Active Junior atomic updateHearing + receipt + caseActivity transaction and idempotent replay',
+  'Senior atomic lazy fee migration transaction preserves newer caseFinances and clears legacy fields (Junior denied)',
 ];
 
 function writeRawResults(rawPath, payload) {
@@ -898,6 +899,70 @@ async function main() {
         replayedWrites += 1;
       }));
       assert.equal(replayedWrites, 0);
+    }, 'functional');
+
+    await runCase(REGISTERED_TESTS[29], async () => {
+      const legacyCaseId = 'case-lazy-fee-mig-1';
+      await testEnv.withSecurityRulesDisabled(async (ctx) => {
+        const adminDb = ctx.firestore();
+        await setDoc(doc(adminDb, `users/${SENIOR_UID}/cases/${legacyCaseId}`), {
+          ownerId: SENIOR_UID,
+          clientName: 'Fee Migration Client',
+          caseNumber: 'FEE/1/2026',
+          court: 'HC',
+          status: 'Active',
+          deletedAt: null,
+          members: {},
+          memberIds: [],
+          fee: 1000,
+          feesPaid: 500,
+          createdByUid: SENIOR_UID,
+          updatedByUid: SENIOR_UID,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+        await setDoc(doc(adminDb, `users/${SENIOR_UID}/caseFinances/${legacyCaseId}`), {
+          caseId: legacyCaseId,
+          fee: 9000,
+          updatedAt: serverTimestamp(),
+        });
+      });
+
+      const cRef = doc(seniorDb, `users/${SENIOR_UID}/cases/${legacyCaseId}`);
+      const fRef = doc(seniorDb, `users/${SENIOR_UID}/caseFinances/${legacyCaseId}`);
+
+      // Junior cannot read or write caseFinances
+      await assertFails(getDoc(doc(juniorDb, `users/${SENIOR_UID}/caseFinances/${legacyCaseId}`)));
+      await assertFails(setDoc(doc(juniorDb, `users/${SENIOR_UID}/caseFinances/${legacyCaseId}`), {
+        caseId: legacyCaseId,
+        fee: 1,
+        updatedAt: serverTimestamp(),
+      }));
+
+      // Senior runs atomic transaction: preserves existing fee: 9000, backfills feesPaid: 500, deletes legacy case fields
+      await assertSucceeds(runTransaction(seniorDb, async (tx) => {
+        const [cSnap, fSnap] = await Promise.all([tx.get(cRef), tx.get(fRef)]);
+        const cData = cSnap.data() || {};
+        const fData = fSnap.exists() ? fSnap.data() : null;
+        if (fData && fData.fee === undefined && typeof cData.fee === 'number') {
+          tx.set(fRef, { caseId: legacyCaseId, fee: cData.fee, updatedAt: serverTimestamp() }, { merge: true });
+        }
+        if (fData && fData.feesPaid === undefined && typeof cData.feesPaid === 'number') {
+          tx.set(fRef, { caseId: legacyCaseId, feesPaid: cData.feesPaid, updatedAt: serverTimestamp() }, { merge: true });
+        }
+        tx.update(cRef, {
+          fee: deleteField(),
+          feesPaid: deleteField(),
+          updatedAt: serverTimestamp(),
+        });
+      }));
+
+      const cAfter = await getDoc(cRef);
+      const fAfter = await getDoc(fRef);
+      assert.equal(fAfter.data()?.fee, 9000);
+      assert.equal(fAfter.data()?.feesPaid, 500);
+      assert.equal('fee' in (cAfter.data() || {}), false);
+      assert.equal('feesPaid' in (cAfter.data() || {}), false);
     }, 'functional');
 
     console.log(`EMULATOR SUMMARY -> Passed: ${passedCount}, Failed: ${failedCount}, Registered: ${REGISTERED_TESTS.length}`);

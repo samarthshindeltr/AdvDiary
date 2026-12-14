@@ -870,3 +870,69 @@ export async function replayUpdateHearingTransaction(
   );
   return "committed";
 }
+
+export interface LegacyCaseFinanceTxArgs {
+  getCaseDoc: () => Promise<Record<string, unknown> | null>;
+  getFinanceDoc: () => Promise<Record<string, unknown> | null>;
+  writeFinanceDoc: (patch: { fee?: number; feesPaid?: number }, merge: boolean) => void;
+  clearLegacyCaseFields: () => void;
+}
+
+export type LegacyCaseFinanceMigrationResult =
+  | "missing_case"
+  | "no_legacy_fields"
+  | "migrated"
+  | "backfilled"
+  | "cleaned_stale_only";
+
+/**
+ * Atomically migrate legacy fee/feesPaid fields from cases/{caseId} to caseFinances/{caseId}
+ * inside a single Firestore transaction without ever overwriting existing caseFinances values.
+ */
+export async function migrateLegacyCaseFinanceTransaction(
+  args: LegacyCaseFinanceTxArgs
+): Promise<LegacyCaseFinanceMigrationResult> {
+  // Perform all reads before any write to satisfy Firestore transaction rules.
+  const [caseData, financeData] = await Promise.all([
+    args.getCaseDoc(),
+    args.getFinanceDoc(),
+  ]);
+  if (!caseData) return "missing_case";
+
+  const hasLegacyFeeField = "fee" in caseData && caseData.fee !== undefined;
+  const hasLegacyFeesPaidField = "feesPaid" in caseData && caseData.feesPaid !== undefined;
+  if (!hasLegacyFeeField && !hasLegacyFeesPaidField) return "no_legacy_fields";
+
+  const legacyFee =
+    typeof caseData.fee === "number" && Number.isFinite(caseData.fee) ? caseData.fee : undefined;
+  const legacyFeesPaid =
+    typeof caseData.feesPaid === "number" && Number.isFinite(caseData.feesPaid)
+      ? caseData.feesPaid
+      : undefined;
+
+  if (!financeData) {
+    const initialPatch: { fee?: number; feesPaid?: number } = {};
+    if (legacyFee !== undefined) initialPatch.fee = legacyFee;
+    if (legacyFeesPaid !== undefined) initialPatch.feesPaid = legacyFeesPaid;
+    if (Object.keys(initialPatch).length > 0) {
+      args.writeFinanceDoc(initialPatch, false);
+    }
+    args.clearLegacyCaseFields();
+    return "migrated";
+  }
+
+  const backfillPatch: { fee?: number; feesPaid?: number } = {};
+  if (financeData.fee === undefined && legacyFee !== undefined) {
+    backfillPatch.fee = legacyFee;
+  }
+  if (financeData.feesPaid === undefined && legacyFeesPaid !== undefined) {
+    backfillPatch.feesPaid = legacyFeesPaid;
+  }
+
+  const hasBackfill = Object.keys(backfillPatch).length > 0;
+  if (hasBackfill) {
+    args.writeFinanceDoc(backfillPatch, true);
+  }
+  args.clearLegacyCaseFields();
+  return hasBackfill ? "backfilled" : "cleaned_stale_only";
+}

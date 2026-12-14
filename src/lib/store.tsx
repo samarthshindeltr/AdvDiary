@@ -4,7 +4,7 @@ import {
   type ReactNode
 } from 'react';
 import {
-  collection, doc, getDocs, limit, onSnapshot, onSnapshotsInSync, setDoc, updateDoc,
+  collection, doc, getDocs, limit, onSnapshot, onSnapshotsInSync, setDoc,
   query, orderBy, serverTimestamp, Timestamp, where, writeBatch, runTransaction, deleteField,
   waitForPendingWrites, type Unsubscribe
 } from 'firebase/firestore';
@@ -42,6 +42,7 @@ import {
   mergeConflictingCases,
   mergeConflictingFinances,
   mergeConflictingHearings,
+  migrateLegacyCaseFinanceTransaction,
   normalizeOutboxHearingTargetId,
   removeAndVerifyPendingRecalcAsync,
   removePendingCompletionAsync,
@@ -1338,7 +1339,7 @@ export function DataProvider({ children }: { children: ReactNode }) {
       latestCasesSnapshot = newCases;
       latestCasesRef.current = newCases;
 
-      // Non-destructive lazy migration of any legacy fee/feesPaid fields from shared case docs to caseFinances
+      // Atomic non-destructive lazy migration of any legacy fee/feesPaid fields from shared case docs to caseFinances
       if (isSenior && navigator.onLine) {
         for (const c of newCases) {
           if (
@@ -1348,15 +1349,31 @@ export function DataProvider({ children }: { children: ReactNode }) {
             migratedCasesRef.current.add(c.id);
             void (async () => {
               try {
-                await setDoc(
-                  caseFinanceDoc(wsId, c.id),
-                  buildFinanceFirestoreDoc(c.id, { fee: c.fee, feesPaid: c.feesPaid }),
-                  { merge: true }
-                );
-                await updateDoc(caseDoc(wsId, c.id), {
-                  fee: deleteField(),
-                  feesPaid: deleteField(),
-                  updatedAt: serverTimestamp(),
+                await runTransaction(db, async (tx) => {
+                  const cRef = caseDoc(wsId, c.id);
+                  const fRef = caseFinanceDoc(wsId, c.id);
+                  const [cSnap, fSnap] = await Promise.all([tx.get(cRef), tx.get(fRef)]);
+                  await migrateLegacyCaseFinanceTransaction({
+                    getCaseDoc: async () =>
+                      cSnap.exists() ? (cSnap.data() as Record<string, unknown>) : null,
+                    getFinanceDoc: async () =>
+                      fSnap.exists() ? (fSnap.data() as Record<string, unknown>) : null,
+                    writeFinanceDoc: (patch, merge) => {
+                      const payload = buildFinanceFirestoreDoc(c.id, patch);
+                      if (merge) {
+                        tx.set(fRef, payload, { merge: true });
+                      } else {
+                        tx.set(fRef, payload);
+                      }
+                    },
+                    clearLegacyCaseFields: () => {
+                      tx.update(cRef, {
+                        fee: deleteField(),
+                        feesPaid: deleteField(),
+                        updatedAt: serverTimestamp(),
+                      });
+                    },
+                  });
                 });
               } catch {
                 migratedCasesRef.current.delete(c.id);
