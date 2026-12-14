@@ -14,6 +14,7 @@ import { formatINR, getCaseFeeSummary, parseFeeInput } from "../fees";
 import {
   applyOutboxOverlay,
   areFirestoreTimestampsEqual,
+  buildHearingUpdatedActivity,
   canSafelyCompleteRestoredHearing,
   commitOutboxRemovalAndEnqueueRecalcAsync,
   enqueueAndVerifyPendingRecalcAsync,
@@ -31,6 +32,7 @@ import {
   mergeConflictingHearings,
   RECEIPT_RETENTION_POLICY,
   removeAndVerifyPendingRecalcAsync,
+  replayUpdateHearingTransaction,
   resolveNextHearingDateFromServer,
   saveOutboxAsync,
   shouldRestoreFinanceRecord,
@@ -1644,4 +1646,131 @@ test("step4.9 Task A: durable offline outbox serializes concurrent writes, verif
   const storeSrc = fs.readFileSync(path.resolve(process.cwd(), "src/lib/store.tsx"), "utf8");
   assert.doesNotMatch(storeSrc, /void saveOutboxAsync\(scopeKey, nextQueue\)/);
   assert.doesNotMatch(storeSrc, /void enqueuePendingRecalc\(scopeKey,[^\n]+\)\.catch\(\(\) => \{\}\)/);
+});
+
+test("replayUpdateHearingTransaction writes hearing, receipt, and junior hearing_updated activity atomically and idempotently", async () => {
+  const baseHearing: Hearing = {
+    id: "h-c29-test",
+    caseId: "c-c29-test",
+    date: "2026-12-20",
+    notes: "SYNTHETIC-HEARING-C2-RETEST",
+    completed: false,
+    createdAt: "2026-12-11T19:19:42.940Z",
+    updatedAt: "2026-12-12T22:40:35.989Z",
+  };
+  const juniorActor = { uid: "junior-uid-test", name: "Junior Advocate", role: "junior" as const };
+  const fakeTs = { _serverTimestamp: true };
+
+  // 1. Successful commit writes exactly 1 hearing update, 1 receipt, and 1 junior hearing_updated activity
+  let receiptExists = false;
+  let hearingUpdates = 0;
+  let receiptWrites = 0;
+  const activityWrites: Array<Record<string, unknown>> = [];
+
+  const first = await replayUpdateHearingTransaction({
+    caseId: baseHearing.caseId,
+    patch: { notes: "SYNTHETIC-HEARING-C2-OFFLINE-SYNC" },
+    baseUpdatedAtIso: baseHearing.updatedAt,
+    actor: juniorActor,
+    createdAt: fakeTs,
+    getReceiptExists: async () => receiptExists,
+    getServerHearing: async () => baseHearing,
+    updateHearing: () => {
+      hearingUpdates += 1;
+    },
+    setReceipt: () => {
+      receiptWrites += 1;
+      receiptExists = true;
+    },
+    setActivity: (payload) => {
+      activityWrites.push(payload as unknown as Record<string, unknown>);
+    },
+    onConflict: () => new Error("CONFLICT"),
+  });
+
+  assert.equal(first, "committed");
+  assert.equal(hearingUpdates, 1);
+  assert.equal(receiptWrites, 1);
+  assert.equal(activityWrites.length, 1);
+  assert.equal(activityWrites[0].action, "hearing_updated");
+  assert.equal(activityWrites[0].caseId, baseHearing.caseId);
+  assert.equal(activityWrites[0].actorUid, juniorActor.uid);
+  assert.equal(activityWrites[0].actorName, juniorActor.name);
+  assert.equal(activityWrites[0].actorRole, "junior");
+  assert.equal(activityWrites[0].summary, "Updated hearing (2026-12-20)");
+  assert.equal(activityWrites[0].createdAt, fakeTs);
+
+  // 2. Replaying the same mutation ID returns skipped_duplicate with zero additional writes
+  const replay = await replayUpdateHearingTransaction({
+    caseId: baseHearing.caseId,
+    patch: { notes: "SYNTHETIC-HEARING-C2-OFFLINE-SYNC" },
+    baseUpdatedAtIso: baseHearing.updatedAt,
+    actor: juniorActor,
+    createdAt: fakeTs,
+    getReceiptExists: async () => receiptExists,
+    getServerHearing: async () => baseHearing,
+    updateHearing: () => {
+      hearingUpdates += 1;
+    },
+    setReceipt: () => {
+      receiptWrites += 1;
+    },
+    setActivity: (payload) => {
+      activityWrites.push(payload as unknown as Record<string, unknown>);
+    },
+    onConflict: () => new Error("CONFLICT"),
+  });
+
+  assert.equal(replay, "skipped_duplicate");
+  assert.equal(hearingUpdates, 1);
+  assert.equal(receiptWrites, 1);
+  assert.equal(activityWrites.length, 1);
+
+  // 3. Conflict throws before any write (zero partial receipt or activity)
+  let conflictWrites = 0;
+  await assert.rejects(
+    () =>
+      replayUpdateHearingTransaction({
+        caseId: baseHearing.caseId,
+        patch: { notes: "LOCAL-CONFLICT-NOTE" },
+        baseUpdatedAtIso: "2026-12-11T00:00:00.000Z",
+        actor: juniorActor,
+        createdAt: fakeTs,
+        getReceiptExists: async () => false,
+        getServerHearing: async () => ({
+          ...baseHearing,
+          notes: "SERVER-NEWER-NOTE",
+          updatedAt: "2026-12-13T00:00:00.000Z",
+        }),
+        updateHearing: () => {
+          conflictWrites += 1;
+        },
+        setReceipt: () => {
+          conflictWrites += 1;
+        },
+        setActivity: () => {
+          conflictWrites += 1;
+        },
+        onConflict: () => new Error("HEARING_CONFLICT"),
+      }),
+    /HEARING_CONFLICT/
+  );
+  assert.equal(conflictWrites, 0);
+
+  // 4. Empty actor name falls back to "Advocate", and long summaries truncate to <= 300 chars
+  const fallbackActivity = buildHearingUpdatedActivity(
+    baseHearing.caseId,
+    { completed: false, date: "D".repeat(400) },
+    baseHearing.date,
+    { uid: "junior-uid-test", name: "   ", role: "junior" },
+    fakeTs
+  );
+  assert.equal(fallbackActivity.actorName, "Advocate");
+  assert.equal(fallbackActivity.actorRole, "junior");
+  assert.equal(fallbackActivity.summary.length, 300);
+
+  // 5. Verify store.tsx flushOutbox delegates updateHearing replay to replayUpdateHearingTransaction
+  const storeSrc = fs.readFileSync(path.resolve(process.cwd(), "src/lib/store.tsx"), "utf8");
+  assert.match(storeSrc, /replayUpdateHearingTransaction\(\{/);
+  assert.match(storeSrc, /caseActivityDoc\(wsId,\s*item\.mutationId\)/);
 });

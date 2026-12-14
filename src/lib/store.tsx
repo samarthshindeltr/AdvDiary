@@ -45,6 +45,7 @@ import {
   normalizeOutboxHearingTargetId,
   removeAndVerifyPendingRecalcAsync,
   removePendingCompletionAsync,
+  replayUpdateHearingTransaction,
   resolveNextHearingDateFromServer,
   saveCloudCacheAsync,
   saveConflicts,
@@ -942,20 +943,28 @@ export function DataProvider({ children }: { children: ReactNode }) {
             await runTransaction(db, async (tx) => {
               const rRef = hearingReceiptDoc(wsId, item.mutationId);
               const hRef = workspaceHearingDoc(wsId, hId);
+              const aRef = caseActivityDoc(wsId, item.mutationId);
               const [rSnap, snap] = await Promise.all([tx.get(rRef), tx.get(hRef)]);
-              if (rSnap.exists()) return;
-              if (!snap.exists()) {
-                if (hasConflictingHearingChanges(null, item.patch, false, item.baseUpdatedAtIso)) {
-                  throw new HearingConflictDetectedError(null);
-                }
-                return;
-              }
-              const serverH = docToHearing(hId, snap.data() as Record<string, unknown>);
-              if (hasConflictingHearingChanges(serverH, item.patch, false, item.baseUpdatedAtIso)) {
-                throw new HearingConflictDetectedError(serverH);
-              }
-              tx.update(hRef, buildCleanHearingPatch(item.patch, serverH, actor));
-              tx.set(rRef, buildReceiptDoc(wsId, item.mutationId, 'updateHearing', item.caseId, hId, actor.uid));
+              await replayUpdateHearingTransaction({
+                caseId: item.caseId,
+                patch: item.patch,
+                baseUpdatedAtIso: item.baseUpdatedAtIso,
+                actor,
+                createdAt: serverTimestamp(),
+                getReceiptExists: async () => rSnap.exists(),
+                getServerHearing: async () =>
+                  snap.exists() ? docToHearing(hId, snap.data() as Record<string, unknown>) : null,
+                updateHearing: (serverH) => {
+                  tx.update(hRef, buildCleanHearingPatch(item.patch, serverH, actor));
+                },
+                setReceipt: () => {
+                  tx.set(rRef, buildReceiptDoc(wsId, item.mutationId, 'updateHearing', item.caseId, hId, actor.uid));
+                },
+                setActivity: (payload) => {
+                  tx.set(aRef, payload);
+                },
+                onConflict: (serverH) => new HearingConflictDetectedError(serverH),
+              });
             });
             committed = true;
           } catch (err) {

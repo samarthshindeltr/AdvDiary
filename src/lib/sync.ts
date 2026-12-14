@@ -784,3 +784,89 @@ export function saveCloudCache(uid: string, cases: Case[], hearings: Hearing[]):
     // Ignore quota errors
   }
 }
+
+export interface ReplayActorMeta {
+  uid: string;
+  name: string;
+  role: "senior" | "junior";
+}
+
+export interface HearingUpdatedActivityPayload {
+  caseId: string;
+  action: "hearing_updated";
+  summary: string;
+  actorUid: string;
+  actorName: string;
+  actorRole: "senior" | "junior";
+  createdAt: unknown;
+}
+
+export function buildHearingUpdatedActivity(
+  caseId: string,
+  patch: Partial<Hearing>,
+  serverHearingDate: string,
+  actor: ReplayActorMeta,
+  createdAt: unknown
+): HearingUpdatedActivityPayload {
+  const safeActorName = (actor.name.trim() || "Advocate").slice(0, 100);
+  const rawSummary = patch.completed
+    ? `Marked hearing (${serverHearingDate}) completed`
+    : `Updated hearing (${patch.date || serverHearingDate})`;
+  return {
+    caseId,
+    action: "hearing_updated",
+    summary: rawSummary.slice(0, 300),
+    actorUid: actor.uid,
+    actorName: safeActorName,
+    actorRole: actor.role,
+    createdAt,
+  };
+}
+
+export interface UpdateHearingReplayTxArgs {
+  caseId: string;
+  patch: Partial<Hearing>;
+  baseUpdatedAtIso: string;
+  actor: ReplayActorMeta;
+  createdAt: unknown;
+  getReceiptExists: () => Promise<boolean>;
+  getServerHearing: () => Promise<Hearing | null>;
+  updateHearing: (serverHearing: Hearing) => void;
+  setReceipt: () => void;
+  setActivity: (payload: HearingUpdatedActivityPayload) => void;
+  onConflict: (serverHearing: Hearing | null) => Error;
+}
+
+export type UpdateHearingReplayResult = "committed" | "skipped_duplicate" | "missing";
+
+export async function replayUpdateHearingTransaction(
+  args: UpdateHearingReplayTxArgs
+): Promise<UpdateHearingReplayResult> {
+  // Always perform reads before any write to satisfy Firestore transaction rules.
+  const [receiptExists, serverHearing] = await Promise.all([
+    args.getReceiptExists(),
+    args.getServerHearing(),
+  ]);
+  if (receiptExists) return "skipped_duplicate";
+  if (!serverHearing) {
+    if (hasConflictingHearingChanges(null, args.patch, false, args.baseUpdatedAtIso)) {
+      throw args.onConflict(null);
+    }
+    return "missing";
+  }
+  if (hasConflictingHearingChanges(serverHearing, args.patch, false, args.baseUpdatedAtIso)) {
+    throw args.onConflict(serverHearing);
+  }
+  args.updateHearing(serverHearing);
+  args.setReceipt();
+  args.setActivity(
+    buildHearingUpdatedActivity(
+      args.caseId,
+      args.patch,
+      serverHearing.date,
+      args.actor,
+      args.createdAt
+    )
+  );
+  return "committed";
+}

@@ -31,7 +31,9 @@ service cloud.firestore {
     }
 
     function hasVerifiedEmail() {
-      return isSignedIn() && request.auth.token.email is string;
+      return isSignedIn()
+        && request.auth.token.email is string
+        && request.auth.token.email_verified == true;
     }
 
     function validStr(val, maxLen) {
@@ -401,12 +403,12 @@ service cloud.firestore {
               'createdAt', 'updatedAt'
             ])
             && request.resource.data.caseId == caseId
+            && validActiveParentCase(workspaceId, caseId)
             && (!('createdByUid' in request.resource.data) || request.resource.data.createdByUid == request.auth.uid)
             && (!('updatedByUid' in request.resource.data) || request.resource.data.updatedByUid == request.auth.uid)
             && request.resource.data.createdAt == request.time
             && request.resource.data.updatedAt == request.time
-            && validStr(request.resource.data.date, 10)
-            && request.resource.data.date.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$')
+            && validCalendarDate(request.resource.data.date)
             && request.resource.data.completed == false
             && validOptStr(request.resource.data, 'time', 20)
             && validOptStr(request.resource.data, 'notes', 2000)
@@ -415,6 +417,7 @@ service cloud.firestore {
             && validOptStr(request.resource.data, 'updatedByName', 100);
 
           allow update: if isWorkspaceMember(workspaceId)
+            && validActiveParentCase(workspaceId, resource.data.caseId)
             && hasOnlyFields(request.resource.data, [
               'caseId', 'date', 'time', 'notes', 'result', 'completed',
               'createdByUid', 'createdByName', 'updatedByUid', 'updatedByName',
@@ -425,8 +428,7 @@ service cloud.firestore {
             && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['createdByUid', 'createdByName'])
             && (!('updatedByUid' in request.resource.data) || request.resource.data.updatedByUid == request.auth.uid)
             && request.resource.data.updatedAt == request.time
-            && validStr(request.resource.data.date, 10)
-            && request.resource.data.date.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$')
+            && validCalendarDate(request.resource.data.date)
             && request.resource.data.completed is bool
             && validOptStr(request.resource.data, 'time', 20)
             && validOptStr(request.resource.data, 'notes', 2000)

@@ -41,6 +41,15 @@ const REGISTERED_TESTS = [
   '[STRESS] Combined 6-case hearing+receipt batch (Senior & Active Junior)',
   'Financial isolation denies junior and allows senior',
   'Overlapping concurrent runTransaction updates from Senior & Junior keep valid final state and single receipt per commit',
+  'Unauthenticated reads and writes denied across protected collections',
+  'Cross-workspace reads and writes denied for outsider and cross-tenant users',
+  'Cross-workspace invitations access, acceptance hijack, and tampering denied',
+  'Unauthorized caseActivity reads, financial-field injection, and mutations denied',
+  'Junior raw Firestore SDK reads and writes to caseFinances denied',
+  'Unverified-email users denied operations protected by hasVerifiedEmail()',
+  'Legacy hearing subcollection rejects invalid Gregorian dates',
+  'Legacy hearing subcollection rejects missing and soft-deleted parent cases',
+  'Active Junior atomic updateHearing + receipt + caseActivity transaction and idempotent replay',
 ];
 
 function writeRawResults(rawPath, payload) {
@@ -608,6 +617,288 @@ async function main() {
       assert.equal(finalDoc.exists(), true);
       assert.ok(['Commit A', 'Commit B'].includes(finalDoc.data().notes));
     }, 'concurrency');
+
+    // ── SECTION 5: Expanded Negative Security & Hardening Suite (Phase 4) ──
+    const unauthDb = testEnv.unauthenticatedContext().firestore();
+    const unverifiedDb = testEnv.authenticatedContext('unverified-user-1', {
+      email: 'unverified@example.com',
+      email_verified: false,
+    }).firestore();
+
+    await runCase(REGISTERED_TESTS[20], async () => {
+      await assertFails(getDoc(doc(unauthDb, `profiles/${SENIOR_UID}`)));
+      await assertFails(getDoc(doc(unauthDb, `workspaces/${SENIOR_UID}`)));
+      await assertFails(getDoc(doc(unauthDb, `userWorkspaces/${SENIOR_UID}`)));
+      await assertFails(getDoc(doc(unauthDb, `users/${SENIOR_UID}/cases/case-active-null`)));
+      await assertFails(getDoc(doc(unauthDb, `users/${SENIOR_UID}/caseFinances/case-active-null`)));
+      await assertFails(getDoc(doc(unauthDb, 'invitations/inv-1')));
+      await assertFails(setDoc(doc(unauthDb, `users/${SENIOR_UID}/hearings/unauth-h1`), baseHearingPayload('case-active-null', '2026-08-01', SENIOR_UID)));
+    }, 'security');
+
+    await runCase(REGISTERED_TESTS[21], async () => {
+      await assertFails(getDoc(doc(outsiderDb, `users/${SENIOR_UID}/cases/case-active-null`)));
+      await assertFails(setDoc(doc(outsiderDb, `users/${SENIOR_UID}/cases/x-ws-case`), {
+        ownerId: SENIOR_UID,
+        clientName: 'Cross WS',
+        caseNumber: 'X/1/2026',
+        court: 'HC',
+        status: 'Active',
+        deletedAt: null,
+        members: {},
+        memberIds: [],
+        createdByUid: OUTSIDER_UID,
+        updatedByUid: OUTSIDER_UID,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      }));
+      await assertFails(getDoc(doc(seniorDb, `users/${OUTSIDER_UID}/cases/outsider-case-1`)));
+    }, 'security');
+
+    await runCase(REGISTERED_TESTS[22], async () => {
+      await testEnv.withSecurityRulesDisabled(async (ctx) => {
+        const adminDb = ctx.firestore();
+        await setDoc(doc(adminDb, 'invitations/inv-target-1'), {
+          id: 'inv-target-1',
+          workspaceId: SENIOR_UID,
+          seniorName: 'Senior Adv',
+          seniorEmail: 'senior@example.com',
+          inviteeName: 'Target Junior',
+          inviteeEmail: 'junior@example.com',
+          status: 'pending',
+          createdBy: SENIOR_UID,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      });
+      await assertFails(getDoc(doc(outsiderDb, 'invitations/inv-target-1')));
+      await assertFails(updateDoc(doc(outsiderDb, 'invitations/inv-target-1'), {
+        status: 'accepted',
+        acceptedByUid: OUTSIDER_UID,
+        acceptedAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      }));
+      await assertFails(updateDoc(doc(juniorDb, 'invitations/inv-target-1'), {
+        workspaceId: OUTSIDER_UID,
+        status: 'accepted',
+        acceptedByUid: JUNIOR_ACTIVE_UID,
+        acceptedAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      }));
+      await assertFails(deleteDoc(doc(juniorDb, 'invitations/inv-target-1')));
+    }, 'security');
+
+    await runCase(REGISTERED_TESTS[23], async () => {
+      await assertFails(getDoc(doc(outsiderDb, `users/${SENIOR_UID}/caseActivity/act-1`)));
+      await assertFails(setDoc(doc(outsiderDb, `users/${SENIOR_UID}/caseActivity/act-outsider`), {
+        caseId: 'case-active-null',
+        action: 'case_updated',
+        summary: 'Tamper',
+        actorUid: OUTSIDER_UID,
+        actorName: 'Outsider',
+        actorRole: 'junior',
+        createdAt: serverTimestamp(),
+      }));
+      await assertFails(setDoc(doc(juniorDb, `users/${SENIOR_UID}/caseActivity/act-fin-leak`), {
+        caseId: 'case-active-null',
+        action: 'case_updated',
+        summary: 'Fee leak attempt',
+        fee: 5000,
+        actorUid: JUNIOR_ACTIVE_UID,
+        actorName: 'Junior',
+        actorRole: 'junior',
+        createdAt: serverTimestamp(),
+      }));
+      await assertSucceeds(setDoc(doc(juniorDb, `users/${SENIOR_UID}/caseActivity/act-ok-1`), {
+        caseId: 'case-active-null',
+        action: 'hearing_updated',
+        summary: 'Legitimate update',
+        actorUid: JUNIOR_ACTIVE_UID,
+        actorName: 'Junior Adv',
+        actorRole: 'junior',
+        createdAt: serverTimestamp(),
+      }));
+      await assertFails(updateDoc(doc(seniorDb, `users/${SENIOR_UID}/caseActivity/act-ok-1`), { summary: 'Mutated' }));
+      await assertFails(deleteDoc(doc(seniorDb, `users/${SENIOR_UID}/caseActivity/act-ok-1`)));
+    }, 'security');
+
+    await runCase(REGISTERED_TESTS[24], async () => {
+      await assertFails(getDoc(doc(juniorDb, `users/${SENIOR_UID}/caseFinances/case-active-null`)));
+      await assertFails(setDoc(doc(juniorDb, `users/${SENIOR_UID}/caseFinances/case-active-null`), {
+        caseId: 'case-active-null',
+        fee: 99999,
+        feesPaid: 1000,
+        updatedAt: serverTimestamp(),
+      }));
+      await assertFails(updateDoc(doc(juniorDb, `users/${SENIOR_UID}/caseFinances/case-active-null`), {
+        feesPaid: 1000,
+        updatedAt: serverTimestamp(),
+      }));
+      await assertFails(deleteDoc(doc(juniorDb, `users/${SENIOR_UID}/caseFinances/case-active-null`)));
+    }, 'security');
+
+    await runCase(REGISTERED_TESTS[25], async () => {
+      await testEnv.withSecurityRulesDisabled(async (ctx) => {
+        const adminDb = ctx.firestore();
+        await setDoc(doc(adminDb, 'invitations/inv-unverified-1'), {
+          id: 'inv-unverified-1',
+          workspaceId: SENIOR_UID,
+          seniorName: 'Senior Adv',
+          seniorEmail: 'senior@example.com',
+          inviteeName: 'Unverified User',
+          inviteeEmail: 'unverified@example.com',
+          status: 'pending',
+          createdBy: SENIOR_UID,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      });
+      await assertFails(setDoc(doc(unverifiedDb, 'profiles/unverified-user-1'), {
+        displayName: 'Unverified',
+        email: 'unverified@example.com',
+        updatedAt: serverTimestamp(),
+      }));
+      await assertFails(getDoc(doc(unverifiedDb, 'invitations/inv-unverified-1')));
+      await assertFails(updateDoc(doc(unverifiedDb, 'invitations/inv-unverified-1'), {
+        status: 'accepted',
+        acceptedByUid: 'unverified-user-1',
+        acceptedAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      }));
+      await assertFails(setDoc(doc(unverifiedDb, `workspaces/${SENIOR_UID}/members/unverified-user-1`), {
+        uid: 'unverified-user-1',
+        email: 'unverified@example.com',
+        displayName: 'Unverified',
+        role: 'junior',
+        status: 'active',
+        workspaceId: SENIOR_UID,
+        invitedBy: SENIOR_UID,
+        inviteId: 'inv-unverified-1',
+        joinedAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      }));
+    }, 'security');
+
+    await runCase(REGISTERED_TESTS[26], async () => {
+      await assertFails(setDoc(doc(seniorDb, `users/${SENIOR_UID}/cases/case-active-null/hearings/leg-bad-feb`), {
+        caseId: 'case-active-null',
+        date: '2026-02-29',
+        completed: false,
+        createdByUid: SENIOR_UID,
+        updatedByUid: SENIOR_UID,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      }));
+      await assertFails(setDoc(doc(seniorDb, `users/${SENIOR_UID}/cases/case-active-null/hearings/leg-bad-apr`), {
+        caseId: 'case-active-null',
+        date: '2026-04-31',
+        completed: false,
+        createdByUid: SENIOR_UID,
+        updatedByUid: SENIOR_UID,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      }));
+      await assertSucceeds(setDoc(doc(seniorDb, `users/${SENIOR_UID}/cases/case-active-null/hearings/leg-ok-1`), {
+        caseId: 'case-active-null',
+        date: '2026-08-15',
+        completed: false,
+        createdByUid: SENIOR_UID,
+        updatedByUid: SENIOR_UID,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      }));
+    }, 'security');
+
+    await runCase(REGISTERED_TESTS[27], async () => {
+      await assertFails(setDoc(doc(seniorDb, `users/${SENIOR_UID}/cases/case-missing-999/hearings/leg-missing-parent`), {
+        caseId: 'case-missing-999',
+        date: '2026-08-15',
+        completed: false,
+        createdByUid: SENIOR_UID,
+        updatedByUid: SENIOR_UID,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      }));
+      await assertFails(setDoc(doc(seniorDb, `users/${SENIOR_UID}/cases/case-deleted/hearings/leg-deleted-parent`), {
+        caseId: 'case-deleted',
+        date: '2026-08-15',
+        completed: false,
+        createdByUid: SENIOR_UID,
+        updatedByUid: SENIOR_UID,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      }));
+    }, 'security');
+
+    await runCase(REGISTERED_TESTS[28], async () => {
+      const mutId = 'mut-offline-junior-activity-1';
+      const hId = 'h-offline-junior-activity-1';
+      const caseId = 'case-active-null';
+      await testEnv.withSecurityRulesDisabled(async (ctx) => {
+        await setDoc(doc(ctx.firestore(), `users/${SENIOR_UID}/hearings/${hId}`), {
+          ownerId: SENIOR_UID,
+          caseId,
+          date: '2026-12-20',
+          notes: 'BEFORE-OFFLINE',
+          completed: false,
+          createdByUid: JUNIOR_ACTIVE_UID,
+          updatedByUid: JUNIOR_ACTIVE_UID,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      });
+
+      const hRef = doc(juniorDb, `users/${SENIOR_UID}/hearings/${hId}`);
+      const rRef = doc(juniorDb, `users/${SENIOR_UID}/hearingMutationReceipts/${mutId}`);
+      const aRef = doc(juniorDb, `users/${SENIOR_UID}/caseActivity/${mutId}`);
+
+      await assertSucceeds(runTransaction(juniorDb, async (tx) => {
+        const [rSnap, hSnap] = await Promise.all([tx.get(rRef), tx.get(hRef)]);
+        assert.equal(rSnap.exists(), false);
+        assert.equal(hSnap.exists(), true);
+        tx.update(hRef, {
+          notes: 'AFTER-OFFLINE-SYNC',
+          updatedByUid: JUNIOR_ACTIVE_UID,
+          updatedByName: 'Junior Advocate',
+          updatedAt: serverTimestamp(),
+        });
+        tx.set(rRef, {
+          ownerId: SENIOR_UID,
+          mutationId: mutId,
+          kind: 'updateHearing',
+          caseId,
+          hearingId: hId,
+          actorUid: JUNIOR_ACTIVE_UID,
+          createdAt: serverTimestamp(),
+        });
+        tx.set(aRef, {
+          caseId,
+          action: 'hearing_updated',
+          summary: 'Updated hearing (2026-12-20)',
+          actorUid: JUNIOR_ACTIVE_UID,
+          actorName: 'Junior Advocate',
+          actorRole: 'junior',
+          createdAt: serverTimestamp(),
+        });
+      }));
+
+      // Verify exact persisted docs
+      const hAfter = await getDoc(hRef);
+      const rAfter = await getDoc(rRef);
+      const aAfter = await getDoc(aRef);
+      assert.equal(hAfter.data()?.notes, 'AFTER-OFFLINE-SYNC');
+      assert.equal(rAfter.data()?.kind, 'updateHearing');
+      assert.equal(aAfter.data()?.action, 'hearing_updated');
+      assert.equal(aAfter.data()?.actorRole, 'junior');
+
+      // Replaying the same mutation ID skips cleanly when receipt already exists
+      let replayedWrites = 0;
+      await assertSucceeds(runTransaction(juniorDb, async (tx) => {
+        const [rSnap] = await Promise.all([tx.get(rRef), tx.get(hRef)]);
+        if (rSnap.exists()) return;
+        replayedWrites += 1;
+      }));
+      assert.equal(replayedWrites, 0);
+    }, 'functional');
 
     console.log(`EMULATOR SUMMARY -> Passed: ${passedCount}, Failed: ${failedCount}, Registered: ${REGISTERED_TESTS.length}`);
     if (failedCount > 0) {
