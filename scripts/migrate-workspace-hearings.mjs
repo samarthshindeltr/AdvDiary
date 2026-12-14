@@ -21,8 +21,12 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { execFileSync } from 'node:child_process';
-import { assertSafeIdentifier, resolveRollbackTargetProject, runRollbackWorkflow } from './rollback-lib.mjs';
+import {
+  assertSafeIdentifier,
+  resolveRollbackTargetProject,
+  runRollbackWorkflow,
+  verifyAdminCredentialPrincipal,
+} from './rollback-lib.mjs';
 
 const EXPECTED_PROJECT_ID = 'adv-diary-100ff';
 const MAX_BATCH_OPS = 250;
@@ -41,6 +45,7 @@ function parseArgs(argv) {
     targetEnv: '',
     allowStagingProject: '',
     allowProduction: false,
+    expectedPrincipal: '',
     confirmWrite: false,
     dryRunFlag: false,
     executeFlag: false,
@@ -69,6 +74,8 @@ function parseArgs(argv) {
     else if (token.startsWith('--allow-staging-project=')) args.allowStagingProject = token.slice('--allow-staging-project='.length);
     else if (token === '--allow-staging-project' && argv[i + 1]) args.allowStagingProject = argv[++i];
     else if (token === '--allow-production') args.allowProduction = true;
+    else if (token.startsWith('--expected-principal=')) args.expectedPrincipal = token.slice('--expected-principal='.length);
+    else if (token === '--expected-principal' && argv[i + 1]) args.expectedPrincipal = argv[++i];
     else if (token.startsWith('--batch-size=')) args.batchSize = Number(token.slice('--batch-size='.length));
     else if (token === '--batch-size' && argv[i + 1]) args.batchSize = Number(argv[++i]);
   }
@@ -220,25 +227,10 @@ function detectActivePrincipal(expectedProjectId, targetEnv) {
       credentialCheck: 'EMULATOR_MODE (no service account required)',
     };
   }
-  try {
-    const account = execFileSync('gcloud', ['config', 'get-value', 'account'], {
-      encoding: 'utf8',
-      stdio: ['ignore', 'pipe', 'ignore'],
-    }).trim();
-    if (account) {
-      return {
-        principal: account,
-        source: 'gcloud/ADC',
-        credentialCheck: 'ADC_DEFAULT (no GOOGLE_APPLICATION_CREDENTIALS file)',
-      };
-    }
-  } catch {
-    // Fallback if gcloud CLI is not on PATH
-  }
   return {
-    principal: 'ADC-default-identity',
+    principal: '(pending ADC token verification)',
     source: 'ADC',
-    credentialCheck: 'ADC_DEFAULT (no GOOGLE_APPLICATION_CREDENTIALS file)',
+    credentialCheck: 'ADC_PENDING_TOKEN_VERIFICATION',
   };
 }
 
@@ -371,6 +363,10 @@ async function main() {
     console.error(`ERROR: ${err?.message || err}`);
     process.exit(1);
   }
+  if (activeTargetEnv === 'production' && (!args.expectedPrincipal || !args.expectedPrincipal.trim())) {
+    console.error('ERROR: Production execution blocked: --expected-principal=<email> is required.');
+    process.exit(1);
+  }
 
   let identity;
   try {
@@ -409,19 +405,30 @@ async function main() {
   console.log(`Direction                  : ${args.rollback ? 'ROLLBACK (dest -> source)' : 'MIGRATE (source -> dest)'}`);
   console.log(`Journal file               : ${path.resolve(args.journal)}`);
 
-  let initializeApp, getFirestore;
+  let applicationDefault, initializeApp, getFirestore;
   try {
-    ({ initializeApp } = await import('firebase-admin/app'));
+    ({ applicationDefault, initializeApp } = await import('firebase-admin/app'));
     ({ getFirestore } = await import('firebase-admin/firestore'));
   } catch {
     console.error('ERROR: firebase-admin is not installed in this environment. Install it only in an isolated admin runner.');
     process.exit(2);
   }
 
-  const app = initializeApp({ projectId: activeProjectId });
+  const credential = activeTargetEnv === 'emulator' ? undefined : applicationDefault();
+  const app = credential
+    ? initializeApp({ credential, projectId: activeProjectId })
+    : initializeApp({ projectId: activeProjectId });
   if (app.options.projectId !== activeProjectId) {
     throw new Error(`Initialized Firebase App projectId "${app.options.projectId}" mismatch.`);
   }
+  const verifiedIdentity = await verifyAdminCredentialPrincipal({
+    credential,
+    targetEnv: activeTargetEnv,
+    expectedProjectId: activeProjectId,
+    expectedPrincipal: args.expectedPrincipal,
+    env: process.env,
+  });
+  console.log(`Verified Firebase Admin principal: ${verifiedIdentity.principal} (${verifiedIdentity.source})`);
   const db = getFirestore(app);
   const runId = `run_${Date.now()}_${crypto.randomUUID().slice(0, 8)}`;
 

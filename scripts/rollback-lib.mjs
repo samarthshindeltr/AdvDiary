@@ -915,3 +915,138 @@ export async function runRollbackWorkflow({
 
   return summary;
 }
+
+function sanitizeAuthErrorMessage(rawMessage, secretToken = '') {
+  let msg = typeof rawMessage === 'string' ? rawMessage : String(rawMessage || 'unknown error');
+  if (secretToken) {
+    msg = msg.split(secretToken).join('[REDACTED_TOKEN]');
+  }
+  msg = msg.replace(/Bearer\s+[A-Za-z0-9\-._~+/]+=*/gi, 'Bearer [REDACTED_TOKEN]');
+  msg = msg.replace(/ya29\.[A-Za-z0-9\-._~+/]+/g, '[REDACTED_TOKEN]');
+  msg = msg.replace(/access_token=[^&\s]+/gi, 'access_token=[REDACTED_TOKEN]');
+  return msg;
+}
+
+/**
+ * Verify the actual principal associated with the Firebase Admin credential instance
+ * via HTTPS POST to Google's OAuth2 tokeninfo endpoint (never placing tokens in URLs or errors).
+ */
+export async function verifyAdminCredentialPrincipal({
+  credential,
+  targetEnv,
+  expectedProjectId,
+  expectedPrincipal = '',
+  env = process.env,
+  fetchFn = globalThis.fetch,
+}) {
+  if (!['emulator', 'staging', 'production'].includes(targetEnv)) {
+    throw new Error(`Credential verification blocked: invalid targetEnv "${targetEnv}".`);
+  }
+  if (targetEnv !== 'emulator' && env.FIRESTORE_EMULATOR_HOST) {
+    throw new Error(
+      `Environment override blocked: FIRESTORE_EMULATOR_HOST is set while --target-env=${targetEnv}.`
+    );
+  }
+  for (const envKey of ['GOOGLE_CLOUD_PROJECT', 'GCLOUD_PROJECT']) {
+    const envVal = env[envKey];
+    if (envVal && envVal.trim() !== expectedProjectId) {
+      throw new Error(
+        `Environment override blocked: ${envKey}="${envVal}" != expected project "${expectedProjectId}".`
+      );
+    }
+  }
+  if (targetEnv === 'production') {
+    if (expectedProjectId !== EXPECTED_PROJECT_ID) {
+      throw new Error(
+        `Production project mismatch: expected "${EXPECTED_PROJECT_ID}", got "${expectedProjectId}".`
+      );
+    }
+    if (typeof expectedPrincipal !== 'string' || !expectedPrincipal.trim()) {
+      throw new Error(
+        'Production execution blocked: --expected-principal=<email> is required.'
+      );
+    }
+  }
+  if (targetEnv === 'emulator') {
+    return {
+      verified: true,
+      principal: 'emulator-local',
+      email: null,
+      sub: null,
+      source: 'FIRESTORE_EMULATOR_HOST',
+    };
+  }
+  if (!credential || typeof credential.getAccessToken !== 'function') {
+    throw new Error('Missing or invalid Firebase Admin credential instance.');
+  }
+
+  let accessToken = '';
+  try {
+    const tok = await credential.getAccessToken();
+    accessToken = typeof tok?.access_token === 'string' ? tok.access_token.trim() : '';
+  } catch (err) {
+    const safe = sanitizeAuthErrorMessage(err instanceof Error ? err.message : String(err), '');
+    throw new Error(`Credential token acquisition failed: ${safe}`);
+  }
+  if (!accessToken) {
+    throw new Error('Credential getAccessToken() returned an empty access token.');
+  }
+  if (typeof fetchFn !== 'function') {
+    throw new Error('Fetch implementation unavailable for token verification.');
+  }
+
+  let res;
+  try {
+    res = await fetchFn('https://oauth2.googleapis.com/tokeninfo', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({ access_token: accessToken }).toString(),
+    });
+  } catch (err) {
+    const safe = sanitizeAuthErrorMessage(err instanceof Error ? err.message : String(err), accessToken);
+    throw new Error(`Token verification network error: ${safe}`);
+  }
+
+  if (!res || !res.ok) {
+    const status = res && typeof res.status === 'number' ? res.status : 'unknown';
+    throw new Error(`Token verification failed with HTTP ${status}.`);
+  }
+
+  let info;
+  try {
+    info = await res.json();
+  } catch {
+    throw new Error('Token verification failed: invalid JSON response.');
+  }
+
+  const email = typeof info?.email === 'string' ? info.email.trim() : '';
+  const sub = typeof info?.sub === 'string' ? info.sub.trim() : '';
+  if (!email && !sub) {
+    throw new Error('Unverifiable ADC identity: tokeninfo missing both email and sub.');
+  }
+  if (email && (info?.email_verified === false || info?.email_verified === 'false')) {
+    throw new Error('Authenticated principal email is not verified.');
+  }
+
+  const cleanExpected = typeof expectedPrincipal === 'string' ? expectedPrincipal.trim() : '';
+  if (cleanExpected) {
+    if (!email) {
+      throw new Error(
+        'Unverifiable principal: tokeninfo response missing email for --expected-principal verification.'
+      );
+    }
+    if (email.toLowerCase() !== cleanExpected.toLowerCase()) {
+      throw new Error(
+        `Principal mismatch: authenticated as "${email}", expected "${cleanExpected}".`
+      );
+    }
+  }
+
+  return {
+    verified: true,
+    principal: email || sub,
+    email: email || null,
+    sub: sub || null,
+    source: 'firebase-admin-adc-tokeninfo',
+  };
+}

@@ -8,6 +8,7 @@ import {
   computeCanonicalHash,
   resolveRollbackTargetProject,
   runRollbackWorkflow,
+  verifyAdminCredentialPrincipal,
   verifyJournalAndManifest,
   verifyRollbackParity,
 } from './rollback-lib.mjs';
@@ -619,9 +620,16 @@ test('forward migration CLI: all 17 staging/prod/emulator fail-closed guards, cr
     assert.equal(prodWithoutAuth.status, 1);
     assert.match(prodWithoutAuth.stderr, /requires explicit --allow-production/);
 
-    // 7. Production with explicit authorization
-    const prodWithAuth = runCli(
+    // 7. Production with explicit authorization & expected principal
+    const prodWithoutExpectedPrincipal = runCli(
       ['--target-env=production', '--project=adv-diary-100ff', '--allow-production', '--workspace=ws-1'],
+      { GOOGLE_APPLICATION_CREDENTIALS: fakeProdCred }
+    );
+    assert.equal(prodWithoutExpectedPrincipal.status, 1);
+    assert.match(prodWithoutExpectedPrincipal.stderr, /--expected-principal=<email> is required/);
+
+    const prodWithAuth = runCli(
+      ['--target-env=production', '--project=adv-diary-100ff', '--allow-production', '--expected-principal=migrator@adv-diary-100ff.iam.gserviceaccount.com', '--workspace=ws-1'],
       { GOOGLE_APPLICATION_CREDENTIALS: fakeProdCred }
     );
     assert.ok(prodWithAuth.status === 0 || prodWithAuth.status === 2);
@@ -674,7 +682,7 @@ test('forward migration CLI: all 17 staging/prod/emulator fail-closed guards, cr
 
     // 12. Staging credentials used for production
     const stagingCredForProd = runCli(
-      ['--target-env=production', '--project=adv-diary-100ff', '--allow-production', '--workspace=ws-1'],
+      ['--target-env=production', '--project=adv-diary-100ff', '--allow-production', '--expected-principal=migrator@adv-diary-100ff.iam.gserviceaccount.com', '--workspace=ws-1'],
       { GOOGLE_APPLICATION_CREDENTIALS: fakeStagingCred }
     );
     assert.equal(stagingCredForProd.status, 1);
@@ -726,4 +734,248 @@ test('forward migration CLI: all 17 staging/prod/emulator fail-closed guards, cr
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('verifyAdminCredentialPrincipal: all 17 security, tokeninfo, sanitization, and fail-closed checks', async () => {
+  const secretToken = 'ya29.secret-test-access-token-XYZ987';
+  const expectedEmail = 'viewer-sa@adv-diary-100ff.iam.gserviceaccount.com';
+  const makeCred = (token = secretToken) => ({
+    getAccessToken: async () => ({ access_token: token }),
+  });
+  const makeFetch = (status, jsonBody, shouldThrow = null) => async (url, init) => {
+    assert.equal(url, 'https://oauth2.googleapis.com/tokeninfo');
+    assert.equal(init.method, 'POST');
+    assert.equal(init.headers['Content-Type'], 'application/x-www-form-urlencoded');
+    assert.match(init.body, /access_token=/);
+    if (shouldThrow) throw shouldThrow;
+    return {
+      ok: status >= 200 && status < 300,
+      status,
+      json: async () => jsonBody,
+    };
+  };
+
+  // 1 & 3. Correct expected principal (exact & case-insensitive) passes
+  const ok1 = await verifyAdminCredentialPrincipal({
+    credential: makeCred(),
+    targetEnv: 'production',
+    expectedProjectId: 'adv-diary-100ff',
+    expectedPrincipal: expectedEmail,
+    env: {},
+    fetchFn: makeFetch(200, { email: expectedEmail, sub: '12345', email_verified: 'true' }),
+  });
+  assert.equal(ok1.verified, true);
+  assert.equal(ok1.principal, expectedEmail);
+
+  const ok3 = await verifyAdminCredentialPrincipal({
+    credential: makeCred(),
+    targetEnv: 'production',
+    expectedProjectId: 'adv-diary-100ff',
+    expectedPrincipal: 'VIEWER-SA@ADV-DIARY-100FF.IAM.GSERVICEACCOUNT.COM',
+    env: {},
+    fetchFn: makeFetch(200, { email: expectedEmail, sub: '12345' }),
+  });
+  assert.equal(ok3.verified, true);
+
+  // 2. Unexpected principal fails closed
+  await assert.rejects(
+    () =>
+      verifyAdminCredentialPrincipal({
+        credential: makeCred(),
+        targetEnv: 'production',
+        expectedProjectId: 'adv-diary-100ff',
+        expectedPrincipal: expectedEmail,
+        env: {},
+        fetchFn: makeFetch(200, { email: 'attacker@example.com', sub: '999' }),
+      }),
+    /Principal mismatch/
+  );
+
+  // 4. Missing expected principal fails closed for production
+  await assert.rejects(
+    () =>
+      verifyAdminCredentialPrincipal({
+        credential: makeCred(),
+        targetEnv: 'production',
+        expectedProjectId: 'adv-diary-100ff',
+        expectedPrincipal: '',
+        env: {},
+        fetchFn: makeFetch(200, { email: expectedEmail }),
+      }),
+    /--expected-principal=<email> is required/
+  );
+
+  // 5. Missing credentials fails closed
+  await assert.rejects(
+    () =>
+      verifyAdminCredentialPrincipal({
+        credential: null,
+        targetEnv: 'production',
+        expectedProjectId: 'adv-diary-100ff',
+        expectedPrincipal: expectedEmail,
+        env: {},
+        fetchFn: makeFetch(200, { email: expectedEmail }),
+      }),
+    /Missing or invalid Firebase Admin credential/
+  );
+
+  // 6 & 16. getAccessToken() failure fails closed and never leaks token
+  await assert.rejects(
+    () =>
+      verifyAdminCredentialPrincipal({
+        credential: {
+          getAccessToken: async () => {
+            throw new Error(`OAuth failed for Bearer ${secretToken}`);
+          },
+        },
+        targetEnv: 'production',
+        expectedProjectId: 'adv-diary-100ff',
+        expectedPrincipal: expectedEmail,
+        env: {},
+        fetchFn: makeFetch(200, { email: expectedEmail }),
+      }),
+    (err) => {
+      assert.match(err.message, /Credential token acquisition failed/);
+      assert.equal(err.message.includes(secretToken), false);
+      return true;
+    }
+  );
+
+  // 7. Tokeninfo HTTP 400 fails closed
+  await assert.rejects(
+    () =>
+      verifyAdminCredentialPrincipal({
+        credential: makeCred(),
+        targetEnv: 'production',
+        expectedProjectId: 'adv-diary-100ff',
+        expectedPrincipal: expectedEmail,
+        env: {},
+        fetchFn: makeFetch(400, { error: 'invalid_token' }),
+      }),
+    /HTTP 400/
+  );
+
+  // 8. Tokeninfo HTTP 500 fails closed
+  await assert.rejects(
+    () =>
+      verifyAdminCredentialPrincipal({
+        credential: makeCred(),
+        targetEnv: 'production',
+        expectedProjectId: 'adv-diary-100ff',
+        expectedPrincipal: expectedEmail,
+        env: {},
+        fetchFn: makeFetch(500, { error: 'server_error' }),
+      }),
+    /HTTP 500/
+  );
+
+  // 9 & 16. Network rejection fails closed and sanitizes token from error message
+  await assert.rejects(
+    () =>
+      verifyAdminCredentialPrincipal({
+        credential: makeCred(),
+        targetEnv: 'production',
+        expectedProjectId: 'adv-diary-100ff',
+        expectedPrincipal: expectedEmail,
+        env: {},
+        fetchFn: makeFetch(0, null, new Error(`fetch failed with access_token=${secretToken}`)),
+      }),
+    (err) => {
+      assert.match(err.message, /Token verification network error/);
+      assert.equal(err.message.includes(secretToken), false);
+      return true;
+    }
+  );
+
+  // 10. Tokeninfo response missing both email and sub fails closed
+  await assert.rejects(
+    () =>
+      verifyAdminCredentialPrincipal({
+        credential: makeCred(),
+        targetEnv: 'staging',
+        expectedProjectId: 'adv-diary-staging',
+        expectedPrincipal: '',
+        env: {},
+        fetchFn: makeFetch(200, { scope: 'cloud-platform' }),
+      }),
+    /missing both email and sub/
+  );
+
+  // 11. Missing email when expected principal is supplied fails closed (sub alone insufficient)
+  await assert.rejects(
+    () =>
+      verifyAdminCredentialPrincipal({
+        credential: makeCred(),
+        targetEnv: 'production',
+        expectedProjectId: 'adv-diary-100ff',
+        expectedPrincipal: expectedEmail,
+        env: {},
+        fetchFn: makeFetch(200, { sub: '100000000001' }),
+      }),
+    /missing email for --expected-principal/
+  );
+
+  // 12. Wrong project fails closed
+  await assert.rejects(
+    () =>
+      verifyAdminCredentialPrincipal({
+        credential: makeCred(),
+        targetEnv: 'production',
+        expectedProjectId: 'adv-diary-staging',
+        expectedPrincipal: expectedEmail,
+        env: {},
+        fetchFn: makeFetch(200, { email: expectedEmail }),
+      }),
+    /Production project mismatch/
+  );
+
+  // 13. GOOGLE_CLOUD_PROJECT mismatch fails closed
+  await assert.rejects(
+    () =>
+      verifyAdminCredentialPrincipal({
+        credential: makeCred(),
+        targetEnv: 'production',
+        expectedProjectId: 'adv-diary-100ff',
+        expectedPrincipal: expectedEmail,
+        env: { GOOGLE_CLOUD_PROJECT: 'other-project' },
+        fetchFn: makeFetch(200, { email: expectedEmail }),
+      }),
+    /GOOGLE_CLOUD_PROJECT="other-project"/
+  );
+
+  // 14. GCLOUD_PROJECT mismatch fails closed
+  await assert.rejects(
+    () =>
+      verifyAdminCredentialPrincipal({
+        credential: makeCred(),
+        targetEnv: 'production',
+        expectedProjectId: 'adv-diary-100ff',
+        expectedPrincipal: expectedEmail,
+        env: { GCLOUD_PROJECT: 'other-project' },
+        fetchFn: makeFetch(200, { email: expectedEmail }),
+      }),
+    /GCLOUD_PROJECT="other-project"/
+  );
+
+  // 15. Accidental FIRESTORE_EMULATOR_HOST on production target fails closed
+  await assert.rejects(
+    () =>
+      verifyAdminCredentialPrincipal({
+        credential: makeCred(),
+        targetEnv: 'production',
+        expectedProjectId: 'adv-diary-100ff',
+        expectedPrincipal: expectedEmail,
+        env: { FIRESTORE_EMULATOR_HOST: '127.0.0.1:8080' },
+        fetchFn: makeFetch(200, { email: expectedEmail }),
+      }),
+    /FIRESTORE_EMULATOR_HOST/
+  );
+
+  // 17. Verify migrate-workspace-hearings.mjs runs verifyAdminCredentialPrincipal before getFirestore(app)
+  const migSrc = fs.readFileSync(path.resolve(process.cwd(), 'scripts/migrate-workspace-hearings.mjs'), 'utf8');
+  const verifyIdx = migSrc.indexOf('await verifyAdminCredentialPrincipal(');
+  const firestoreIdx = migSrc.indexOf('const db = getFirestore(app);');
+  assert.ok(verifyIdx !== -1 && firestoreIdx !== -1);
+  assert.ok(verifyIdx < firestoreIdx, 'verifyAdminCredentialPrincipal must run before getFirestore(app)');
+  assert.doesNotMatch(migSrc, /gcloud.*get-value.*account/);
 });
