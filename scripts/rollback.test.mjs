@@ -6,6 +6,7 @@ import path from 'node:path';
 import { execFileSync, spawnSync } from 'node:child_process';
 import {
   computeCanonicalHash,
+  createImpersonatedFirebaseCredential,
   resolveRollbackTargetProject,
   runRollbackWorkflow,
   verifyAdminCredentialPrincipal,
@@ -628,8 +629,22 @@ test('forward migration CLI: all 17 staging/prod/emulator fail-closed guards, cr
     assert.equal(prodWithoutExpectedPrincipal.status, 1);
     assert.match(prodWithoutExpectedPrincipal.stderr, /--expected-principal=<email> is required/);
 
-    const prodWithAuth = runCli(
+    const prodWithoutImpersonation = runCli(
       ['--target-env=production', '--project=adv-diary-100ff', '--allow-production', '--expected-principal=migrator@adv-diary-100ff.iam.gserviceaccount.com', '--workspace=ws-1'],
+      { GOOGLE_APPLICATION_CREDENTIALS: fakeProdCred }
+    );
+    assert.equal(prodWithoutImpersonation.status, 1);
+    assert.match(prodWithoutImpersonation.stderr, /--impersonate-service-account=<email> is required/);
+
+    const prodWithMismatchedImpersonation = runCli(
+      ['--target-env=production', '--project=adv-diary-100ff', '--allow-production', '--expected-principal=migrator@adv-diary-100ff.iam.gserviceaccount.com', '--impersonate-service-account=other@adv-diary-100ff.iam.gserviceaccount.com', '--workspace=ws-1'],
+      { GOOGLE_APPLICATION_CREDENTIALS: fakeProdCred }
+    );
+    assert.equal(prodWithMismatchedImpersonation.status, 1);
+    assert.match(prodWithMismatchedImpersonation.stderr, /--impersonate-service-account must match --expected-principal/);
+
+    const prodWithAuth = runCli(
+      ['--target-env=production', '--project=adv-diary-100ff', '--allow-production', '--expected-principal=migrator@adv-diary-100ff.iam.gserviceaccount.com', '--impersonate-service-account=migrator@adv-diary-100ff.iam.gserviceaccount.com', '--workspace=ws-1'],
       { GOOGLE_APPLICATION_CREDENTIALS: fakeProdCred }
     );
     assert.ok(prodWithAuth.status === 0 || prodWithAuth.status === 2);
@@ -682,7 +697,7 @@ test('forward migration CLI: all 17 staging/prod/emulator fail-closed guards, cr
 
     // 12. Staging credentials used for production
     const stagingCredForProd = runCli(
-      ['--target-env=production', '--project=adv-diary-100ff', '--allow-production', '--expected-principal=migrator@adv-diary-100ff.iam.gserviceaccount.com', '--workspace=ws-1'],
+      ['--target-env=production', '--project=adv-diary-100ff', '--allow-production', '--expected-principal=migrator@adv-diary-100ff.iam.gserviceaccount.com', '--impersonate-service-account=migrator@adv-diary-100ff.iam.gserviceaccount.com', '--workspace=ws-1'],
       { GOOGLE_APPLICATION_CREDENTIALS: fakeStagingCred }
     );
     assert.equal(stagingCredForProd.status, 1);
@@ -978,4 +993,124 @@ test('verifyAdminCredentialPrincipal: all 17 security, tokeninfo, sanitization, 
   assert.ok(verifyIdx !== -1 && firestoreIdx !== -1);
   assert.ok(verifyIdx < firestoreIdx, 'verifyAdminCredentialPrincipal must run before getFirestore(app)');
   assert.doesNotMatch(migSrc, /gcloud.*get-value.*account/);
+});
+
+test('createImpersonatedFirebaseCredential: validates token, expiry, refresh, and principal verification', async () => {
+  const saEmail = 'advdiary-migration-reader@adv-diary-100ff.iam.gserviceaccount.com';
+  const fakeSourceClient = { request: async () => ({}) };
+
+  // 1. Missing inputs fail closed
+  assert.throws(
+    () => createImpersonatedFirebaseCredential({ sourceClient: null, targetPrincipal: saEmail, ImpersonatedCtor: class {} }),
+    /sourceClient is required/
+  );
+  assert.throws(
+    () => createImpersonatedFirebaseCredential({ sourceClient: fakeSourceClient, targetPrincipal: '  ', ImpersonatedCtor: class {} }),
+    /targetPrincipal is required/
+  );
+  assert.throws(
+    () => createImpersonatedFirebaseCredential({ sourceClient: fakeSourceClient, targetPrincipal: saEmail, ImpersonatedCtor: null }),
+    /Impersonated constructor is required/
+  );
+
+  // 2. Valid token + future expiry returns { access_token, expires_in } and refreshes through underlying client
+  let nowMs = 1_700_000_000_000;
+  let callCount = 0;
+  class FakeImpersonatedValid {
+    constructor(opts) {
+      this.opts = opts;
+      this.credentials = {};
+    }
+    async getAccessToken() {
+      callCount += 1;
+      const token = callCount === 1 ? 'ya29.imp-token-1' : 'ya29.imp-token-2';
+      this.credentials.expiry_date = nowMs + (callCount === 1 ? 3600_000 : 1800_000);
+      return { token };
+    }
+  }
+  const cred = createImpersonatedFirebaseCredential({
+    sourceClient: fakeSourceClient,
+    targetPrincipal: saEmail,
+    ImpersonatedCtor: FakeImpersonatedValid,
+    nowFn: () => nowMs,
+  });
+  const firstTok = await cred.getAccessToken();
+  assert.deepEqual(firstTok, { access_token: 'ya29.imp-token-1', expires_in: 3600 });
+  nowMs += 3500_000;
+  const refreshedTok = await cred.getAccessToken();
+  assert.deepEqual(refreshedTok, { access_token: 'ya29.imp-token-2', expires_in: 1800 });
+
+  // 3. Empty token fails closed
+  class FakeImpersonatedEmptyToken {
+    constructor() { this.credentials = { expiry_date: nowMs + 60_000 }; }
+    async getAccessToken() { return { token: '   ' }; }
+  }
+  const emptyCred = createImpersonatedFirebaseCredential({
+    sourceClient: fakeSourceClient,
+    targetPrincipal: saEmail,
+    ImpersonatedCtor: FakeImpersonatedEmptyToken,
+    nowFn: () => nowMs,
+  });
+  await assert.rejects(() => emptyCred.getAccessToken(), /empty token/);
+
+  // 4. Missing or invalid expiry fails closed (no fallback expiry)
+  for (const badExpiry of [undefined, null, NaN, '2026-12-14T00:00:00Z']) {
+    class FakeImpersonatedBadExpiry {
+      constructor() { this.credentials = { expiry_date: badExpiry }; }
+      async getAccessToken() { return { token: 'ya29.valid-shape' }; }
+    }
+    const badExpCred = createImpersonatedFirebaseCredential({
+      sourceClient: fakeSourceClient,
+      targetPrincipal: saEmail,
+      ImpersonatedCtor: FakeImpersonatedBadExpiry,
+      nowFn: () => nowMs,
+    });
+    await assert.rejects(() => badExpCred.getAccessToken(), /missing a valid numeric expiry_date/);
+  }
+
+  // 5. Expired / non-future expiry fails closed
+  class FakeImpersonatedExpired {
+    constructor() { this.credentials = { expiry_date: nowMs }; }
+    async getAccessToken() { return { token: 'ya29.expired-token' }; }
+  }
+  const expCred = createImpersonatedFirebaseCredential({
+    sourceClient: fakeSourceClient,
+    targetPrincipal: saEmail,
+    ImpersonatedCtor: FakeImpersonatedExpired,
+    nowFn: () => nowMs,
+  });
+  await assert.rejects(() => expCred.getAccessToken(), /expired or has a non-future expiry/);
+
+  // 6. Adapted credential integrates with verifyAdminCredentialPrincipal (pass & mismatch)
+  const verified = await verifyAdminCredentialPrincipal({
+    credential: cred,
+    targetEnv: 'production',
+    expectedProjectId: 'adv-diary-100ff',
+    expectedPrincipal: saEmail,
+    env: {},
+    fetchFn: async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({ email: saEmail, email_verified: 'true' }),
+    }),
+  });
+  assert.equal(verified.verified, true);
+  assert.equal(verified.principal, saEmail);
+
+  await assert.rejects(
+    () =>
+      verifyAdminCredentialPrincipal({
+        credential: cred,
+        targetEnv: 'production',
+        expectedProjectId: 'adv-diary-100ff',
+        expectedPrincipal: 'wrong@adv-diary-100ff.iam.gserviceaccount.com',
+        env: {},
+        fetchFn: async () => ({
+          ok: true,
+          status: 200,
+          json: async () => ({ email: saEmail, email_verified: 'true' }),
+        }),
+      }),
+    /Principal mismatch/
+  );
 });

@@ -23,6 +23,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import {
   assertSafeIdentifier,
+  createImpersonatedFirebaseCredential,
   resolveRollbackTargetProject,
   runRollbackWorkflow,
   verifyAdminCredentialPrincipal,
@@ -46,6 +47,7 @@ function parseArgs(argv) {
     allowStagingProject: '',
     allowProduction: false,
     expectedPrincipal: '',
+    impersonateServiceAccount: '',
     confirmWrite: false,
     dryRunFlag: false,
     executeFlag: false,
@@ -76,6 +78,8 @@ function parseArgs(argv) {
     else if (token === '--allow-production') args.allowProduction = true;
     else if (token.startsWith('--expected-principal=')) args.expectedPrincipal = token.slice('--expected-principal='.length);
     else if (token === '--expected-principal' && argv[i + 1]) args.expectedPrincipal = argv[++i];
+    else if (token.startsWith('--impersonate-service-account=')) args.impersonateServiceAccount = token.slice('--impersonate-service-account='.length);
+    else if (token === '--impersonate-service-account' && argv[i + 1]) args.impersonateServiceAccount = argv[++i];
     else if (token.startsWith('--batch-size=')) args.batchSize = Number(token.slice('--batch-size='.length));
     else if (token === '--batch-size' && argv[i + 1]) args.batchSize = Number(argv[++i]);
   }
@@ -193,7 +197,7 @@ function appendJournalEvent(journalPath, event) {
   fs.appendFileSync(journalPath, `${JSON.stringify(sanitized)}\n`, 'utf8');
 }
 
-function detectActivePrincipal(expectedProjectId, targetEnv) {
+function detectActivePrincipal(expectedProjectId, targetEnv, impersonateServiceAccount = '') {
   const credPath = process.env.GOOGLE_APPLICATION_CREDENTIALS;
   if (credPath !== undefined && credPath !== '') {
     if (!fs.existsSync(credPath)) {
@@ -225,6 +229,13 @@ function detectActivePrincipal(expectedProjectId, targetEnv) {
       principal: 'emulator-local',
       source: 'FIRESTORE_EMULATOR_HOST',
       credentialCheck: 'EMULATOR_MODE (no service account required)',
+    };
+  }
+  if (impersonateServiceAccount && impersonateServiceAccount.trim()) {
+    return {
+      principal: `${impersonateServiceAccount.trim()} (pending impersonated token verification)`,
+      source: 'impersonated_service_account',
+      credentialCheck: 'IMPERSONATION_PENDING_TOKEN_VERIFICATION',
     };
   }
   return {
@@ -363,14 +374,24 @@ async function main() {
     console.error(`ERROR: ${err?.message || err}`);
     process.exit(1);
   }
-  if (activeTargetEnv === 'production' && (!args.expectedPrincipal || !args.expectedPrincipal.trim())) {
-    console.error('ERROR: Production execution blocked: --expected-principal=<email> is required.');
-    process.exit(1);
+  if (activeTargetEnv === 'production') {
+    if (!args.expectedPrincipal || !args.expectedPrincipal.trim()) {
+      console.error('ERROR: Production execution blocked: --expected-principal=<email> is required.');
+      process.exit(1);
+    }
+    if (!args.impersonateServiceAccount || !args.impersonateServiceAccount.trim()) {
+      console.error('ERROR: Production execution blocked: --impersonate-service-account=<email> is required.');
+      process.exit(1);
+    }
+    if (args.impersonateServiceAccount.trim().toLowerCase() !== args.expectedPrincipal.trim().toLowerCase()) {
+      console.error('ERROR: Production execution blocked: --impersonate-service-account must match --expected-principal.');
+      process.exit(1);
+    }
   }
 
   let identity;
   try {
-    identity = detectActivePrincipal(activeProjectId, activeTargetEnv);
+    identity = detectActivePrincipal(activeProjectId, activeTargetEnv, args.impersonateServiceAccount);
   } catch (err) {
     console.error(`ERROR: ${err?.message || err}`);
     process.exit(1);
@@ -414,7 +435,29 @@ async function main() {
     process.exit(2);
   }
 
-  const credential = activeTargetEnv === 'emulator' ? undefined : applicationDefault();
+  let credential;
+  if (activeTargetEnv !== 'emulator') {
+    if (activeTargetEnv === 'production' || (args.impersonateServiceAccount && args.impersonateServiceAccount.trim())) {
+      if (!args.impersonateServiceAccount || !args.impersonateServiceAccount.trim()) {
+        throw new Error('Production execution blocked: --impersonate-service-account=<email> is required.');
+      }
+      let GoogleAuth, Impersonated;
+      try {
+        ({ GoogleAuth, Impersonated } = await import('google-auth-library'));
+      } catch {
+        console.error('ERROR: google-auth-library is not installed in this environment. Install it only in an isolated admin runner.');
+        process.exit(2);
+      }
+      const sourceClient = await new GoogleAuth().getClient();
+      credential = createImpersonatedFirebaseCredential({
+        sourceClient,
+        targetPrincipal: args.impersonateServiceAccount.trim(),
+        ImpersonatedCtor: Impersonated,
+      });
+    } else {
+      credential = applicationDefault();
+    }
+  }
   const app = credential
     ? initializeApp({ credential, projectId: activeProjectId })
     : initializeApp({ projectId: activeProjectId });

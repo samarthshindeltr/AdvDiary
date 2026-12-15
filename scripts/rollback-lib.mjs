@@ -1050,3 +1050,61 @@ export async function verifyAdminCredentialPrincipal({
     source: 'firebase-admin-adc-tokeninfo',
   };
 }
+
+/**
+ * Adapt google-auth-library's Impersonated client ({ token } + credentials.expiry_date)
+ * to Firebase Admin SDK's Credential interface ({ access_token, expires_in }).
+ * Fails closed on empty tokens or missing/invalid/expired expiry timestamps.
+ */
+export function createImpersonatedFirebaseCredential({
+  sourceClient,
+  targetPrincipal,
+  lifetime = 3600,
+  scopes = [
+    'https://www.googleapis.com/auth/datastore',
+    'https://www.googleapis.com/auth/userinfo.email',
+  ],
+  ImpersonatedCtor,
+  nowFn = Date.now,
+}) {
+  if (!sourceClient) {
+    throw new Error('Impersonation blocked: sourceClient is required.');
+  }
+  const cleanTarget = typeof targetPrincipal === 'string' ? targetPrincipal.trim() : '';
+  if (!cleanTarget) {
+    throw new Error('Impersonation blocked: targetPrincipal is required.');
+  }
+  if (typeof ImpersonatedCtor !== 'function') {
+    throw new Error('Impersonation blocked: Impersonated constructor is required.');
+  }
+
+  const impersonated = new ImpersonatedCtor({
+    sourceClient,
+    targetPrincipal: cleanTarget,
+    lifetime,
+    delegates: [],
+    targetScopes: scopes,
+  });
+
+  return {
+    async getAccessToken() {
+      const res = await impersonated.getAccessToken();
+      const token = typeof res?.token === 'string' ? res.token.trim() : '';
+      if (!token) {
+        throw new Error('Impersonated credential getAccessToken() returned an empty token.');
+      }
+      const expiryMs = impersonated.credentials?.expiry_date;
+      if (typeof expiryMs !== 'number' || !Number.isFinite(expiryMs)) {
+        throw new Error('Impersonated credential is missing a valid numeric expiry_date.');
+      }
+      const expiresIn = Math.floor((expiryMs - nowFn()) / 1000);
+      if (expiresIn <= 0) {
+        throw new Error('Impersonated credential token is expired or has a non-future expiry.');
+      }
+      return {
+        access_token: token,
+        expires_in: expiresIn,
+      };
+    },
+  };
+}
