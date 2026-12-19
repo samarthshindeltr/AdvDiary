@@ -174,7 +174,7 @@ export default function CalendarPage() {
       <div className="px-4 lg:px-0 pb-8 lg:grid lg:grid-cols-[1.15fr_0.85fr] lg:gap-6 lg:items-start space-y-5 lg:space-y-0">
         {/* Monthly Calendar Card */}
         <div className="surface-card p-4">
-          <div className="flex items-center justify-between gap-2 mb-4">
+          <div className="flex flex-wrap items-center justify-between gap-2 mb-4">
             <div className="flex items-center gap-1.5">
               <button
                 type="button"

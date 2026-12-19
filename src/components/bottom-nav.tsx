@@ -123,8 +123,8 @@ export function BottomNav() {
       </aside>
 
       {/* Mobile Bottom Navigation — Strictly 5 Primary Buttons */}
-      <nav aria-label="Main navigation" className="fixed bottom-0 left-0 right-0 z-40 border-t border-border bg-card/95 backdrop-blur-md pb-safe lg:hidden">
-        <div className="mx-auto flex max-w-lg items-center justify-around gap-1 px-2 pt-1.5">
+      <nav aria-label="Main navigation" className="fixed bottom-0 left-0 right-0 z-40 border-t border-border bg-card shadow-[0_-4px_16px_rgba(15,23,42,0.08)] dark:shadow-[0_-4px_20px_rgba(0,0,0,0.45)] pb-safe lg:hidden">
+        <div className="mx-auto flex max-w-lg items-center justify-around gap-1 px-2 pt-1.5 pb-1">
           {items.map(item => {
             const active = isActive(item.path);
             return (
@@ -142,7 +142,7 @@ export function BottomNav() {
                   }`}
                   strokeWidth={1.8}
                 />
-                <span className={`text-[10px] ${active ? 'font-semibold text-navy-900 dark:text-sky-400' : 'font-medium text-muted-foreground'}`}>
+                <span className={`text-[11px] leading-tight ${active ? 'font-semibold text-navy-900 dark:text-sky-400' : 'font-medium text-muted-foreground'}`}>
                   {item.label}
                 </span>
                 {active && <div className="nav-indicator h-[3px] w-4 rounded-full bg-navy-900 dark:bg-sky-400" />}
