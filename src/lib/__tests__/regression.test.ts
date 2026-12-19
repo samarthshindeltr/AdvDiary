@@ -25,9 +25,13 @@ import {
 import {
   applyOutboxOverlay,
   areFirestoreTimestampsEqual,
+  assertActiveScopeAndRole,
+  assertCasesPageCursorCollectionPath,
+  assertCasesPageCursorScope,
   assertConsistentBackupCaptureWindow,
   assertNoUnresolvedBackupConflicts,
   BACKUP_SYNC_CHANGED_ERROR,
+  buildCasesPageResult,
   buildHearingUpdatedActivity,
   canExportOfflineCompleteBackup,
   canExportOfflineSeniorFinances,
@@ -50,6 +54,7 @@ import {
   mergeConflictingHearings,
   mergeScopedCacheArray,
   migrateLegacyCaseFinanceTransaction,
+  normalizeCasesPageSize,
   prepareCompleteWorkspaceBackupPayload,
   RECEIPT_RETENTION_POLICY,
   removeAndVerifyPendingRecalcAsync,
@@ -58,6 +63,8 @@ import {
   resolveScopedData,
   saveOutboxAsync,
   shouldRestoreFinanceRecord,
+  stripLegacyCaseFees,
+  validateCaseLookupId,
   type OutboxMutation,
 } from "../sync";
 import {
@@ -2676,4 +2683,244 @@ test("phase3A.1 final safety: concurrent flush/epoch changes and workspace switc
   const exportBody = storeSrc.slice(exportStart, exportEnd);
   assert.equal(/\boutbox\b/.test(exportBody.replace(/outbox:\s*freshOutbox/g, "")), false);
   assert.equal(/\bconflicts\b/.test(exportBody.replace(/conflicts:\s*freshConflicts/g, "")), false);
+});
+
+test("phase3A.2: additive Firestore cases pagination helpers enforce bounds, cursor scope, and page metadata", () => {
+  assert.equal(normalizeCasesPageSize(undefined), 50);
+  assert.equal(normalizeCasesPageSize(1), 1);
+  assert.equal(normalizeCasesPageSize(25), 25);
+  assert.equal(normalizeCasesPageSize(50), 50);
+  assert.equal(normalizeCasesPageSize(200), 50);
+
+  for (const invalid of [0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY]) {
+    assert.throws(() => normalizeCasesPageSize(invalid), /positive integer/);
+  }
+
+  assert.equal(validateCaseLookupId("  case-123  "), "case-123");
+  for (const invalidId of ["", "   ", "a/b", "users/ws/cases/1"]) {
+    assert.throws(() => validateCaseLookupId(invalidId), /Invalid case ID/);
+  }
+
+  const validCursor = { snapshot: { id: "c-50" }, scopeKey: "uid-1:ws-A" };
+  assert.doesNotThrow(() => assertCasesPageCursorScope(validCursor, "uid-1:ws-A"));
+  assert.throws(
+    () => assertCasesPageCursorScope(validCursor, "uid-1:ws-B"),
+    /different workspace/
+  );
+
+  const emptyResult = buildCasesPageResult({
+    cases: [],
+    docSnapshots: [],
+    pageSize: 50,
+    fromCache: false,
+    scopeKey: "uid-1:ws-A",
+  });
+  assert.deepEqual(emptyResult, {
+    cases: [],
+    nextCursor: null,
+    hasMore: false,
+    fromCache: false,
+    scopeKey: "uid-1:ws-A",
+  });
+
+  const makeCase = (id: string) => ({
+    id,
+    clientName: `Client ${id}`,
+    caseNumber: id,
+    court: "District Court",
+    status: "Active" as const,
+    nextHearingDate: null,
+    ownerId: "ws-A",
+    members: { "ws-A": "senior" },
+    memberIds: ["ws-A"],
+    createdAt: "2026-01-01T00:00:00.000Z",
+    updatedAt: "2026-01-01T00:00:00.000Z",
+    deletedAt: null,
+  });
+
+  const partialResult = buildCasesPageResult({
+    cases: [makeCase("c-1"), makeCase("c-2")],
+    docSnapshots: [{ id: "snap-1" }, { id: "snap-2" }],
+    pageSize: 50,
+    fromCache: true,
+    scopeKey: "uid-1:ws-A",
+  });
+  assert.equal(partialResult.cases.length, 2);
+  assert.equal(partialResult.hasMore, false);
+  assert.equal(partialResult.nextCursor, null);
+  assert.equal(partialResult.fromCache, true);
+
+  const fullCases = Array.from({ length: 50 }, (_, i) => makeCase(`c-${i + 1}`));
+  const fullSnaps = Array.from({ length: 50 }, (_, i) => ({ id: `snap-${i + 1}` }));
+  const fullResult = buildCasesPageResult({
+    cases: fullCases,
+    docSnapshots: fullSnaps,
+    pageSize: 50,
+    fromCache: false,
+    scopeKey: "uid-1:ws-A",
+  });
+  assert.equal(fullResult.cases.length, 50);
+  assert.equal(fullResult.hasMore, true);
+  assert.deepEqual(fullResult.nextCursor, {
+    snapshot: { id: "snap-50" },
+    scopeKey: "uid-1:ws-A",
+  });
+});
+
+test("phase3A.2: store.tsx getCasesPage and getCaseById are workspace-scoped, read-only, and role-safe", () => {
+  const storeSrc = fs.readFileSync(path.resolve(process.cwd(), "src/lib/store.tsx"), "utf8");
+  const pageStart = storeSrc.indexOf("const getCasesPage = useCallback");
+  const byIdStart = storeSrc.indexOf("const getCaseById = useCallback");
+  const loadingScreenStart = storeSrc.indexOf("// Loading screen");
+  assert.ok(pageStart > 0 && byIdStart > pageStart && loadingScreenStart > byIdStart);
+
+  const pageBody = storeSrc.slice(pageStart, byIdStart);
+  const byIdBody = storeSrc.slice(byIdStart, loadingScreenStart);
+
+  // Query-level pagination with documentId ordering, startAfter cursor, and limit
+  assert.match(pageBody, /orderBy\(documentId\(\), 'asc'\)/);
+  assert.match(pageBody, /startAfter\(options\.cursor\.snapshot\)/);
+  assert.match(pageBody, /limit\(pageSize\)/);
+  assert.match(pageBody, /assertCasesPageCursorScope\(options\.cursor, scopeKey\)/);
+  assert.match(pageBody, /assertCasesPageCursorCollectionPath\(options\.cursor\.snapshot, casesCollectionRef\.path\)/);
+  assert.match(pageBody, /assertActiveScopeAndRole\(/);
+
+  // Single-document lookup without collection fallback, returning null if missing
+  assert.match(byIdBody, /validateCaseLookupId\(caseId\)/);
+  assert.match(byIdBody, /getDoc\(caseDoc\(wsId, cleanId\)\)/);
+  assert.match(byIdBody, /if \(!snap\.exists\(\)\) \{[\s\S]*caseData:\s*null/);
+  assert.match(byIdBody, /assertActiveScopeAndRole\(/);
+  assert.equal(/getDocs\(/.test(byIdBody), false);
+
+  // Junior fee stripping via stripLegacyCaseFees and zero mutation of global/offline state
+  for (const body of [pageBody, byIdBody]) {
+    assert.match(body, /workspaceRoleRef\.current === 'senior'/);
+    assert.match(body, /stripLegacyCaseFees\(mapped\)/);
+    assert.equal(/setBaseCases|setCasesServerConfirmedState|saveCloudCacheAsync|enqueueOutbox/.test(body), false);
+  }
+
+  // Exposed on StoreCtx and Ctx.Provider while preserving global cases/hearings listeners
+  assert.match(storeSrc, /getCasesPage:\s*\(/);
+  assert.match(storeSrc, /getCaseById:\s*\(caseId:\s*string\)/);
+  assert.match(storeSrc, /unsubCases\s*=/);
+  assert.match(storeSrc, /unsubHearings\s*=/);
+});
+
+test("phase3A.2 polish: cursor collection path, role revalidation, and immutable fee stripping", () => {
+  const expectedPath = "users/ws-A/cases";
+
+  // 1. Matching scope and correct cases collection path accepted
+  const validSnap = {
+    exists: () => true,
+    ref: { parent: { path: "users/ws-A/cases" } },
+  };
+  assert.doesNotThrow(() => {
+    assertCasesPageCursorScope({ scopeKey: "uid-1:ws-A", snapshot: validSnap }, "uid-1:ws-A");
+    assertCasesPageCursorCollectionPath(validSnap, expectedPath);
+  });
+
+  // 2. Same scope but wrong collection path rejected
+  const wrongCollectionSnap = {
+    exists: () => true,
+    ref: { parent: { path: "users/ws-A/hearings" } },
+  };
+  assert.throws(
+    () => assertCasesPageCursorCollectionPath(wrongCollectionSnap, expectedPath),
+    /does not belong to the active workspace cases collection/
+  );
+
+  // 3. Another workspace snapshot rejected
+  const otherWorkspaceSnap = {
+    exists: () => true,
+    ref: { parent: { path: "users/ws-B/cases" } },
+  };
+  assert.throws(
+    () => assertCasesPageCursorCollectionPath(otherWorkspaceSnap, expectedPath),
+    /does not belong to the active workspace cases collection/
+  );
+
+  // 4. Malformed cursor snapshots rejected
+  for (const badSnap of [
+    null,
+    undefined,
+    "snap-1",
+    42,
+    {},
+    { ref: null },
+    { ref: { parent: null } },
+    { exists: () => false, ref: { parent: { path: "users/ws-A/cases" } } },
+  ]) {
+    assert.throws(
+      () => assertCasesPageCursorCollectionPath(badSnap, expectedPath),
+      /Invalid pagination cursor snapshot|does not belong to the active workspace cases collection/
+    );
+  }
+
+  // 5 & 6. Role revalidation: stale Senior request fails after role or scope change; matching Senior passes
+  assert.doesNotThrow(() =>
+    assertActiveScopeAndRole({
+      expectedScopeKey: "uid-1:ws-A",
+      activeScopeKey: "uid-1:ws-A",
+      expectedRole: "senior",
+      activeRole: "senior",
+    })
+  );
+  assert.throws(
+    () =>
+      assertActiveScopeAndRole({
+        expectedScopeKey: "uid-1:ws-A",
+        activeScopeKey: "uid-1:ws-A",
+        expectedRole: "senior",
+        activeRole: "junior",
+      }),
+    /role changed/
+  );
+  assert.throws(
+    () =>
+      assertActiveScopeAndRole({
+        expectedScopeKey: "uid-1:ws-A",
+        activeScopeKey: "uid-1:ws-B",
+        expectedRole: "senior",
+        activeRole: "junior",
+      }),
+    /Workspace changed/
+  );
+
+  // 7 & 8. Fee-stripping helper preserves all non-financial fields and does not mutate input
+  const originalCase = {
+    id: "case-99",
+    clientName: "Ramesh Kumar",
+    caseName: "State vs Kumar",
+    caseNumber: "CR/99/2026",
+    court: "Sessions Court Latur",
+    status: "Active" as const,
+    clientPhone: "9876543210",
+    caseType: "Criminal",
+    oppositeParty: "State",
+    cnrNumber: "MHLA010000992026",
+    stage: "Evidence",
+    fee: 25000,
+    feesPaid: 10000,
+    notes: "Keep original notes",
+    nextHearingDate: "2026-12-25",
+    ownerId: "ws-A",
+    members: { "ws-A": "senior", "uid-2": "junior" },
+    memberIds: ["ws-A", "uid-2"],
+    createdAt: "2026-01-01T00:00:00.000Z",
+    updatedAt: "2026-01-02T00:00:00.000Z",
+    deletedAt: null,
+  };
+  const snapshotBefore = structuredClone(originalCase);
+
+  const stripped = stripLegacyCaseFees(originalCase);
+  assert.notEqual(stripped, originalCase);
+  assert.deepEqual(originalCase, snapshotBefore);
+  assert.equal("fee" in stripped, false);
+  assert.equal("feesPaid" in stripped, false);
+  assert.equal(stripped.id, originalCase.id);
+  assert.equal(stripped.clientName, originalCase.clientName);
+  assert.equal(stripped.caseNumber, originalCase.caseNumber);
+  assert.equal(stripped.cnrNumber, originalCase.cnrNumber);
+  assert.equal(stripped.notes, originalCase.notes);
+  assert.equal(stripped.nextHearingDate, originalCase.nextHearingDate);
 });

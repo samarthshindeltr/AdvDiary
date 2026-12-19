@@ -1,4 +1,4 @@
-import type { Case, CaseFinanceRecord, Hearing } from "./types";
+import type { Case, CaseFinanceRecord, Hearing, WorkspaceRole } from "./types";
 import type { CloudSnapshotCache, PendingCompletionRecord } from "./cloud-cache";
 import { makeInitialHearingId } from "./hearing-id";
 export {
@@ -1142,4 +1142,129 @@ export function assertConsistentBackupCaptureWindow({
   if (isFlushingBefore || isFlushingAfter || epochBefore !== epochAfter) {
     throw new Error(BACKUP_SYNC_CHANGED_ERROR);
   }
+}
+
+export const DEFAULT_CASES_PAGE_SIZE = 50;
+export const MAX_CASES_PAGE_SIZE = 50;
+
+export interface CasesPageCursor<TSnap = unknown> {
+  scopeKey: string;
+  snapshot: TSnap;
+}
+
+export interface CasesPageResult<TCursor = CasesPageCursor<unknown>> {
+  cases: Case[];
+  nextCursor: TCursor | null;
+  hasMore: boolean;
+  fromCache: boolean;
+  scopeKey: string;
+}
+
+export interface CaseByIdResult {
+  caseData: Case | null;
+  fromCache: boolean;
+  scopeKey: string;
+}
+
+/** Validate and clamp requested case page size to [1, MAX_CASES_PAGE_SIZE]. */
+export function normalizeCasesPageSize(pageSize?: number): number {
+  if (pageSize === undefined) return DEFAULT_CASES_PAGE_SIZE;
+  if (typeof pageSize !== "number" || !Number.isInteger(pageSize) || pageSize < 1) {
+    throw new Error(`Page size must be a positive integer (1-${MAX_CASES_PAGE_SIZE}).`);
+  }
+  return Math.min(pageSize, MAX_CASES_PAGE_SIZE);
+}
+
+/** Reject pagination cursors belonging to a different workspace scope. */
+export function assertCasesPageCursorScope<TSnap>(
+  cursor: CasesPageCursor<TSnap>,
+  activeScopeKey: string
+): void {
+  if (!activeScopeKey || !cursor || cursor.scopeKey !== activeScopeKey) {
+    throw new Error("Pagination cursor belongs to a different workspace. Restart from the first page.");
+  }
+}
+
+export interface FirestoreCursorSnapshotLike {
+  exists?: () => boolean;
+  ref?: {
+    parent?: {
+      path?: string;
+    } | null;
+  } | null;
+}
+
+/** Validate that a pagination cursor snapshot belongs to the active workspace's cases collection. */
+export function assertCasesPageCursorCollectionPath(
+  snapshot: unknown,
+  expectedCollectionPath: string
+): void {
+  if (!expectedCollectionPath || !snapshot || typeof snapshot !== "object") {
+    throw new Error("Invalid pagination cursor snapshot. Restart from the first page.");
+  }
+  const snap = snapshot as FirestoreCursorSnapshotLike;
+  if (typeof snap.exists === "function" && !snap.exists()) {
+    throw new Error("Invalid pagination cursor snapshot. Restart from the first page.");
+  }
+  const parentPath = snap.ref?.parent?.path;
+  if (typeof parentPath !== "string" || parentPath !== expectedCollectionPath) {
+    throw new Error("Pagination cursor does not belong to the active workspace cases collection.");
+  }
+}
+
+/** Verify workspace scope and role did not change while an async case query was in flight. */
+export function assertActiveScopeAndRole(args: {
+  expectedScopeKey: string;
+  activeScopeKey: string | null;
+  expectedRole: WorkspaceRole;
+  activeRole: WorkspaceRole;
+}): void {
+  if (!args.expectedScopeKey || args.activeScopeKey !== args.expectedScopeKey) {
+    throw new Error("Workspace changed while loading case data.");
+  }
+  if (args.activeRole !== args.expectedRole) {
+    throw new Error("Workspace role changed while loading case data.");
+  }
+}
+
+/** Return a shallow copy of a Case with legacy financial fields removed without mutating the input. */
+export function stripLegacyCaseFees(caseRecord: Case): Case {
+  const copy: Case = { ...caseRecord };
+  delete copy.fee;
+  delete copy.feesPaid;
+  return copy;
+}
+
+/** Validate a direct case document ID before issuing a targeted getDoc(). */
+export function validateCaseLookupId(caseId: string): string {
+  if (typeof caseId !== "string") {
+    throw new Error("Invalid case ID.");
+  }
+  const trimmed = caseId.trim();
+  if (!trimmed || trimmed.includes("/")) {
+    throw new Error("Invalid case ID.");
+  }
+  return trimmed;
+}
+
+/** Assemble a paginated cases result using a real document cursor and limit(pageSize) semantics. */
+export function buildCasesPageResult<TSnap>(args: {
+  cases: Case[];
+  docSnapshots: readonly TSnap[];
+  pageSize: number;
+  fromCache: boolean;
+  scopeKey: string;
+}): CasesPageResult<CasesPageCursor<TSnap>> {
+  const hasMore = args.docSnapshots.length === args.pageSize;
+  const lastSnap =
+    hasMore && args.docSnapshots.length > 0
+      ? args.docSnapshots[args.docSnapshots.length - 1]
+      : null;
+  return {
+    cases: args.cases,
+    nextCursor: lastSnap ? { scopeKey: args.scopeKey, snapshot: lastSnap } : null,
+    hasMore,
+    fromCache: args.fromCache,
+    scopeKey: args.scopeKey,
+  };
 }

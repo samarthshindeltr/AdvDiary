@@ -4,9 +4,9 @@ import {
   type ReactNode
 } from 'react';
 import {
-  collection, doc, getDocs, getDocsFromServer, limit, onSnapshot, onSnapshotsInSync, setDoc,
-  query, orderBy, serverTimestamp, Timestamp, where, writeBatch, runTransaction, deleteField,
-  waitForPendingWrites
+  collection, doc, documentId, getDoc, getDocs, getDocsFromServer, limit, onSnapshot, onSnapshotsInSync, setDoc,
+  query, orderBy, serverTimestamp, startAfter, Timestamp, where, writeBatch, runTransaction, deleteField,
+  waitForPendingWrites, type DocumentData, type QueryConstraint, type QueryDocumentSnapshot
 } from 'firebase/firestore';
 import { db } from '@/lib/firebase';
 import { useAuth } from '@/lib/auth';
@@ -24,7 +24,11 @@ import {
 } from './hearing-id';
 import {
   applyOutboxOverlay,
+  assertActiveScopeAndRole,
+  assertCasesPageCursorCollectionPath,
+  assertCasesPageCursorScope,
   assertConsistentBackupCaptureWindow,
+  buildCasesPageResult,
   canExportOfflineCompleteBackup,
   canSafelyCompleteRestoredHearing,
   commitOutboxRemovalAndEnqueueRecalcAsync,
@@ -48,6 +52,7 @@ import {
   mergeConflictingHearings,
   mergeScopedCacheArray,
   migrateLegacyCaseFinanceTransaction,
+  normalizeCasesPageSize,
   normalizeOutboxHearingTargetId,
   prepareCompleteWorkspaceBackupPayload,
   removeAndVerifyPendingRecalcAsync,
@@ -60,7 +65,12 @@ import {
   saveOutboxAsync,
   savePendingCompletionsAsync,
   shouldRestoreFinanceRecord,
+  stripLegacyCaseFees,
   toMs,
+  validateCaseLookupId,
+  type CaseByIdResult,
+  type CasesPageCursor,
+  type CasesPageResult,
   type ConflictStrategy,
   type OutboxMutation,
   type PendingCompletionRecord,
@@ -288,6 +298,11 @@ interface StoreCtx {
   financesServerConfirmed: boolean;
   financesError: string | null;
   exportCompleteWorkspaceBackup: (accountLabel: string) => Promise<{ json: string; filename: string; counts: { cases: number; hearings: number } }>;
+  getCasesPage: (options?: {
+    pageSize?: number;
+    cursor?: CasesPageCursor<QueryDocumentSnapshot<DocumentData>> | null;
+  }) => Promise<CasesPageResult<CasesPageCursor<QueryDocumentSnapshot<DocumentData>>>>;
+  getCaseById: (caseId: string) => Promise<CaseByIdResult>;
   addCase: (d: Partial<Case>) => Promise<Case>;
   ensureInitialHearing: (caseId: string, date: string) => Promise<void>;
   updateCase: (id: string, d: Partial<Case>) => Promise<void>;
@@ -3262,6 +3277,93 @@ export function DataProvider({ children }: { children: ReactNode }) {
     baseFinances,
   ]);
 
+  const getCasesPage = useCallback(async (options?: {
+    pageSize?: number;
+    cursor?: CasesPageCursor<QueryDocumentSnapshot<DocumentData>> | null;
+  }): Promise<CasesPageResult<CasesPageCursor<QueryDocumentSnapshot<DocumentData>>>> => {
+    if (!userUid || !workspaceId || !storageScope) {
+      throw new Error('Workspace is not ready.');
+    }
+
+    const scopeKey = storageScope;
+    const wsId = workspaceId;
+    const expectedRole = workspaceRole;
+    const pageSize = normalizeCasesPageSize(options?.pageSize);
+    const casesCollectionRef = casesCol(wsId);
+
+    if (options?.cursor) {
+      assertCasesPageCursorScope(options.cursor, scopeKey);
+      assertCasesPageCursorCollectionPath(options.cursor.snapshot, casesCollectionRef.path);
+    }
+
+    const constraints: QueryConstraint[] = [orderBy(documentId(), 'asc')];
+    if (options?.cursor) {
+      constraints.push(startAfter(options.cursor.snapshot));
+    }
+    constraints.push(limit(pageSize));
+
+    const snap = await getDocs(query(casesCollectionRef, ...constraints));
+
+    assertActiveScopeAndRole({
+      expectedScopeKey: scopeKey,
+      activeScopeKey: storageScopeRef.current,
+      expectedRole,
+      activeRole: workspaceRoleRef.current,
+    });
+    const currentIsSenior = workspaceRoleRef.current === 'senior';
+
+    const rawCases = snap.docs.map(d => {
+      const mapped = docToCase(d.id, d.data() as Record<string, unknown>, d.metadata.hasPendingWrites);
+      return currentIsSenior ? mapped : stripLegacyCaseFees(mapped);
+    });
+
+    return buildCasesPageResult({
+      cases: rawCases,
+      docSnapshots: snap.docs,
+      pageSize,
+      fromCache: snap.metadata.fromCache,
+      scopeKey,
+    });
+  }, [userUid, workspaceId, storageScope, workspaceRole]);
+
+  const getCaseById = useCallback(async (caseId: string): Promise<CaseByIdResult> => {
+    if (!userUid || !workspaceId || !storageScope) {
+      throw new Error('Workspace is not ready.');
+    }
+
+    const cleanId = validateCaseLookupId(caseId);
+    const scopeKey = storageScope;
+    const wsId = workspaceId;
+    const expectedRole = workspaceRole;
+
+    const snap = await getDoc(caseDoc(wsId, cleanId));
+
+    assertActiveScopeAndRole({
+      expectedScopeKey: scopeKey,
+      activeScopeKey: storageScopeRef.current,
+      expectedRole,
+      activeRole: workspaceRoleRef.current,
+    });
+    const currentIsSenior = workspaceRoleRef.current === 'senior';
+
+    if (!snap.exists()) {
+      return {
+        caseData: null,
+        fromCache: snap.metadata.fromCache,
+        scopeKey,
+      };
+    }
+
+    const mapped = docToCase(snap.id, snap.data() as Record<string, unknown>, snap.metadata.hasPendingWrites);
+    const caseData = currentIsSenior ? mapped : stripLegacyCaseFees(mapped);
+
+    return {
+      caseData,
+      fromCache: snap.metadata.fromCache,
+      scopeKey,
+    };
+  }, [userUid, workspaceId, storageScope, workspaceRole]);
+
   // Loading screen
   if (!loaded) return (
     <div className="min-h-screen bg-[#0B2A5B] flex items-center justify-center">
@@ -3302,6 +3404,8 @@ export function DataProvider({ children }: { children: ReactNode }) {
       financesServerConfirmed,
       financesError,
       exportCompleteWorkspaceBackup,
+      getCasesPage,
+      getCaseById,
       addCase, ensureInitialHearing, updateCase, deleteCase, getCase, getCaseHearings,
       addHearing, updateHearing, deleteHearing,
       restoreBackup,
