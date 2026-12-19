@@ -12,6 +12,7 @@ import { db } from '@/lib/firebase';
 import { useAuth } from '@/lib/auth';
 import { toast } from '@/components/ui/toast';
 import {
+  buildBackupFile,
   planBackupRestore,
   type RestoreProgress,
   type RestoreSummary,
@@ -23,7 +24,8 @@ import {
 } from './hearing-id';
 import {
   applyOutboxOverlay,
-  canExportOfflineSeniorFinances,
+  assertConsistentBackupCaptureWindow,
+  canExportOfflineCompleteBackup,
   canSafelyCompleteRestoredHearing,
   commitOutboxRemovalAndEnqueueRecalcAsync,
   enqueueAndVerifyPendingRecalcAsync,
@@ -41,13 +43,13 @@ import {
   loadPendingCompletionsAsync,
   loadPendingRecalcAsync,
   makePendingCompletionKey,
-  mergeCasesWithFinancesForBackup,
   mergeConflictingCases,
   mergeConflictingFinances,
   mergeConflictingHearings,
   mergeScopedCacheArray,
   migrateLegacyCaseFinanceTransaction,
   normalizeOutboxHearingTargetId,
+  prepareCompleteWorkspaceBackupPayload,
   removeAndVerifyPendingRecalcAsync,
   removePendingCompletionAsync,
   replayUpdateHearingTransaction,
@@ -285,7 +287,7 @@ interface StoreCtx {
   financesFromCache: boolean;
   financesServerConfirmed: boolean;
   financesError: string | null;
-  exportSeniorBackupCases: () => Promise<Case[]>;
+  exportCompleteWorkspaceBackup: (accountLabel: string) => Promise<{ json: string; filename: string; counts: { cases: number; hearings: number } }>;
   addCase: (d: Partial<Case>) => Promise<Case>;
   ensureInitialHearing: (caseId: string, date: string) => Promise<void>;
   updateCase: (id: string, d: Partial<Case>) => Promise<void>;
@@ -453,7 +455,9 @@ const EMPTY_CONFLICTS: SyncConflict[] = [];
 export function DataProvider({ children }: { children: ReactNode }) {
   const { user, displayName } = useAuth();
   const [baseCasesState, setBaseCasesState] = useState<ScopedSlice<Case[]>>({ scopeKey: '', data: EMPTY_CASES });
+  const [casesServerConfirmedState, setCasesServerConfirmedState] = useState<ScopedSlice<boolean>>({ scopeKey: '', data: false });
   const [baseHearingsState, setBaseHearingsState] = useState<ScopedSlice<Hearing[]>>({ scopeKey: '', data: EMPTY_HEARINGS });
+  const [hearingsServerConfirmedState, setHearingsServerConfirmedState] = useState<ScopedSlice<boolean>>({ scopeKey: '', data: false });
   const [baseFinancesState, setBaseFinancesState] = useState<ScopedSlice<Record<string, CaseFinanceRecord>>>({ scopeKey: '', data: EMPTY_FINANCES });
   const [financesStatusState, setFinancesStatusState] = useState<ScopedSlice<FinancesStatus>>({ scopeKey: '', data: 'idle' });
   const [financesFromCacheState, setFinancesFromCacheState] = useState<ScopedSlice<boolean>>({ scopeKey: '', data: false });
@@ -504,6 +508,7 @@ export function DataProvider({ children }: { children: ReactNode }) {
   const [sdkPendingWrites, setSdkPendingWrites] = useState(false);
 
   const flushingRef = useRef(false);
+  const syncMutationEpochRef = useRef(0);
   const uidRef = useRef<string | null>(null);
   const workspaceIdRef = useRef<string | null>(null);
   const storageScopeRef = useRef<string | null>(null);
@@ -521,9 +526,17 @@ export function DataProvider({ children }: { children: ReactNode }) {
     () => resolveScopedData(baseCasesState, storageScope, EMPTY_CASES),
     [baseCasesState, storageScope]
   );
+  const casesServerConfirmed = useMemo(
+    () => resolveScopedData(casesServerConfirmedState, storageScope, false),
+    [casesServerConfirmedState, storageScope]
+  );
   const baseHearings = useMemo(
     () => resolveScopedData(baseHearingsState, storageScope, EMPTY_HEARINGS),
     [baseHearingsState, storageScope]
+  );
+  const hearingsServerConfirmed = useMemo(
+    () => resolveScopedData(hearingsServerConfirmedState, storageScope, false),
+    [hearingsServerConfirmedState, storageScope]
   );
   const baseFinances = useMemo(
     () =>
@@ -594,6 +607,7 @@ export function DataProvider({ children }: { children: ReactNode }) {
   );
 
   const setOutbox = useCallback((nextQueue: OutboxMutation[], scopeKeyOverride?: string) => {
+    syncMutationEpochRef.current += 1;
     const targetScope = scopeKeyOverride ?? storageScopeRef.current ?? '';
     setOutboxState({ scopeKey: targetScope, data: nextQueue });
   }, []);
@@ -610,6 +624,7 @@ export function DataProvider({ children }: { children: ReactNode }) {
       nextOrUpdater: SyncConflict[] | ((prev: SyncConflict[]) => SyncConflict[]),
       scopeKeyOverride?: string
     ) => {
+      syncMutationEpochRef.current += 1;
       const targetScope = scopeKeyOverride ?? storageScopeRef.current ?? '';
       setConflictsState(prev => {
         const current = prev.scopeKey === targetScope ? prev.data : EMPTY_CONFLICTS;
@@ -835,6 +850,7 @@ export function DataProvider({ children }: { children: ReactNode }) {
     }
 
     flushingRef.current = true;
+    syncMutationEpochRef.current += 1;
     if (storageScopeRef.current === scopeKey) {
       updateSyncStatus('syncing');
       setSyncError(null);
@@ -1249,6 +1265,7 @@ export function DataProvider({ children }: { children: ReactNode }) {
       }
     } finally {
       flushingRef.current = false;
+      syncMutationEpochRef.current += 1;
     }
   }, [recoverPendingCompletions, retryPendingRecalculations, updateSyncStatus, syncScopedOutboxState, setConflicts]);
 
@@ -1375,7 +1392,9 @@ export function DataProvider({ children }: { children: ReactNode }) {
       uidRef.current = null;
       const timer = window.setTimeout(() => {
         setBaseCasesState({ scopeKey: '', data: EMPTY_CASES });
+        setCasesServerConfirmedState({ scopeKey: '', data: false });
         setBaseHearingsState({ scopeKey: '', data: EMPTY_HEARINGS });
+        setHearingsServerConfirmedState({ scopeKey: '', data: false });
         setBaseFinancesState({ scopeKey: '', data: EMPTY_FINANCES });
         setFinancesStatusState({ scopeKey: '', data: 'idle' });
         setFinancesFromCacheState({ scopeKey: '', data: false });
@@ -1548,6 +1567,7 @@ export function DataProvider({ children }: { children: ReactNode }) {
       }
 
       setBaseCasesState({ scopeKey, data: newCases });
+      setCasesServerConfirmedState({ scopeKey, data: !snap.metadata.fromCache });
       setLoaded(true);
 
       if (snap.metadata.hasPendingWrites) {
@@ -1617,6 +1637,7 @@ export function DataProvider({ children }: { children: ReactNode }) {
       }
       latestHearingsSnapshot = allWorkspaceHearings;
       setBaseHearingsState({ scopeKey, data: allWorkspaceHearings });
+      setHearingsServerConfirmedState({ scopeKey, data: !hSnap.metadata.fromCache });
       if (!hSnap.metadata.fromCache) {
         scheduleCloudCacheSave();
       }
@@ -3115,27 +3136,131 @@ export function DataProvider({ children }: { children: ReactNode }) {
     return hearings.filter(h => activeIds.has(h.caseId));
   }, [activeCases, hearings]);
 
-  const exportSeniorBackupCases = useCallback(async (): Promise<Case[]> => {
-    if (workspaceRole !== 'senior') {
-      // Junior exports must never fetch or include Senior-only finances.
-      return activeCases.map(c => ({ ...c, fee: undefined, feesPaid: undefined }));
-    }
+  const exportCompleteWorkspaceBackup = useCallback(async (
+    accountLabel: string
+  ): Promise<{ json: string; filename: string; counts: { cases: number; hearings: number } }> => {
     if (!userUid || !workspaceId || !storageScope) {
       throw new Error('Please sign in with Google to export a backup.');
     }
+    const wsId = workspaceId;
+    const scopeKey = storageScope;
+    const isSenior = workspaceRole === 'senior';
+    const initialEpoch = syncMutationEpochRef.current;
+
+    assertConsistentBackupCaptureWindow({
+      expectedScopeKey: scopeKey,
+      activeScopeKey: storageScopeRef.current,
+      isFlushingBefore: flushingRef.current,
+      isFlushingAfter: flushingRef.current,
+      epochBefore: initialEpoch,
+      epochAfter: syncMutationEpochRef.current,
+    });
+
     if (isOfflineBrowser()) {
-      if (canExportOfflineSeniorFinances(financesStatus, financesServerConfirmed)) {
-        return activeCases;
+      if (!canExportOfflineCompleteBackup({
+        workspaceRole,
+        casesServerConfirmed,
+        hearingsServerConfirmed,
+        financesStatus,
+        financesServerConfirmed,
+      })) {
+        throw new Error('A complete server-confirmed workspace backup is not available offline. Reconnect to the internet before exporting.');
       }
-      throw new Error('A complete server-confirmed finance dataset is not available offline. Reconnect to the internet before exporting.');
+      const captureFlushingBefore = flushingRef.current;
+      const freshOutbox = await loadOutboxAsync<OutboxMutation>(scopeKey);
+      const freshConflicts = loadConflicts(scopeKey);
+      assertConsistentBackupCaptureWindow({
+        expectedScopeKey: scopeKey,
+        activeScopeKey: storageScopeRef.current,
+        isFlushingBefore: captureFlushingBefore,
+        isFlushingAfter: flushingRef.current,
+        epochBefore: initialEpoch,
+        epochAfter: syncMutationEpochRef.current,
+      });
+      const payload = prepareCompleteWorkspaceBackupPayload({
+        serverCases: baseCases,
+        serverHearings: baseHearings,
+        serverFinancesMap: isSenior ? baseFinances : {},
+        outbox: freshOutbox,
+        conflicts: freshConflicts,
+        isSenior,
+      });
+      return buildBackupFile({
+        cases: payload.cases,
+        hearings: payload.hearings,
+        accountLabel,
+        workspaceId: wsId,
+      });
     }
-    const serverFinSnap = await getDocsFromServer(caseFinancesCol(workspaceId));
+
+    const [caseSnap, hearingSnap, finSnap] = await Promise.all([
+      getDocsFromServer(casesCol(wsId)),
+      getDocsFromServer(workspaceHearingsCol(wsId)),
+      isSenior ? getDocsFromServer(caseFinancesCol(wsId)) : Promise.resolve(null),
+    ]);
+
+    assertConsistentBackupCaptureWindow({
+      expectedScopeKey: scopeKey,
+      activeScopeKey: storageScopeRef.current,
+      isFlushingBefore: flushingRef.current,
+      isFlushingAfter: flushingRef.current,
+      epochBefore: initialEpoch,
+      epochAfter: syncMutationEpochRef.current,
+    });
+
+    const captureFlushingBefore = flushingRef.current;
+    const freshOutbox = await loadOutboxAsync<OutboxMutation>(scopeKey);
+    const freshConflicts = loadConflicts(scopeKey);
+
+    assertConsistentBackupCaptureWindow({
+      expectedScopeKey: scopeKey,
+      activeScopeKey: storageScopeRef.current,
+      isFlushingBefore: captureFlushingBefore,
+      isFlushingAfter: flushingRef.current,
+      epochBefore: initialEpoch,
+      epochAfter: syncMutationEpochRef.current,
+    });
+
+    const serverCases = caseSnap.docs.map(d =>
+      docToCase(d.id, d.data() as Record<string, unknown>, d.metadata.hasPendingWrites)
+    );
+    const serverHearings = hearingSnap.docs.map(d =>
+      docToHearing(d.id, d.data() as Record<string, unknown>, d.metadata.hasPendingWrites)
+    );
     const serverFinancesMap: Record<string, CaseFinanceRecord> = {};
-    for (const d of serverFinSnap.docs) {
-      serverFinancesMap[d.id] = docToCaseFinance(d.id, d.data() as Record<string, unknown>);
+    if (isSenior && finSnap) {
+      for (const d of finSnap.docs) {
+        serverFinancesMap[d.id] = docToCaseFinance(d.id, d.data() as Record<string, unknown>, d.metadata.hasPendingWrites);
+      }
     }
-    return mergeCasesWithFinancesForBackup(activeCases, serverFinancesMap, outbox);
-  }, [workspaceRole, userUid, workspaceId, storageScope, activeCases, financesStatus, financesServerConfirmed, outbox]);
+
+    const payload = prepareCompleteWorkspaceBackupPayload({
+      serverCases,
+      serverHearings,
+      serverFinancesMap,
+      outbox: freshOutbox,
+      conflicts: freshConflicts,
+      isSenior,
+    });
+    return buildBackupFile({
+      cases: payload.cases,
+      hearings: payload.hearings,
+      accountLabel,
+      workspaceId: wsId,
+    });
+  }, [
+    userUid,
+    workspaceId,
+    storageScope,
+    workspaceRole,
+    casesServerConfirmed,
+    hearingsServerConfirmed,
+    financesStatus,
+    financesServerConfirmed,
+    baseCases,
+    baseHearings,
+    baseFinances,
+  ]);
 
   // Loading screen
   if (!loaded) return (
@@ -3176,7 +3301,7 @@ export function DataProvider({ children }: { children: ReactNode }) {
       financesFromCache,
       financesServerConfirmed,
       financesError,
-      exportSeniorBackupCases,
+      exportCompleteWorkspaceBackup,
       addCase, ensureInitialHearing, updateCase, deleteCase, getCase, getCaseHearings,
       addHearing, updateHearing, deleteHearing,
       restoreBackup,

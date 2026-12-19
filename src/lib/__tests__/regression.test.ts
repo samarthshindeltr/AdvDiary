@@ -25,7 +25,11 @@ import {
 import {
   applyOutboxOverlay,
   areFirestoreTimestampsEqual,
+  assertConsistentBackupCaptureWindow,
+  assertNoUnresolvedBackupConflicts,
+  BACKUP_SYNC_CHANGED_ERROR,
   buildHearingUpdatedActivity,
+  canExportOfflineCompleteBackup,
   canExportOfflineSeniorFinances,
   canSafelyCompleteRestoredHearing,
   commitOutboxRemovalAndEnqueueRecalcAsync,
@@ -46,6 +50,7 @@ import {
   mergeConflictingHearings,
   mergeScopedCacheArray,
   migrateLegacyCaseFinanceTransaction,
+  prepareCompleteWorkspaceBackupPayload,
   RECEIPT_RETENTION_POLICY,
   removeAndVerifyPendingRecalcAsync,
   replayUpdateHearingTransaction,
@@ -2260,10 +2265,10 @@ test("phase2: lazy Senior finance listener, FeesPage loading/retry states, and c
   assert.match(feesSrc, /onClick=\{retryFinances\}/);
   assert.match(feesSrc, /financesStatus === 'ready' && financesFromCache && !isOnline/);
 
-  // 3. ProfilePage uses exportSeniorBackupCases for Senior and passes cases for Junior; offline fails closed if incomplete
-  assert.match(profileSrc, /workspaceRole === 'senior' \? await exportSeniorBackupCases\(\) : cases/);
-  assert.match(storeSrc, /getDocsFromServer\(caseFinancesCol\(workspaceId\)\)/);
-  assert.match(storeSrc, /A complete server-confirmed finance dataset is not available offline\./);
+  // 3. ProfilePage uses exportCompleteWorkspaceBackup; store.tsx uses getDocsFromServer and fails closed offline
+  assert.match(profileSrc, /await exportCompleteWorkspaceBackup\(accountLabel\)/);
+  assert.match(storeSrc, /getDocsFromServer\(caseFinancesCol\(wsId\)\)/);
+  assert.match(storeSrc, /A complete server-confirmed workspace backup is not available offline\./);
 
   // 4. Executable mergeCasesWithFinancesForBackup: server finances + legacy fallback + outbox overlay
   const baseCase1 = {
@@ -2348,6 +2353,327 @@ test("phase2 final safety: server-confirmed finance state gates offline backup e
   assert.match(storeSrc, /financesServerConfirmedState/);
   assert.match(storeSrc, /setFinancesServerConfirmedState\(\{\s*scopeKey,\s*data:\s*!fSnap\.metadata\.fromCache\s*\}\)/);
   assert.match(storeSrc, /setFinancesServerConfirmedState\(\{\s*scopeKey,\s*data:\s*false\s*\}\);\s*setFinancesErrorState/);
-  assert.match(storeSrc, /canExportOfflineSeniorFinances\(financesStatus,\s*financesServerConfirmed\)/);
+  assert.match(storeSrc, /canExportOfflineCompleteBackup\(\{/);
   assert.match(storeSrc, /workspaceRole === 'senior'\s*\?\s*resolveScopedData\(financesServerConfirmedState,\s*storageScope,\s*false\)\s*:\s*false/);
+});
+
+test("phase3A.1: independent complete workspace backup handles all mutations, conflicts, offline gates, Junior isolation, and roundtrip restore", async () => {
+  // 1. Offline completeness gate fails closed unless all required collections are server-confirmed
+  assert.equal(canExportOfflineCompleteBackup({
+    workspaceRole: "senior",
+    casesServerConfirmed: true,
+    hearingsServerConfirmed: true,
+    financesStatus: "ready",
+    financesServerConfirmed: false,
+  }), false);
+  assert.equal(canExportOfflineCompleteBackup({
+    workspaceRole: "senior",
+    casesServerConfirmed: false,
+    hearingsServerConfirmed: true,
+    financesStatus: "ready",
+    financesServerConfirmed: true,
+  }), false);
+  assert.equal(canExportOfflineCompleteBackup({
+    workspaceRole: "senior",
+    casesServerConfirmed: true,
+    hearingsServerConfirmed: true,
+    financesStatus: "ready",
+    financesServerConfirmed: true,
+  }), true);
+  assert.equal(canExportOfflineCompleteBackup({
+    workspaceRole: "junior",
+    casesServerConfirmed: true,
+    hearingsServerConfirmed: true,
+    financesStatus: "idle",
+    financesServerConfirmed: false,
+  }), true);
+
+  // 2. Unresolved conflicts reject export rather than silently discarding either version
+  assert.throws(
+    () => assertNoUnresolvedBackupConflicts([
+      {
+        entityKind: "finance",
+        id: "conf-1",
+        caseId: "c1",
+        caseLabel: "Client 1",
+        detectedAtIso: "2026-03-01T00:00:00.000Z",
+        baseUpdatedAtIso: "2026-02-01T00:00:00.000Z",
+        serverFinance: { caseId: "c1", fee: 10000, feesPaid: 5000, updatedAt: "2026-02-15T00:00:00.000Z" },
+        localFinance: { caseId: "c1", fee: 12000, feesPaid: 5000, updatedAt: "2026-03-01T00:00:00.000Z" },
+        localPatch: { fee: 12000 },
+        mutationId: "m-conf-1",
+      },
+    ]),
+    /Resolve 1 pending sync conflict/
+  );
+
+  // 3. prepareCompleteWorkspaceBackupPayload applies all outbox mutations, deletes, legacy fallback, and newer server finances
+  const serverCases = [
+    {
+      id: "c1",
+      clientName: "Case One",
+      caseNumber: "1/2026",
+      court: "HC",
+      status: "Active" as const,
+      ownerId: "ws-1",
+      members: {},
+      memberIds: [],
+      createdAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-01T00:00:00.000Z",
+      deletedAt: null,
+      fee: 100, // stale legacy field
+      feesPaid: 50,
+    },
+    {
+      id: "c-deleted",
+      clientName: "Pending Delete",
+      caseNumber: "2/2026",
+      court: "DC",
+      status: "Active" as const,
+      ownerId: "ws-1",
+      members: {},
+      memberIds: [],
+      createdAt: "2026-01-02T00:00:00.000Z",
+      updatedAt: "2026-01-02T00:00:00.000Z",
+      deletedAt: null,
+    },
+  ];
+  const serverHearings = [
+    {
+      id: "h1",
+      ownerId: "ws-1",
+      caseId: "c1",
+      date: "2026-04-01",
+      completed: false,
+      createdAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-01T00:00:00.000Z",
+    },
+    {
+      id: "h-del",
+      ownerId: "ws-1",
+      caseId: "c1",
+      date: "2026-04-02",
+      completed: false,
+      createdAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-01T00:00:00.000Z",
+    },
+    {
+      id: "h-orphan",
+      ownerId: "ws-1",
+      caseId: "c-deleted",
+      date: "2026-04-03",
+      completed: false,
+      createdAt: "2026-01-02T00:00:00.000Z",
+      updatedAt: "2026-01-02T00:00:00.000Z",
+    },
+  ];
+  const serverFinancesMap = {
+    c1: { caseId: "c1", fee: 50000, feesPaid: 20000, updatedAt: "2026-02-01T00:00:00.000Z" },
+  };
+  const outbox: OutboxMutation[] = [
+    {
+      mutationId: "m1",
+      kind: "addCase",
+      targetId: "c-offline",
+      payload: {
+        id: "c-offline",
+        clientName: "Offline New",
+        caseNumber: "3/2026",
+        court: "SC",
+        status: "Active",
+        ownerId: "ws-1",
+        members: {},
+        memberIds: [],
+        createdAt: "2026-03-01T00:00:00.000Z",
+        updatedAt: "2026-03-01T00:00:00.000Z",
+        deletedAt: null,
+        fee: 15000,
+        feesPaid: 5000,
+      },
+      hasInitialHearing: false,
+      createdAtIso: "2026-03-01T00:00:00.000Z",
+    },
+    {
+      mutationId: "m2",
+      kind: "updateCase",
+      targetId: "c1",
+      baseUpdatedAtIso: "2026-01-01T00:00:00.000Z",
+      patch: { feesPaid: 30000, notes: "Updated offline" },
+      createdAtIso: "2026-03-01T00:01:00.000Z",
+    },
+    {
+      mutationId: "m3",
+      kind: "deleteCase",
+      targetId: "c-deleted",
+      baseUpdatedAtIso: "2026-01-02T00:00:00.000Z",
+      deletedAtIso: "2026-03-01T00:02:00.000Z",
+      createdAtIso: "2026-03-01T00:02:00.000Z",
+    },
+    {
+      mutationId: "m4",
+      kind: "addHearing",
+      targetId: "h-new",
+      caseId: "c-offline",
+      payload: {
+        id: "h-new",
+        ownerId: "ws-1",
+        caseId: "c-offline",
+        date: "2026-05-10",
+        completed: false,
+        createdAt: "2026-03-01T00:03:00.000Z",
+        updatedAt: "2026-03-01T00:03:00.000Z",
+      },
+      createdAtIso: "2026-03-01T00:03:00.000Z",
+    },
+    {
+      mutationId: "m5",
+      kind: "updateHearing",
+      targetId: "h1",
+      caseId: "c1",
+      baseUpdatedAtIso: "2026-01-01T00:00:00.000Z",
+      patch: { notes: "Hearing note offline" },
+      createdAtIso: "2026-03-01T00:04:00.000Z",
+    },
+    {
+      mutationId: "m6",
+      kind: "deleteHearing",
+      targetId: "h-del",
+      caseId: "c1",
+      baseUpdatedAtIso: "2026-01-01T00:00:00.000Z",
+      createdAtIso: "2026-03-01T00:05:00.000Z",
+    },
+  ];
+
+  const seniorPayload = prepareCompleteWorkspaceBackupPayload({
+    serverCases,
+    serverHearings,
+    serverFinancesMap,
+    outbox,
+    conflicts: [],
+    isSenior: true,
+  });
+  const seniorCaseMap = new Map(seniorPayload.cases.map(c => [c.id, c]));
+  assert.equal(seniorCaseMap.has("c-deleted"), false);
+  assert.equal(seniorCaseMap.get("c1")?.fee, 50000);
+  assert.equal(seniorCaseMap.get("c1")?.feesPaid, 30000);
+  assert.equal(seniorCaseMap.get("c1")?.notes, "Updated offline");
+  assert.equal(seniorCaseMap.get("c-offline")?.fee, 15000);
+  assert.equal(seniorCaseMap.get("c-offline")?.feesPaid, 5000);
+  const seniorHearingMap = new Map(seniorPayload.hearings.map(h => [h.id, h]));
+  assert.equal(seniorHearingMap.has("h-del"), false);
+  assert.equal(seniorHearingMap.has("h-orphan"), false);
+  assert.equal(seniorHearingMap.get("h1")?.notes, "Hearing note offline");
+  assert.equal(seniorHearingMap.get("h-new")?.date, "2026-05-10");
+
+  // 4. Roundtrip through buildBackupFile and parseAndVerifyBackupFile
+  const built = await buildBackupFile({
+    cases: seniorPayload.cases,
+    hearings: seniorPayload.hearings,
+    accountLabel: "senior@example.com",
+    workspaceId: "ws-1",
+  });
+  const verified = await parseAndVerifyBackupFile(built.json);
+  assert.equal(verified.workspaceId, "ws-1");
+  assert.equal(verified.cases.length, 2);
+  assert.equal(verified.hearings.length, 2);
+
+  // 5. Junior payload strips all finance fields even if outbox/cases had any
+  const juniorPayload = prepareCompleteWorkspaceBackupPayload({
+    serverCases,
+    serverHearings,
+    serverFinancesMap,
+    outbox,
+    conflicts: [],
+    isSenior: false,
+  });
+  for (const jc of juniorPayload.cases) {
+    assert.equal(jc.fee, undefined);
+    assert.equal(jc.feesPaid, undefined);
+  }
+
+  // 6. Store source fetches cases/hearings/finances independently from server and never fetches finances for Junior
+  const storeSrc = fs.readFileSync(path.resolve(process.cwd(), "src/lib/store.tsx"), "utf8");
+  assert.match(storeSrc, /getDocsFromServer\(casesCol\(wsId\)\)/);
+  assert.match(storeSrc, /getDocsFromServer\(workspaceHearingsCol\(wsId\)\)/);
+  assert.match(storeSrc, /isSenior \? getDocsFromServer\(caseFinancesCol\(wsId\)\) : Promise\.resolve\(null\)/);
+});
+
+test("phase3A.1 final safety: concurrent flush/epoch changes and workspace switches abort export safely", () => {
+  // 1. Consistent capture window passes
+  assert.doesNotThrow(() =>
+    assertConsistentBackupCaptureWindow({
+      expectedScopeKey: "uid-1:ws-A",
+      activeScopeKey: "uid-1:ws-A",
+      isFlushingBefore: false,
+      isFlushingAfter: false,
+      epochBefore: 5,
+      epochAfter: 5,
+    })
+  );
+
+  // 2. Active flush before or after capture aborts with BACKUP_SYNC_CHANGED_ERROR
+  assert.throws(
+    () =>
+      assertConsistentBackupCaptureWindow({
+        expectedScopeKey: "uid-1:ws-A",
+        activeScopeKey: "uid-1:ws-A",
+        isFlushingBefore: true,
+        isFlushingAfter: false,
+        epochBefore: 5,
+        epochAfter: 5,
+      }),
+    new RegExp(BACKUP_SYNC_CHANGED_ERROR.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))
+  );
+  assert.throws(
+    () =>
+      assertConsistentBackupCaptureWindow({
+        expectedScopeKey: "uid-1:ws-A",
+        activeScopeKey: "uid-1:ws-A",
+        isFlushingBefore: false,
+        isFlushingAfter: true,
+        epochBefore: 5,
+        epochAfter: 5,
+      }),
+    new RegExp(BACKUP_SYNC_CHANGED_ERROR.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))
+  );
+
+  // 3. Flush starting and completing during async read/capture changes epoch -> aborts
+  assert.throws(
+    () =>
+      assertConsistentBackupCaptureWindow({
+        expectedScopeKey: "uid-1:ws-A",
+        activeScopeKey: "uid-1:ws-A",
+        isFlushingBefore: false,
+        isFlushingAfter: false,
+        epochBefore: 5,
+        epochAfter: 7,
+      }),
+    new RegExp(BACKUP_SYNC_CHANGED_ERROR.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))
+  );
+
+  // 4. Workspace switch during server reads aborts export
+  assert.throws(
+    () =>
+      assertConsistentBackupCaptureWindow({
+        expectedScopeKey: "uid-1:ws-A",
+        activeScopeKey: "uid-1:ws-B",
+        isFlushingBefore: false,
+        isFlushingAfter: false,
+        epochBefore: 5,
+        epochAfter: 5,
+      }),
+    /Workspace changed while the backup was being prepared/
+  );
+
+  // 5. store.tsx uses syncMutationEpochRef, fresh loadOutboxAsync/loadConflicts after await, and post-await scope checks
+  const storeSrc = fs.readFileSync(path.resolve(process.cwd(), "src/lib/store.tsx"), "utf8");
+  assert.match(storeSrc, /syncMutationEpochRef\.current \+= 1;/);
+  assert.match(storeSrc, /const freshOutbox = await loadOutboxAsync<OutboxMutation>\(scopeKey\);\s*const freshConflicts = loadConflicts\(scopeKey\);/);
+  assert.match(storeSrc, /outbox:\s*freshOutbox,\s*conflicts:\s*freshConflicts/);
+  const exportStart = storeSrc.indexOf("const exportCompleteWorkspaceBackup = useCallback");
+  const exportEnd = storeSrc.indexOf("// Loading screen");
+  assert.ok(exportStart > 0 && exportEnd > exportStart);
+  const exportBody = storeSrc.slice(exportStart, exportEnd);
+  assert.equal(/\boutbox\b/.test(exportBody.replace(/outbox:\s*freshOutbox/g, "")), false);
+  assert.equal(/\bconflicts\b/.test(exportBody.replace(/conflicts:\s*freshConflicts/g, "")), false);
 });

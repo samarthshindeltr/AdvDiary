@@ -1037,3 +1037,109 @@ export function canExportOfflineSeniorFinances(
 ): boolean {
   return financesStatus === "ready" && financesServerConfirmed;
 }
+
+/** Reject backup export when unresolved sync conflicts exist so neither version is silently discarded. */
+export function assertNoUnresolvedBackupConflicts(conflicts: SyncConflict[]): void {
+  if (conflicts.length > 0) {
+    throw new Error(
+      `Resolve ${conflicts.length} pending sync conflict${conflicts.length === 1 ? "" : "s"} before exporting a backup so neither version is silently discarded.`
+    );
+  }
+}
+
+/**
+ * Permit offline complete backup export only when all required workspace collections
+ * have been confirmed from the server during the current session without revocation.
+ */
+export function canExportOfflineCompleteBackup({
+  workspaceRole,
+  casesServerConfirmed,
+  hearingsServerConfirmed,
+  financesStatus,
+  financesServerConfirmed,
+}: {
+  workspaceRole: "senior" | "junior";
+  casesServerConfirmed: boolean;
+  hearingsServerConfirmed: boolean;
+  financesStatus: string;
+  financesServerConfirmed: boolean;
+}): boolean {
+  if (!casesServerConfirmed || !hearingsServerConfirmed) return false;
+  if (workspaceRole === "senior") {
+    return canExportOfflineSeniorFinances(financesStatus, financesServerConfirmed);
+  }
+  return true;
+}
+
+/**
+ * Build a complete, conflict-checked backup payload from authoritative collection snapshots
+ * and pending outbox mutations, independent of paginated UI state.
+ */
+export function prepareCompleteWorkspaceBackupPayload({
+  serverCases,
+  serverHearings,
+  serverFinancesMap,
+  outbox,
+  conflicts,
+  isSenior,
+}: {
+  serverCases: Case[];
+  serverHearings: Hearing[];
+  serverFinancesMap: Record<string, CaseFinanceRecord>;
+  outbox: OutboxMutation[];
+  conflicts: SyncConflict[];
+  isSenior: boolean;
+}): { cases: Case[]; hearings: Hearing[] } {
+  assertNoUnresolvedBackupConflicts(conflicts);
+
+  const baseCasesWithRole = isSenior
+    ? serverCases.map((c) => {
+        const fin = serverFinancesMap[c.id];
+        if (!fin) return c;
+        return {
+          ...c,
+          fee: fin.fee !== undefined ? fin.fee : c.fee,
+          feesPaid: fin.feesPaid !== undefined ? fin.feesPaid : c.feesPaid,
+        };
+      })
+    : serverCases.map((c) => ({ ...c, fee: undefined, feesPaid: undefined }));
+
+  const overlaid = applyOutboxOverlay(baseCasesWithRole, serverHearings, outbox);
+  const activeCases = overlaid.cases
+    .filter((c) => !c.deletedAt)
+    .map((c) => (isSenior ? c : { ...c, fee: undefined, feesPaid: undefined }));
+  const activeCaseIds = new Set(activeCases.map((c) => c.id));
+  const activeHearings = overlaid.hearings.filter((h) => activeCaseIds.has(h.caseId));
+
+  return { cases: activeCases, hearings: activeHearings };
+}
+
+export const BACKUP_SYNC_CHANGED_ERROR =
+  "Synchronization changed while the backup was being prepared. Please wait for sync to finish and export again.";
+
+/**
+ * Validate that workspace scope and outbox/conflict synchronization state remained
+ * stable across async backup capture boundaries.
+ */
+export function assertConsistentBackupCaptureWindow({
+  expectedScopeKey,
+  activeScopeKey,
+  isFlushingBefore,
+  isFlushingAfter,
+  epochBefore,
+  epochAfter,
+}: {
+  expectedScopeKey: string;
+  activeScopeKey: string | null | undefined;
+  isFlushingBefore: boolean;
+  isFlushingAfter: boolean;
+  epochBefore: number;
+  epochAfter: number;
+}): void {
+  if (!expectedScopeKey || activeScopeKey !== expectedScopeKey) {
+    throw new Error("Workspace changed while the backup was being prepared. Export cancelled.");
+  }
+  if (isFlushingBefore || isFlushingAfter || epochBefore !== epochAfter) {
+    throw new Error(BACKUP_SYNC_CHANGED_ERROR);
+  }
+}
