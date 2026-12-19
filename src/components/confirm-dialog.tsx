@@ -17,6 +17,7 @@ export function ConfirmDialog({
   cancelLabel = "Cancel",
   destructive = false,
   loading = false,
+  confirmDisabled = false,
   onConfirm,
   children,
 }: {
@@ -28,6 +29,7 @@ export function ConfirmDialog({
   cancelLabel?: string;
   destructive?: boolean;
   loading?: boolean;
+  confirmDisabled?: boolean;
   onConfirm: () => void | Promise<void>;
   children?: React.ReactNode;
 }) {
@@ -54,7 +56,7 @@ export function ConfirmDialog({
           </button>
           <button
             type="button"
-            disabled={loading}
+            disabled={loading || confirmDisabled}
             onClick={() => void onConfirm()}
             className={`min-h-10 rounded-xl px-4 text-xs font-semibold text-white transition-colors disabled:opacity-60 ${
               destructive

@@ -19,6 +19,7 @@ import {
   parseAndVerifyBackupFile,
   planBackupRestore,
   recordBackupCompleted,
+  validateBackupWorkspaceCompatibility,
   type BackupReminderInfo,
   type RestorePlan,
   type RestoreProgress,
@@ -27,7 +28,7 @@ import {
 import { downloadBlobFile } from '@/lib/pdf';
 
 export default function ProfilePage() {
-  const { cases, hearings, restoreBackup, workspaceRole } = useStore();
+  const { cases, hearings, restoreBackup, workspaceId, workspaceRole } = useStore();
   const { user, displayName, photoURL, profileError, authError, updateDisplayName, updateProfilePhoto, logout } = useAuth();
   const { isDark, toggleTheme } = useTheme();
   const [loggingOut, setLoggingOut] = useState(false);
@@ -40,7 +41,13 @@ export default function ProfilePage() {
   const [exportingBackup, setExportingBackup] = useState(false);
   const [restoringBackup, setRestoringBackup] = useState(false);
   const [restoreProgress, setRestoreProgress] = useState<RestoreProgress | null>(null);
-  const [pendingRestore, setPendingRestore] = useState<{ backup: VerifiedBackup; plan: RestorePlan } | null>(null);
+  const [pendingRestore, setPendingRestore] = useState<{
+    backup: VerifiedBackup;
+    plan: RestorePlan;
+    requiresWorkspaceConfirm: boolean;
+    workspaceWarning?: string;
+  } | null>(null);
+  const [legacyWorkspaceConfirmed, setLegacyWorkspaceConfirmed] = useState(false);
   const [backupReminder, setBackupReminder] = useState<BackupReminderInfo>(() => getBackupReminderInfo());
   const photoInputRef = useRef<HTMLInputElement>(null);
   const backupInputRef = useRef<HTMLInputElement>(null);
@@ -151,14 +158,16 @@ export default function ProfilePage() {
     setExportingBackup(true);
     try {
       const accountLabel = user?.email || displayName || 'Advocate';
-      const { json, filename, counts } = await buildBackupFile({ cases, hearings, accountLabel });
+      const { json, filename, counts } = await buildBackupFile({ cases, hearings, accountLabel, workspaceId });
       const blob = new Blob([json], { type: 'application/json' });
       downloadBlobFile(blob, filename);
       setBackupReminder(recordBackupCompleted(counts.cases));
       toast.add({
         type: 'success',
         title: 'Backup Downloaded',
-        description: `${filename} (${counts.cases} cases, ${counts.hearings} hearings)`,
+        description: workspaceRole === 'junior'
+          ? `${filename} (${counts.cases} cases, ${counts.hearings} hearings — excludes Senior-only finances)`
+          : `${filename} (${counts.cases} cases, ${counts.hearings} hearings)`,
       });
     } catch (error: unknown) {
       toast.add({
@@ -178,13 +187,30 @@ export default function ProfilePage() {
     try {
       const text = await file.text();
       const backup = await parseAndVerifyBackupFile(text);
+      const wsCheck = validateBackupWorkspaceCompatibility(backup.workspaceId, workspaceId);
+      if (wsCheck.status === 'mismatch') {
+        setPendingRestore(null);
+        setLegacyWorkspaceConfirmed(false);
+        toast.add({
+          type: 'error',
+          title: 'Workspace mismatch',
+          description: wsCheck.message,
+        });
+        return;
+      }
       const plan = planBackupRestore({
         existingCases: cases,
         existingHearings: hearings,
         backupCases: backup.cases,
         backupHearings: backup.hearings,
       });
-      setPendingRestore({ backup, plan });
+      setLegacyWorkspaceConfirmed(false);
+      setPendingRestore({
+        backup,
+        plan,
+        requiresWorkspaceConfirm: wsCheck.status === 'legacy_unverified',
+        workspaceWarning: wsCheck.status === 'legacy_unverified' ? wsCheck.message : undefined,
+      });
     } catch (error: unknown) {
       toast.add({
         type: 'error',
@@ -196,6 +222,15 @@ export default function ProfilePage() {
 
   const handleConfirmRestore = async () => {
     if (!pendingRestore || restoringBackup) return;
+    const wsCheck = validateBackupWorkspaceCompatibility(pendingRestore.backup.workspaceId, workspaceId);
+    if (wsCheck.status === 'mismatch') {
+      toast.add({ type: 'error', title: 'Workspace mismatch', description: wsCheck.message });
+      setPendingRestore(null);
+      return;
+    }
+    if (wsCheck.status === 'legacy_unverified' && !legacyWorkspaceConfirmed) {
+      return;
+    }
     setRestoringBackup(true);
     setRestoreProgress(null);
     try {
@@ -455,6 +490,12 @@ export default function ProfilePage() {
               )}
             </div>
 
+            {workspaceRole === 'junior' && (
+              <p className="rounded-xl border border-amber-300/60 bg-amber-50/70 dark:border-amber-700/50 dark:bg-amber-950/30 px-3 py-2 text-[11px] leading-relaxed text-amber-900 dark:text-amber-200">
+                Junior export notice: Junior backups include cases and hearings only. Senior-only financial records (fee and feesPaid) are excluded.
+              </p>
+            )}
+
             <p className="text-[11px] leading-relaxed text-muted-foreground">
               Exports include client details, case notes, fee history, and hearings with a SHA-256 checksum. Restoring performs a conflict-safe merge that preserves newer existing records. Server-side automated Cloud Firestore scheduled backups require upgrading Firebase to the paid Blaze plan.
             </p>
@@ -464,7 +505,12 @@ export default function ProfilePage() {
 
       <ConfirmDialog
         open={Boolean(pendingRestore)}
-        onOpenChange={(open) => { if (!open && !restoringBackup) setPendingRestore(null); }}
+        onOpenChange={(open) => {
+          if (!open && !restoringBackup) {
+            setPendingRestore(null);
+            setLegacyWorkspaceConfirmed(false);
+          }
+        }}
         title="Confirm Safe Backup Restore"
         description={
           pendingRestore
@@ -475,6 +521,7 @@ export default function ProfilePage() {
         }
         confirmLabel="Merge & Restore"
         loading={restoringBackup}
+        confirmDisabled={Boolean(pendingRestore?.requiresWorkspaceConfirm && !legacyWorkspaceConfirmed)}
         onConfirm={handleConfirmRestore}
       >
         {pendingRestore && (
@@ -506,6 +553,17 @@ export default function ProfilePage() {
             <p className="border-t border-border pt-2 text-[11px] leading-relaxed text-muted-foreground">
               Keep this tab open until restore finishes. If the browser closes or refreshes midway, select this same backup file and run restore again — already-restored records are checked and safely skipped where newer or equal.
             </p>
+            {pendingRestore.requiresWorkspaceConfirm && (
+              <label className="flex items-start gap-2 rounded-lg border border-amber-300/70 bg-amber-50/70 dark:border-amber-700/60 dark:bg-amber-950/30 p-2.5 text-[11px] text-amber-900 dark:text-amber-200 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={legacyWorkspaceConfirmed}
+                  onChange={(e) => setLegacyWorkspaceConfirmed(e.target.checked)}
+                  className="mt-0.5 shrink-0"
+                />
+                <span>{pendingRestore.workspaceWarning}</span>
+              </label>
+            )}
             {restoreProgress && (
               <div className="border-t border-border pt-2 space-y-1 text-[11px]">
                 <div className="flex justify-between font-semibold text-navy-700 dark:text-sky-400">

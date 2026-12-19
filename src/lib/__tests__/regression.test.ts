@@ -78,8 +78,10 @@ import {
 } from "../migration-state";
 import {
   buildBackupFile,
+  buildBackupFilename,
   parseAndVerifyBackupFile,
   planBackupRestore,
+  validateBackupWorkspaceCompatibility,
 } from "../backup";
 import {
   buildReminderNotificationContent,
@@ -1923,4 +1925,85 @@ test("migrateLegacyCaseFinanceTransaction handles A-G: atomic create, newer-valu
     assert.doesNotMatch(storeSrc, /setDoc\(\s*caseFinanceDoc\(wsId,\s*c\.id\)/);
     assert.match(rulesSrc, /match \/caseFinances\/\{caseId\}[\s\S]*?allow read, delete: if isWorkspaceOwner\(workspaceId\);/);
   }
+});
+
+test("backup hardening: workspace binding, duplicate IDs, checksum safety, unique filenames, legacy compat, and junior notice", async () => {
+  const c1 = makeCase({ id: "c-bh-1", clientName: "Client One", caseNumber: "BH/1/2026" });
+  const h1 = makeHearing({ id: "h-bh-1", caseId: "c-bh-1", date: "2026-12-20" });
+
+  // 1. Matching workspace ID accepted & valid SHA-256 verified
+  const exp1 = await buildBackupFile({
+    cases: [c1],
+    hearings: [h1],
+    accountLabel: "senior@example.com",
+    workspaceId: "ws-senior-123",
+  });
+  const parsed1 = await parseAndVerifyBackupFile(exp1.json);
+  assert.equal(parsed1.checksumVerified, true);
+  assert.equal(parsed1.workspaceId, "ws-senior-123");
+  assert.equal(validateBackupWorkspaceCompatibility(parsed1.workspaceId, "ws-senior-123").status, "matched");
+
+  // 2. Mismatched workspace ID blocked before writes
+  const mismatch = validateBackupWorkspaceCompatibility(parsed1.workspaceId, "ws-other-999");
+  assert.equal(mismatch.status, "mismatch");
+
+  // 3. Legacy advdiary-backup-v1 without workspaceId remains compatible but requires explicit confirmation
+  const legacyExp = await buildBackupFile({
+    cases: [c1],
+    hearings: [h1],
+    accountLabel: "legacy@example.com",
+  });
+  const parsedLegacy = await parseAndVerifyBackupFile(legacyExp.json);
+  assert.equal(parsedLegacy.workspaceId, undefined);
+  assert.equal(parsedLegacy.checksumVerified, true);
+  assert.equal(validateBackupWorkspaceCompatibility(parsedLegacy.workspaceId, "ws-senior-123").status, "legacy_unverified");
+
+  // 4. Duplicate case IDs rejected
+  const dupCasePayload = JSON.parse(exp1.json);
+  dupCasePayload.cases.push({ ...dupCasePayload.cases[0] });
+  await assert.rejects(() => parseAndVerifyBackupFile(JSON.stringify(dupCasePayload)), /duplicate case IDs/i);
+
+  // 5. Duplicate hearing IDs rejected
+  const dupHearingPayload = JSON.parse(exp1.json);
+  dupHearingPayload.hearings.push({ ...dupHearingPayload.hearings[0] });
+  await assert.rejects(() => parseAndVerifyBackupFile(JSON.stringify(dupHearingPayload)), /duplicate hearing IDs/i);
+
+  // 6. Unavailable non-secure-context checksum rejected
+  const insecurePayload = JSON.parse(exp1.json);
+  insecurePayload.checksumSha256 = "unavailable-non-secure-context";
+  await assert.rejects(() => parseAndVerifyBackupFile(JSON.stringify(insecurePayload)), /integrity could not be verified/i);
+
+  // 7. Unique sanitized filenames for repeated same-millisecond exports (including .999 rollover boundary)
+  const rolloverNow = new Date("2026-12-19T11:45:00.999Z");
+  const fn1 = buildBackupFilename("ws/bad:id*1", rolloverNow);
+  const fn2 = buildBackupFilename("ws/bad:id*1", rolloverNow);
+  const fn3 = buildBackupFilename("ws/bad:id*1", rolloverNow);
+  const fn4 = buildBackupFilename("ws/bad:id*1", new Date("2026-12-19T11:45:01.000Z"));
+  assert.equal(new Set([fn1, fn2, fn3, fn4]).size, 4);
+  assert.match(fn1, /^advdiary-backup-wsbadid1-\d{4}-\d{2}-\d{2}-\d{6}-999\.json$/);
+  assert.match(fn2, /^advdiary-backup-wsbadid1-\d{4}-\d{2}-\d{2}-\d{6}-999-1\.json$/);
+  assert.match(fn3, /^advdiary-backup-wsbadid1-\d{4}-\d{2}-\d{2}-\d{6}-999-2\.json$/);
+  assert.match(fn4, /^advdiary-backup-wsbadid1-\d{4}-\d{2}-\d{2}-\d{6}-000\.json$/);
+
+  // 8. Export aborts with actionable error when Web Crypto SHA-256 is unavailable
+  const origCryptoDesc = Object.getOwnPropertyDescriptor(globalThis, "crypto");
+  Object.defineProperty(globalThis, "crypto", { value: undefined, configurable: true });
+  try {
+    await assert.rejects(
+      () => buildBackupFile({ cases: [c1], hearings: [h1], accountLabel: "senior@example.com", workspaceId: "ws-senior-123" }),
+      /insecure browser context/i
+    );
+  } finally {
+    if (origCryptoDesc) {
+      Object.defineProperty(globalThis, "crypto", origCryptoDesc);
+    }
+  }
+
+  // 9. Profile page enforces workspace mismatch block, clears stale restore state, requires legacy confirmation, and shows junior export notice
+  const profileSrc = fs.readFileSync(path.resolve(process.cwd(), "src/app/profile/page.tsx"), "utf8");
+  assert.match(profileSrc, /validateBackupWorkspaceCompatibility\(backup\.workspaceId,\s*workspaceId\)/);
+  assert.match(profileSrc, /wsCheck\.status === 'mismatch'\)[\s\S]*?setPendingRestore\(null\);\s*setLegacyWorkspaceConfirmed\(false\);/);
+  assert.match(profileSrc, /requiresWorkspaceConfirm/);
+  assert.match(profileSrc, /workspaceRole === 'junior'/);
+  assert.match(profileSrc, /Senior-only financial records \(fee and feesPaid\) are excluded/);
 });
