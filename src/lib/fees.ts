@@ -58,3 +58,15 @@ export function parseFeeInput(raw: string): number | undefined {
   if (!Number.isFinite(num) || num < 0 || num > 1_000_000_000) return undefined;
   return Math.round(num * 100) / 100;
 }
+
+/** Return true when draft fee inputs differ from the case's saved fee values. */
+export function isFeeDraftDirty(
+  savedFee: number | undefined,
+  savedFeesPaid: number | undefined,
+  agreedDraft: string,
+  paidDraft: string
+): boolean {
+  const origAgreed = savedFee?.toString() ?? "";
+  const origPaid = savedFeesPaid?.toString() ?? "";
+  return agreedDraft !== origAgreed || paidDraft !== origPaid;
+}

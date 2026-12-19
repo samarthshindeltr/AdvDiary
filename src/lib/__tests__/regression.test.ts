@@ -10,7 +10,18 @@ import {
   validateDecimalAmount,
   validateIndianPhoneField,
 } from "../validation";
-import { formatINR, getCaseFeeSummary, parseFeeInput } from "../fees";
+import { formatINR, getCaseFeeSummary, isFeeDraftDirty, parseFeeInput } from "../fees";
+import {
+  clearScopedFeeDraft,
+  clearWorkspaceFeeDrafts,
+  getScopedFeeDraft,
+  getWorkspaceFeeDraftList,
+  hasRestoredFeeServerMismatch,
+  isInternalAppHref,
+  setScopedFeeDraft,
+  shouldInterceptLinkClick,
+  shouldWarnBeforeUnload,
+} from "../navigation-guard";
 import {
   applyOutboxOverlay,
   areFirestoreTimestampsEqual,
@@ -25,16 +36,19 @@ import {
   hasConflictingHearingChanges,
   isOutboxMutationExpiredForAutoReplay,
   isReceiptEligibleForTrustedCleanup,
+  isScopeCallbackValid,
   loadOutboxAsync,
   MAX_AUTO_REPLAY_AGE_MS,
   mergeConflictingCases,
   mergeConflictingFinances,
   mergeConflictingHearings,
+  mergeScopedCacheArray,
   migrateLegacyCaseFinanceTransaction,
   RECEIPT_RETENTION_POLICY,
   removeAndVerifyPendingRecalcAsync,
   replayUpdateHearingTransaction,
   resolveNextHearingDateFromServer,
+  resolveScopedData,
   saveOutboxAsync,
   shouldRestoreFinanceRecord,
   type OutboxMutation,
@@ -2006,4 +2020,215 @@ test("backup hardening: workspace binding, duplicate IDs, checksum safety, uniqu
   assert.match(profileSrc, /requiresWorkspaceConfirm/);
   assert.match(profileSrc, /workspaceRole === 'junior'/);
   assert.match(profileSrc, /Senior-only financial records \(fee and feesPaid\) are excluded/);
+});
+
+test("phase1 safety: workspace scope isolation masks stale records, blocks old callbacks, and preserves prior cache", () => {
+  const scopeA = "uid-1:ws-A";
+  const scopeB = "uid-1:ws-B";
+  const emptyCases: Array<{ id: string }> = [];
+
+  // Switching A -> B immediately masks A's records before B's snapshot arrives
+  const sliceA = { scopeKey: scopeA, data: [{ id: "case-from-A" }] };
+  assert.deepEqual(resolveScopedData(sliceA, scopeA, emptyCases), [{ id: "case-from-A" }]);
+  assert.deepEqual(resolveScopedData(sliceA, scopeB, emptyCases), emptyCases);
+  assert.deepEqual(resolveScopedData(sliceA, "", emptyCases), emptyCases);
+
+  // Old async callbacks / cache saves from A are rejected once B is active or effect is cancelled
+  assert.equal(isScopeCallbackValid(scopeA, scopeB, false), false);
+  assert.equal(isScopeCallbackValid(scopeB, scopeB, true), false);
+  assert.equal(isScopeCallbackValid(scopeB, scopeB, false), true);
+
+  // Old scope A records in prev state never block hydrating scope B's cache
+  const hydratedB = mergeScopedCacheArray(sliceA, scopeB, [{ id: "cached-case-B" }]);
+  assert.equal(hydratedB.scopeKey, scopeB);
+  assert.deepEqual(hydratedB.data, [{ id: "cached-case-B" }]);
+
+  // Live records already loaded for B are not overwritten by stale cache hydration
+  const preservedLiveB = mergeScopedCacheArray(
+    { scopeKey: scopeB, data: [{ id: "live-case-B" }] },
+    scopeB,
+    [{ id: "cached-case-B" }]
+  );
+  assert.deepEqual(preservedLiveB.data, [{ id: "live-case-B" }]);
+
+  // Switching back to A can re-hydrate A's preserved cache
+  const rehydratedA = mergeScopedCacheArray(preservedLiveB, scopeA, [{ id: "case-from-A" }]);
+  assert.equal(rehydratedA.scopeKey, scopeA);
+  assert.deepEqual(rehydratedA.data, [{ id: "case-from-A" }]);
+});
+
+test("phase1 safety: fees unsaved draft detection and guarded transition paths", () => {
+  // Clean drafts match saved values
+  assert.equal(isFeeDraftDirty(5000, 2000, "5000", "2000"), false);
+  assert.equal(isFeeDraftDirty(undefined, undefined, "", ""), false);
+
+  // Dirty drafts detected for either field, including clearing a saved value
+  assert.equal(isFeeDraftDirty(5000, 2000, "5500", "2000"), true);
+  assert.equal(isFeeDraftDirty(5000, 2000, "5000", "2500"), true);
+  assert.equal(isFeeDraftDirty(5000, undefined, "", ""), true);
+  assert.equal(isFeeDraftDirty(undefined, undefined, "1000", ""), true);
+
+  // Verify FeesPage guards pagination, search, filter, row switching, and mobile FeeCaseCard dirty state
+  const feesSrc = fs.readFileSync(path.resolve(process.cwd(), "src/app/fees/page.tsx"), "utf8");
+  assert.match(feesSrc, /isFeeDraftDirty/);
+  assert.match(feesSrc, /handleMobileDirtyChange/);
+  assert.match(feesSrc, /guardTransition\(\(\)\s*=>\s*\{\s*setSearch\(nextValue\);\s*setPage\(1\);\s*\}\)/);
+  assert.match(feesSrc, /guardTransition\(\(\)\s*=>\s*\{\s*setStatusFilter\(pill\.key\);\s*setPage\(1\);\s*\}\)/);
+  assert.match(feesSrc, /aria-label="Previous page"/);
+  assert.match(feesSrc, /aria-label="Next page"/);
+  assert.match(feesSrc, /<ConfirmDialog[\s\S]*?onConfirm=\{handleConfirmDiscard\}/);
+});
+
+test("phase1 remediation: navigation guard link filtering, workspace-scoped drafts, and mobile close preservation", () => {
+  // 1. Link interception preserves modifier keys, new tabs, downloads, prevented events, and external URLs
+  const baseClick = {
+    defaultPrevented: false,
+    button: 0,
+    metaKey: false,
+    ctrlKey: false,
+    shiftKey: false,
+    altKey: false,
+    target: null,
+    hasDownload: false,
+  };
+  assert.equal(isInternalAppHref("/cases"), true);
+  assert.equal(isInternalAppHref("https://example.com"), false);
+  assert.equal(isInternalAppHref("//evil.com"), false);
+  assert.equal(shouldInterceptLinkClick(baseClick, "/cases"), true);
+  assert.equal(shouldInterceptLinkClick({ ...baseClick, ctrlKey: true }, "/cases"), false);
+  assert.equal(shouldInterceptLinkClick({ ...baseClick, metaKey: true }, "/cases"), false);
+  assert.equal(shouldInterceptLinkClick({ ...baseClick, shiftKey: true }, "/cases"), false);
+  assert.equal(shouldInterceptLinkClick({ ...baseClick, button: 1 }, "/cases"), false);
+  assert.equal(shouldInterceptLinkClick({ ...baseClick, target: "_blank" }, "/cases"), false);
+  assert.equal(shouldInterceptLinkClick({ ...baseClick, hasDownload: true }, "/cases"), false);
+  assert.equal(shouldInterceptLinkClick({ ...baseClick, defaultPrevented: true }, "/cases"), false);
+  assert.equal(shouldInterceptLinkClick(baseClick, "https://example.com"), false);
+
+  // 2. Scoped draft store isolates workspaces, detects server changes, and clears only target drafts
+  let drafts = setScopedFeeDraft({}, {
+    workspaceId: "ws-A",
+    caseId: "case-1",
+    agreedDraft: "12000",
+    paidDraft: "4000",
+    baseFee: 10000,
+    baseFeesPaid: 4000,
+    updatedAtMs: 100,
+  });
+  drafts = setScopedFeeDraft(drafts, {
+    workspaceId: "ws-A",
+    caseId: "case-2",
+    agreedDraft: "8000",
+    paidDraft: "0",
+    baseFee: 7000,
+    baseFeesPaid: 0,
+    updatedAtMs: 101,
+  });
+
+  // Workspace A draft is invisible in Workspace B
+  assert.equal(getScopedFeeDraft(drafts, "ws-B", "case-1"), undefined);
+  assert.equal(getWorkspaceFeeDraftList(drafts, "ws-B").length, 0);
+  assert.equal(getWorkspaceFeeDraftList(drafts, "ws-A").length, 2);
+
+  // Server mismatch detection flags concurrent server fee changes without overwriting
+  const restoredA1 = getScopedFeeDraft(drafts, "ws-A", "case-1")!;
+  assert.equal(hasRestoredFeeServerMismatch(restoredA1, 10000, 4000), false);
+  assert.equal(hasRestoredFeeServerMismatch(restoredA1, 15000, 4000), true);
+
+  // Saving case-1 clears only case-1 and preserves case-2
+  drafts = clearScopedFeeDraft(drafts, "ws-A", "case-1");
+  assert.equal(getScopedFeeDraft(drafts, "ws-A", "case-1"), undefined);
+  assert.equal(getScopedFeeDraft(drafts, "ws-A", "case-2")?.agreedDraft, "8000");
+
+  // Explicit workspace discard clears ws-A without affecting other workspaces
+  drafts = setScopedFeeDraft(drafts, {
+    workspaceId: "ws-B",
+    caseId: "case-9",
+    agreedDraft: "500",
+    paidDraft: "0",
+    updatedAtMs: 102,
+  });
+  drafts = clearWorkspaceFeeDrafts(drafts, "ws-A");
+  assert.equal(getWorkspaceFeeDraftList(drafts, "ws-A").length, 0);
+  assert.equal(getWorkspaceFeeDraftList(drafts, "ws-B").length, 1);
+
+  // 3. Mobile FeeCaseCard dirty status is independent of `editing` (Close does not clear dirty state)
+  const feesSrc = fs.readFileSync(path.resolve(process.cwd(), "src/app/fees/page.tsx"), "utf8");
+  assert.match(feesSrc, /const isDirty = isFeeDraftDirty\(caseData\.fee, caseData\.feesPaid, agreed, paid\);/);
+  assert.match(feesSrc, /Unsaved draft/);
+
+  // 4. BottomNav & RootLayout wire UnsavedNavigationProvider for links and router.push
+  const navSrc = fs.readFileSync(path.resolve(process.cwd(), "src/components/bottom-nav.tsx"), "utf8");
+  assert.match(navSrc, /useUnsavedNavigation/);
+  assert.match(navSrc, /requestNavigation\(\(\) => router\.push\(item\.path\)\)/);
+  assert.match(navSrc, /handleLinkClick\(e, item\.path\)/);
+  const layoutSrc = fs.readFileSync(path.resolve(process.cwd(), "src/app/layout.tsx"), "utf8");
+  assert.match(layoutSrc, /<UnsavedNavigationProvider>/);
+});
+
+test("phase1 remediation: flushOutbox uses explicit scopeKey and guards outboxRef against workspace switches", () => {
+  const storeSrc = fs.readFileSync(path.resolve(process.cwd(), "src/lib/store.tsx"), "utf8");
+  assert.match(storeSrc, /const syncScopedOutboxState = useCallback\(\(nextQueue: OutboxMutation\[\], scopeKey: string\) => \{\s*if \(storageScopeRef\.current === scopeKey\) \{\s*outboxRef\.current = nextQueue;\s*\}\s*setOutbox\(nextQueue, scopeKey\);/);
+
+  // No bare setOutbox(remaining) or setConflicts([...detectedConflicts]) inside flushOutbox
+  const flushStart = storeSrc.indexOf("const flushOutbox = useCallback");
+  const retryStart = storeSrc.indexOf("const retrySync = useCallback");
+  assert.ok(flushStart > 0 && retryStart > flushStart);
+  const flushBody = storeSrc.slice(flushStart, retryStart);
+  assert.equal(/setOutbox\([^,)]+\)/.test(flushBody), false);
+  assert.equal(/setConflicts\([^,)]+\)/.test(flushBody), false);
+  assert.match(flushBody, /syncScopedOutboxState\(remaining, scopeKey\)/);
+  assert.match(flushBody, /setConflicts\(\[\.\.\.detectedConflicts\], scopeKey\)/);
+});
+
+test("phase1 final safety: provider-level beforeunload persists across routes and SyncStatusBanner invite link is guarded", () => {
+  // 1. Unload warning triggers when active guard is dirty OR current workspace has retained drafts
+  assert.equal(shouldWarnBeforeUnload(0, false), false);
+  assert.equal(shouldWarnBeforeUnload(0, true), true);
+  assert.equal(shouldWarnBeforeUnload(1, false), true);
+  assert.equal(shouldWarnBeforeUnload(2, true), true);
+
+  // 2. Workspace switching and clearing drafts removes unload warning for clean workspaces
+  let drafts = setScopedFeeDraft({}, {
+    workspaceId: "ws-A",
+    caseId: "case-1",
+    agreedDraft: "9000",
+    paidDraft: "1000",
+    baseFee: 8000,
+    baseFeesPaid: 1000,
+    updatedAtMs: 200,
+  });
+  assert.equal(shouldWarnBeforeUnload(getWorkspaceFeeDraftList(drafts, "ws-A").length, false), true);
+  assert.equal(shouldWarnBeforeUnload(getWorkspaceFeeDraftList(drafts, "ws-B").length, false), false);
+
+  drafts = clearScopedFeeDraft(drafts, "ws-A", "case-1");
+  assert.equal(shouldWarnBeforeUnload(getWorkspaceFeeDraftList(drafts, "ws-A").length, false), false);
+
+  // 3. UnsavedNavigationProvider owns beforeunload; FeesPage no longer registers its own beforeunload
+  const providerSrc = fs.readFileSync(path.resolve(process.cwd(), "src/components/unsaved-navigation.tsx"), "utf8");
+  assert.match(providerSrc, /window\.addEventListener\("beforeunload",\s*onBeforeUnload\)/);
+  assert.match(providerSrc, /shouldWarnBeforeUnload\(workspaceDraftCountRef\.current,\s*Boolean\(guardRef\.current\?\.isDirty\(\)\)\)/);
+  const feesSrc = fs.readFileSync(path.resolve(process.cwd(), "src/app/fees/page.tsx"), "utf8");
+  assert.equal(/beforeunload/.test(feesSrc), false);
+
+  // 4. SyncStatusBanner invitation link (/profile#team) uses shared handleLinkClick and is intercepted when dirty
+  const bannerSrc = fs.readFileSync(path.resolve(process.cwd(), "src/components/sync-status-banner.tsx"), "utf8");
+  assert.match(bannerSrc, /useUnsavedNavigation/);
+  assert.match(bannerSrc, /href="\/profile#team"/);
+  assert.match(bannerSrc, /handleLinkClick\(e,\s*"\/profile#team"\)/);
+  assert.equal(
+    shouldInterceptLinkClick(
+      {
+        defaultPrevented: false,
+        button: 0,
+        metaKey: false,
+        ctrlKey: false,
+        shiftKey: false,
+        altKey: false,
+        target: null,
+        hasDownload: false,
+      },
+      "/profile#team"
+    ),
+    true
+  );
 });

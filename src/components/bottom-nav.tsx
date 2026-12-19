@@ -3,6 +3,7 @@
 import { usePathname, useRouter } from 'next/navigation';
 import Link from 'next/link';
 import { useStore } from '@/lib/store';
+import { useUnsavedNavigation } from '@/components/unsaved-navigation';
 import { Scale, Home, Clock, Folder, Calendar, IndianRupee, Plus, FilePlus2 } from 'lucide-react';
 
 const allItems = [
@@ -17,6 +18,7 @@ export function BottomNav() {
   const pathname = usePathname();
   const router = useRouter();
   const { workspaceRole } = useStore();
+  const { requestNavigation, handleLinkClick } = useUnsavedNavigation();
   const items = workspaceRole === 'junior'
     ? allItems.filter((item) => item.path !== '/fees')
     : allItems;
@@ -33,7 +35,7 @@ export function BottomNav() {
     <>
       {/* Mobile / Tablet Sticky Top Bar with Floating New Case button */}
       <header className="sticky top-0 z-30 flex h-14 items-center justify-between border-b border-border bg-card/95 px-4 backdrop-blur-md lg:hidden">
-        <Link href="/" className="flex items-center gap-2.5" aria-label="AdvDiary home">
+        <Link href="/" onClick={(e) => handleLinkClick(e, '/')} className="flex items-center gap-2.5" aria-label="AdvDiary home">
           <span className="flex size-8 items-center justify-center rounded-xl bg-navy-900 text-white dark:bg-navy-600">
             <Scale className="size-4" strokeWidth={2} />
           </span>
@@ -42,6 +44,7 @@ export function BottomNav() {
 
         <Link
           href="/new-case"
+          onClick={(e) => handleLinkClick(e, '/new-case')}
           aria-label="New Case"
           className="inline-flex min-h-9 items-center gap-1.5 rounded-xl bg-navy-900 dark:bg-navy-600 px-3.5 text-xs font-semibold text-white shadow-sm transition-all hover:bg-navy-800 dark:hover:bg-navy-700 active:scale-[0.98]"
         >
@@ -52,7 +55,7 @@ export function BottomNav() {
 
       {/* Desktop Sidebar — 5 Primary Links + Dedicated New Case Shortcut Tab */}
       <aside className="fixed inset-y-0 left-0 z-40 hidden w-64 flex-col border-r border-border bg-card/95 backdrop-blur-md px-5 py-6 lg:flex">
-        <Link href="/" className="group mb-9 flex items-center gap-3 rounded-xl px-2 py-1 transition-colors hover:bg-muted/60" aria-label="AdvDiary home">
+        <Link href="/" onClick={(e) => handleLinkClick(e, '/')} className="group mb-9 flex items-center gap-3 rounded-xl px-2 py-1 transition-colors hover:bg-muted/60" aria-label="AdvDiary home">
           <span className="flex size-11 items-center justify-center rounded-2xl bg-gradient-to-br from-navy-900 to-navy-700 text-white shadow-sm transition-transform duration-200 group-hover:scale-105">
             <Scale className="size-5" strokeWidth={1.9} />
           </span>
@@ -72,6 +75,7 @@ export function BottomNav() {
               <Link
                 key={item.path}
                 href={item.path}
+                onClick={(e) => handleLinkClick(e, item.path)}
                 aria-current={active ? 'page' : undefined}
                 className={`nav-link group flex min-h-11 items-center gap-3 rounded-xl px-3.5 text-sm ${
                   active
@@ -94,6 +98,7 @@ export function BottomNav() {
 
           <Link
             href="/new-case"
+            onClick={(e) => handleLinkClick(e, '/new-case')}
             aria-current={isNewCaseActive ? 'page' : undefined}
             className={`nav-link group flex min-h-11 items-center gap-3 rounded-xl px-3.5 text-sm ${
               isNewCaseActive
@@ -130,7 +135,7 @@ export function BottomNav() {
             return (
               <button
                 key={item.path}
-                onClick={() => router.push(item.path)}
+                onClick={() => requestNavigation(() => router.push(item.path))}
                 aria-current={active ? 'page' : undefined}
                 className={`nav-link flex min-h-12 min-w-0 flex-1 flex-col items-center justify-center gap-0.5 rounded-xl px-1 py-2 ${
                   active ? 'bg-navy-900/10 dark:bg-navy-600/25' : ''

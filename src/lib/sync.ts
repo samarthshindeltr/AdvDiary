@@ -936,3 +936,50 @@ export async function migrateLegacyCaseFinanceTransaction(
   args.clearLegacyCaseFields();
   return hasBackfill ? "backfilled" : "cleaned_stale_only";
 }
+
+export interface ScopedSlice<T> {
+  scopeKey: string;
+  data: T;
+}
+
+/**
+ * Resolve workspace-scoped data synchronously on render so records from a previous
+ * workspace scope are masked immediately before async snapshots or effects run.
+ */
+export function resolveScopedData<T>(
+  slice: ScopedSlice<T>,
+  activeScopeKey: string,
+  emptyValue: T
+): T {
+  if (!activeScopeKey || slice.scopeKey !== activeScopeKey) {
+    return emptyValue;
+  }
+  return slice.data;
+}
+
+/**
+ * Determine whether an async callback for a captured scope is still valid for the
+ * currently active scope.
+ */
+export function isScopeCallbackValid(
+  callbackScopeKey: string,
+  activeScopeKey: string | null | undefined,
+  cancelled: boolean
+): boolean {
+  return !cancelled && Boolean(callbackScopeKey) && callbackScopeKey === activeScopeKey;
+}
+
+/**
+ * Merge hydrated cache data into a scope-tagged array slice only when that scope
+ * does not already have live records. Records from a prior scope never block hydration.
+ */
+export function mergeScopedCacheArray<T>(
+  prev: ScopedSlice<T[]>,
+  targetScopeKey: string,
+  cachedItems: T[]
+): ScopedSlice<T[]> {
+  if (prev.scopeKey === targetScopeKey && prev.data.length > 0) {
+    return prev;
+  }
+  return { scopeKey: targetScopeKey, data: cachedItems };
+}
