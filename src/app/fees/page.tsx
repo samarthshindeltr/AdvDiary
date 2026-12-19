@@ -195,7 +195,17 @@ function FeeCaseCard({
 }
 
 export default function FeesPage() {
-  const { cases, updateCase, workspaceRole } = useStore();
+  const {
+    cases,
+    updateCase,
+    workspaceRole,
+    acquireFinances,
+    retryFinances,
+    financesStatus,
+    financesFromCache,
+    financesError,
+    isOnline,
+  } = useStore();
   const {
     registerGuard,
     getFeeDraft,
@@ -217,6 +227,13 @@ export default function FeesPage() {
   const [discardDialogOpen, setDiscardDialogOpen] = useState(false);
   const [discardSignal, setDiscardSignal] = useState(0);
   const pendingActionRef = useRef<(() => void) | null>(null);
+
+  useEffect(() => {
+    if (workspaceRole !== 'senior') return;
+    return acquireFinances();
+  }, [workspaceRole, acquireFinances]);
+
+  const isFinancesLoading = financesStatus === 'idle' || financesStatus === 'loading';
 
   const handleMobileDirtyChange = useCallback((caseId: string, dirty: boolean) => {
     setMobileDirtyIds(prev => {
@@ -408,8 +425,8 @@ export default function FeesPage() {
         <div className="surface-card kpi-card p-4 flex items-center justify-between">
           <div>
             <div className="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">Total Agreed</div>
-            <div className="mt-1 text-xl font-bold text-foreground">{formatINR(totals.agreed)}</div>
-            <div className="mt-0.5 text-[11px] text-muted-foreground">{totals.pct}% collected overall</div>
+            <div className="mt-1 text-xl font-bold text-foreground">{isFinancesLoading ? '—' : formatINR(totals.agreed)}</div>
+            <div className="mt-0.5 text-[11px] text-muted-foreground">{isFinancesLoading ? 'Loading fee records…' : `${totals.pct}% collected overall`}</div>
           </div>
           <div className="flex size-10 items-center justify-center rounded-xl bg-navy-900/10 text-navy-900 dark:bg-navy-600/30 dark:text-sky-300">
             <IndianRupee className="size-5" />
@@ -419,9 +436,9 @@ export default function FeesPage() {
         <div className="surface-card kpi-card p-4 flex items-center justify-between">
           <div>
             <div className="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">Collected</div>
-            <div className="mt-1 text-xl font-bold text-emerald-600 dark:text-emerald-400">{formatINR(totals.paid)}</div>
+            <div className="mt-1 text-xl font-bold text-emerald-600 dark:text-emerald-400">{isFinancesLoading ? '—' : formatINR(totals.paid)}</div>
             <div className="mt-1.5 h-1.5 w-28 overflow-hidden rounded-full bg-muted">
-              <div className="bar-fill h-full rounded-full bg-emerald-500" style={{ width: `${totals.pct}%` }} />
+              <div className="bar-fill h-full rounded-full bg-emerald-500" style={{ width: `${isFinancesLoading ? 0 : totals.pct}%` }} />
             </div>
           </div>
           <div className="flex size-10 items-center justify-center rounded-xl bg-emerald-500/10 text-emerald-600 dark:text-emerald-400">
@@ -432,14 +449,33 @@ export default function FeesPage() {
         <div className="surface-card kpi-card p-4 flex items-center justify-between">
           <div>
             <div className="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">Balance Due</div>
-            <div className="mt-1 text-xl font-bold text-amber-600 dark:text-amber-400">{formatINR(totals.due)}</div>
-            <div className="mt-0.5 text-[11px] text-muted-foreground">Pending across client cases</div>
+            <div className="mt-1 text-xl font-bold text-amber-600 dark:text-amber-400">{isFinancesLoading ? '—' : formatINR(totals.due)}</div>
+            <div className="mt-0.5 text-[11px] text-muted-foreground">{isFinancesLoading ? 'Loading balances…' : 'Pending across client cases'}</div>
           </div>
           <div className="flex size-10 items-center justify-center rounded-xl bg-amber-500/10 text-amber-600 dark:text-amber-400">
             <Clock className="size-5" />
           </div>
         </div>
       </section>
+
+      {financesStatus === 'error' && (
+        <div role="alert" className="mx-4 mb-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-red-status/40 bg-red-500/10 px-4 py-3 text-xs text-red-status lg:mx-0">
+          <span>{financesError || 'Could not load client fee records. Check your connection and retry.'}</span>
+          <button
+            type="button"
+            onClick={retryFinances}
+            className="min-h-8 rounded-lg border border-red-status/40 bg-card px-3 font-semibold text-foreground hover:bg-muted transition-colors"
+          >
+            Retry
+          </button>
+        </div>
+      )}
+
+      {financesStatus === 'ready' && financesFromCache && !isOnline && (
+        <div className="mx-4 mb-4 rounded-xl border border-amber-500/35 bg-amber-500/10 px-4 py-2.5 text-xs font-medium text-amber-800 dark:text-amber-200 lg:mx-0">
+          Showing cached fee records while offline. Totals reflect the last synced device snapshot plus pending offline edits.
+        </div>
+      )}
 
       {/* Search & Filter Toolbar */}
       <div className="px-4 pb-4 lg:px-0">

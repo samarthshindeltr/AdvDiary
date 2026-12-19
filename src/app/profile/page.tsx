@@ -28,7 +28,7 @@ import {
 import { downloadBlobFile } from '@/lib/pdf';
 
 export default function ProfilePage() {
-  const { cases, hearings, restoreBackup, workspaceId, workspaceRole } = useStore();
+  const { cases, hearings, restoreBackup, exportSeniorBackupCases, workspaceId, workspaceRole } = useStore();
   const { user, displayName, photoURL, profileError, authError, updateDisplayName, updateProfilePhoto, logout } = useAuth();
   const { isDark, toggleTheme } = useTheme();
   const [loggingOut, setLoggingOut] = useState(false);
@@ -158,7 +158,8 @@ export default function ProfilePage() {
     setExportingBackup(true);
     try {
       const accountLabel = user?.email || displayName || 'Advocate';
-      const { json, filename, counts } = await buildBackupFile({ cases, hearings, accountLabel, workspaceId });
+      const exportCases = workspaceRole === 'senior' ? await exportSeniorBackupCases() : cases;
+      const { json, filename, counts } = await buildBackupFile({ cases: exportCases, hearings, accountLabel, workspaceId });
       const blob = new Blob([json], { type: 'application/json' });
       downloadBlobFile(blob, filename);
       setBackupReminder(recordBackupCompleted(counts.cases));

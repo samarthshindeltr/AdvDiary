@@ -26,6 +26,7 @@ import {
   applyOutboxOverlay,
   areFirestoreTimestampsEqual,
   buildHearingUpdatedActivity,
+  canExportOfflineSeniorFinances,
   canSafelyCompleteRestoredHearing,
   commitOutboxRemovalAndEnqueueRecalcAsync,
   enqueueAndVerifyPendingRecalcAsync,
@@ -39,6 +40,7 @@ import {
   isScopeCallbackValid,
   loadOutboxAsync,
   MAX_AUTO_REPLAY_AGE_MS,
+  mergeCasesWithFinancesForBackup,
   mergeConflictingCases,
   mergeConflictingFinances,
   mergeConflictingHearings,
@@ -2231,4 +2233,121 @@ test("phase1 final safety: provider-level beforeunload persists across routes an
     ),
     true
   );
+});
+
+test("phase2: lazy Senior finance listener, FeesPage loading/retry states, and complete backup finance merge", () => {
+  const storeSrc = fs.readFileSync(path.resolve(process.cwd(), "src/lib/store.tsx"), "utf8");
+  const feesSrc = fs.readFileSync(path.resolve(process.cwd(), "src/app/fees/page.tsx"), "utf8");
+  const profileSrc = fs.readFileSync(path.resolve(process.cwd(), "src/app/profile/page.tsx"), "utf8");
+
+  // 1. Root workspace subscription effect does NOT attach caseFinancesCol; dedicated lazy effect does
+  const mainSubStart = storeSrc.indexOf("// Subscribe to Firestore workspace cases, hearings");
+  const lazySubStart = storeSrc.indexOf("// Lazy Senior-only financial subscription");
+  assert.ok(mainSubStart > 0 && lazySubStart > mainSubStart);
+  const mainSubBody = storeSrc.slice(mainSubStart, lazySubStart);
+  assert.equal(/caseFinancesCol\(/.test(mainSubBody), false);
+  assert.match(mainSubBody, /unsubCases\(\);\s*unsubHearings\(\);\s*unsubActivity\(\);/);
+
+  const lazySubBody = storeSrc.slice(lazySubStart, lazySubStart + 2500);
+  assert.match(lazySubBody, /workspaceRole !== 'senior' \|\| !financesRequested/);
+  assert.match(lazySubBody, /onSnapshot\(\s*caseFinancesCol\(wsId\)/);
+  assert.match(lazySubBody, /isScopeCallbackValid\(scopeKey,\s*storageScopeRef\.current,\s*effectDisposed\)/);
+  assert.match(storeSrc, /financesLeaseCountRef\.current/);
+
+  // 2. FeesPage acquires lease only for Senior, masks loading KPI totals, and exposes retry/offline states
+  assert.match(feesSrc, /if \(workspaceRole !== 'senior'\) return;\s*return acquireFinances\(\);/);
+  assert.match(feesSrc, /isFinancesLoading \? '—' : formatINR\(totals\.agreed\)/);
+  assert.match(feesSrc, /onClick=\{retryFinances\}/);
+  assert.match(feesSrc, /financesStatus === 'ready' && financesFromCache && !isOnline/);
+
+  // 3. ProfilePage uses exportSeniorBackupCases for Senior and passes cases for Junior; offline fails closed if incomplete
+  assert.match(profileSrc, /workspaceRole === 'senior' \? await exportSeniorBackupCases\(\) : cases/);
+  assert.match(storeSrc, /getDocsFromServer\(caseFinancesCol\(workspaceId\)\)/);
+  assert.match(storeSrc, /A complete server-confirmed finance dataset is not available offline\./);
+
+  // 4. Executable mergeCasesWithFinancesForBackup: server finances + legacy fallback + outbox overlay
+  const baseCase1 = {
+    id: "c1",
+    clientName: "Migrated Client",
+    caseNumber: "101/2026",
+    court: "District Court",
+    status: "Active" as const,
+    ownerId: "ws-1",
+    members: {},
+    memberIds: [],
+    createdAt: "2026-01-01T00:00:00.000Z",
+    updatedAt: "2026-01-01T00:00:00.000Z",
+    deletedAt: null,
+    fee: 1000, // stale legacy field should not overwrite newer caseFinances
+    feesPaid: 100,
+  };
+  const baseCase2 = {
+    ...baseCase1,
+    id: "c2",
+    clientName: "Unmigrated Legacy Client",
+    caseNumber: "102/2026",
+    fee: 15000,
+    feesPaid: 5000,
+  };
+  const baseCase3 = {
+    ...baseCase1,
+    id: "c3",
+    clientName: "Offline Edited Client",
+    caseNumber: "103/2026",
+    fee: undefined,
+    feesPaid: undefined,
+  };
+
+  const serverFinances = {
+    c1: { caseId: "c1", fee: 25000, feesPaid: 10000, updatedAt: "2026-02-01T00:00:00.000Z" },
+    c3: { caseId: "c3", fee: 30000, feesPaid: 5000, updatedAt: "2026-02-01T00:00:00.000Z" },
+  };
+  const pendingOutbox: OutboxMutation[] = [
+    {
+      mutationId: "m-fee-1",
+      kind: "updateCase",
+      targetId: "c3",
+      baseUpdatedAtIso: "2026-02-01T00:00:00.000Z",
+      patch: { feesPaid: 12000 },
+      createdAtIso: "2026-02-02T00:00:00.000Z",
+    },
+  ];
+
+  const exported = mergeCasesWithFinancesForBackup(
+    [baseCase1, baseCase2, baseCase3],
+    serverFinances,
+    pendingOutbox
+  );
+  const byId = new Map(exported.map(c => [c.id, c]));
+  assert.equal(byId.get("c1")?.fee, 25000);
+  assert.equal(byId.get("c1")?.feesPaid, 10000);
+  assert.equal(byId.get("c2")?.fee, 15000);
+  assert.equal(byId.get("c2")?.feesPaid, 5000);
+  assert.equal(byId.get("c3")?.fee, 30000);
+  assert.equal(byId.get("c3")?.feesPaid, 12000);
+});
+
+test("phase2 final safety: server-confirmed finance state gates offline backup export and isolates workspaces", () => {
+  // 1. Offline export requires BOTH ready status and server confirmation
+  assert.equal(canExportOfflineSeniorFinances("idle", false), false);
+  assert.equal(canExportOfflineSeniorFinances("loading", false), false);
+  assert.equal(canExportOfflineSeniorFinances("ready", false), false); // cached snapshot only
+  assert.equal(canExportOfflineSeniorFinances("error", true), false);
+  assert.equal(canExportOfflineSeniorFinances("ready", true), true);
+
+  // 2. Scope isolation: workspace A server confirmation cannot authorize workspace B
+  const scopeA = "uid-1:ws-A";
+  const scopeB = "uid-1:ws-B";
+  const confirmedA = { scopeKey: scopeA, data: true };
+  assert.equal(resolveScopedData(confirmedA, scopeA, false), true);
+  assert.equal(resolveScopedData(confirmedA, scopeB, false), false);
+  assert.equal(resolveScopedData(confirmedA, "", false), false);
+
+  // 3. Snapshot provenance in store.tsx: !fSnap.metadata.fromCache establishes & revokes confirmation; error revokes
+  const storeSrc = fs.readFileSync(path.resolve(process.cwd(), "src/lib/store.tsx"), "utf8");
+  assert.match(storeSrc, /financesServerConfirmedState/);
+  assert.match(storeSrc, /setFinancesServerConfirmedState\(\{\s*scopeKey,\s*data:\s*!fSnap\.metadata\.fromCache\s*\}\)/);
+  assert.match(storeSrc, /setFinancesServerConfirmedState\(\{\s*scopeKey,\s*data:\s*false\s*\}\);\s*setFinancesErrorState/);
+  assert.match(storeSrc, /canExportOfflineSeniorFinances\(financesStatus,\s*financesServerConfirmed\)/);
+  assert.match(storeSrc, /workspaceRole === 'senior'\s*\?\s*resolveScopedData\(financesServerConfirmedState,\s*storageScope,\s*false\)\s*:\s*false/);
 });

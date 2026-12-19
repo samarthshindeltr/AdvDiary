@@ -983,3 +983,57 @@ export function mergeScopedCacheArray<T>(
   }
   return { scopeKey: targetScopeKey, data: cachedItems };
 }
+
+/**
+ * Merge authoritative server `caseFinances` records with active cases and pending
+ * offline outbox financial mutations for complete Senior backup exports.
+ */
+export function mergeCasesWithFinancesForBackup(
+  activeCases: Case[],
+  serverFinancesMap: Record<string, CaseFinanceRecord>,
+  outbox: OutboxMutation[]
+): Case[] {
+  const merged = new Map<string, Case>();
+  for (const c of activeCases) {
+    const fin = serverFinancesMap[c.id];
+    merged.set(c.id, {
+      ...c,
+      fee: fin && fin.fee !== undefined ? fin.fee : c.fee,
+      feesPaid: fin && fin.feesPaid !== undefined ? fin.feesPaid : c.feesPaid,
+    });
+  }
+
+  for (const m of outbox) {
+    if (m.kind === "addCase") {
+      const existing = merged.get(m.payload.id);
+      if (existing) {
+        merged.set(m.payload.id, {
+          ...existing,
+          ...(m.payload.fee !== undefined ? { fee: m.payload.fee } : {}),
+          ...(m.payload.feesPaid !== undefined ? { feesPaid: m.payload.feesPaid } : {}),
+        });
+      }
+    } else if (m.kind === "updateCase") {
+      const existing = merged.get(m.targetId);
+      if (existing) {
+        const next: Case = { ...existing };
+        if ("fee" in m.patch) next.fee = m.patch.fee;
+        if ("feesPaid" in m.patch) next.feesPaid = m.patch.feesPaid;
+        merged.set(m.targetId, next);
+      }
+    }
+  }
+
+  return [...merged.values()];
+}
+
+/**
+ * Permit offline Senior backup export only when the active workspace has a ready,
+ * server-confirmed full finance collection snapshot in memory.
+ */
+export function canExportOfflineSeniorFinances(
+  financesStatus: string,
+  financesServerConfirmed: boolean
+): boolean {
+  return financesStatus === "ready" && financesServerConfirmed;
+}
