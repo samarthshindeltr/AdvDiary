@@ -65,6 +65,11 @@ jobs:
         run: |
           npx firebase emulators:exec --only firestore --project adv-diary-rules-test "node scripts/emulator-rules.test.mjs"
 
+      - name: Execute Firestore Emulator Cases pagination integration suite
+        id: pagination_emulator_tests
+        run: |
+          npx firebase emulators:exec --only firestore --project adv-diary-rules-test "node --test scripts/cases-pagination-emulator.test.mjs"
+
       - name: Finalize Firestore Emulator report & job summary
         if: always()
         env:
