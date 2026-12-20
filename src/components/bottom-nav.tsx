@@ -5,7 +5,8 @@ import Link from 'next/link';
 import { useStore } from '@/lib/store';
 import { useUnsavedNavigation } from '@/components/unsaved-navigation';
 import { NotificationBell } from '@/components/notification-bell';
-import { Scale, Home, Clock, Folder, Calendar, IndianRupee, Plus, FilePlus2 } from 'lucide-react';
+import { Home, Clock, Folder, Calendar, IndianRupee, Plus, FilePlus2 } from 'lucide-react';
+import { AppLogo } from '@/components/app-logo';
 
 const allItems = [
   { path: '/', label: 'Home', icon: Home },
@@ -37,8 +38,8 @@ export function BottomNav() {
       {/* Mobile / Tablet Sticky Top Bar with Floating New Case button */}
       <header className="sticky top-0 z-30 flex h-14 items-center justify-between border-b border-border bg-card/95 px-4 backdrop-blur-md lg:hidden">
         <Link href="/" onClick={(e) => handleLinkClick(e, '/')} className="flex items-center gap-2.5" aria-label="AdvDiary home">
-          <span className="flex size-8 items-center justify-center rounded-xl bg-navy-900 text-white dark:bg-navy-600">
-            <Scale className="size-4" strokeWidth={2} />
+          <span className="flex size-8 items-center justify-center overflow-hidden rounded-xl border border-border/70 bg-white p-0.5 shadow-sm">
+            <AppLogo className="size-full rounded-lg" />
           </span>
           <span className="text-base font-bold tracking-tight text-foreground">AdvDiary</span>
         </Link>
@@ -61,8 +62,8 @@ export function BottomNav() {
       <aside className="fixed inset-y-0 left-0 z-40 hidden w-64 flex-col border-r border-border bg-card/95 backdrop-blur-md px-5 py-6 lg:flex">
         <div className="mb-9 flex items-center justify-between gap-2">
           <Link href="/" onClick={(e) => handleLinkClick(e, '/')} className="group flex min-w-0 items-center gap-3 rounded-xl px-2 py-1 transition-colors hover:bg-muted/60" aria-label="AdvDiary home">
-            <span className="flex size-11 shrink-0 items-center justify-center rounded-2xl bg-gradient-to-br from-navy-900 to-navy-700 text-white shadow-sm transition-transform duration-200 group-hover:scale-105">
-              <Scale className="size-5" strokeWidth={1.9} />
+            <span className="flex size-11 shrink-0 items-center justify-center overflow-hidden rounded-2xl border border-border/70 bg-white p-0.5 shadow-sm transition-transform duration-200 group-hover:scale-105">
+              <AppLogo className="size-full rounded-xl" />
             </span>
             <span className="min-w-0">
               <span className="block text-lg font-bold tracking-tight text-foreground">AdvDiary</span>
@@ -124,8 +125,8 @@ export function BottomNav() {
         </nav>
 
         <div className="mt-auto rounded-2xl border border-border bg-background p-4">
-          <div className="mb-2 flex size-9 items-center justify-center rounded-xl bg-gold-400/15 text-amber-600 dark:text-amber-400">
-            <Scale className="size-[18px]" strokeWidth={1.8} />
+          <div className="mb-2 flex size-9 items-center justify-center overflow-hidden rounded-xl border border-border/70 bg-white p-0.5 shadow-sm">
+            <AppLogo className="size-full rounded-lg" />
           </div>
           <p className="text-sm font-semibold text-foreground">Your practice, in order.</p>
           <p className="mt-1 text-xs leading-relaxed text-muted-foreground">

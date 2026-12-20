@@ -1,5 +1,6 @@
 "use client";
-import { Scale, Calendar, IndianRupee, ShieldCheck } from "lucide-react";
+import { Calendar, IndianRupee, ShieldCheck } from "lucide-react";
+import { AppLogo } from "@/components/app-logo";
 import { useAuth } from "@/lib/auth";
 
 export function LoginScreen() {
@@ -13,8 +14,8 @@ export function LoginScreen() {
 
       {/* Brand */}
       <div className="login-brand relative z-10 mb-8 flex flex-col items-center text-center">
-        <div className="mb-4 flex size-20 items-center justify-center rounded-3xl border border-white/20 bg-white/10 shadow-2xl backdrop-blur-md">
-          <Scale className="size-9 text-amber-300" strokeWidth={1.75} />
+        <div className="mb-4 flex size-20 items-center justify-center overflow-hidden rounded-3xl border border-white/25 bg-white p-1 shadow-2xl">
+          <AppLogo className="size-full rounded-2xl" />
         </div>
         <h1 className="text-3xl font-bold tracking-tight text-white">AdvDiary 2.0</h1>
         <p className="mt-1.5 text-sm font-medium text-white/65">

@@ -52,7 +52,7 @@ export async function showAppNotification({
         await registration.showNotification(title, {
           body,
           tag,
-          icon: "/favicon.ico",
+          icon: "/icons/advdiary-192.png",
           data: { url },
         });
         return "service-worker";
@@ -66,7 +66,7 @@ export async function showAppNotification({
     const notification = new Notification(title, {
       body,
       tag,
-      icon: "/favicon.ico",
+      icon: "/icons/advdiary-192.png",
     });
     notification.onclick = () => {
       window.focus();
