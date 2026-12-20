@@ -95,8 +95,10 @@ export interface Case {
 
 export interface Hearing {
   id: string;
+  ownerId?: string;
   caseId: string;
   date: string;
+  time?: string;
   notes?: string;
   result?: string;
   completed: boolean;
@@ -106,4 +108,16 @@ export interface Hearing {
   updatedByName?: string;
   createdAt: string;
   updatedAt: string;
+}
+
+export type HearingMutationKind = "addHearing" | "updateHearing" | "deleteHearing" | "restoreComplete";
+
+export interface HearingMutationReceipt {
+  ownerId: string;
+  mutationId: string;
+  kind: HearingMutationKind;
+  caseId: string;
+  hearingId: string;
+  actorUid: string;
+  createdAt: string;
 }

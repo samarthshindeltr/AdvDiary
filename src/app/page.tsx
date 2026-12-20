@@ -13,7 +13,7 @@ import {
 import { format } from 'date-fns';
 
 export default function HomePage() {
-  const { cases, hearings, workspaceRole, workspaceName } = useStore();
+  const { cases, hearings, workspaceRole, workspaceName, syncStatus, pendingCount } = useStore();
   const { user, displayName, logout } = useAuth();
   const { isDark, toggleTheme } = useTheme();
 
@@ -144,8 +144,21 @@ export default function HomePage() {
             <div>
               <div className="flex items-center gap-2">
                 <h2 className="text-sm font-bold text-card-foreground">Account &amp; Sync</h2>
-                <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/15 px-2.5 py-0.5 text-[11px] font-semibold text-emerald-700 dark:text-emerald-300">
-                  <ShieldCheck className="size-3" /> Cloud Synced
+                <span className={`inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[11px] font-semibold ${
+                  syncStatus === 'failed'
+                    ? 'bg-red-500/15 text-red-700 dark:text-red-300'
+                    : syncStatus === 'offline' || syncStatus === 'pending' || pendingCount > 0
+                      ? 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
+                      : 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                }`}>
+                  <ShieldCheck className="size-3" />
+                  {syncStatus === 'failed'
+                    ? 'Sync Issue'
+                    : syncStatus === 'offline'
+                      ? 'Offline'
+                      : pendingCount > 0 || syncStatus === 'pending' || syncStatus === 'syncing'
+                        ? 'Syncing…'
+                        : 'Cloud Synced'}
                 </span>
               </div>
               <p className="text-xs text-muted-foreground mt-0.5">

@@ -1,33 +1,81 @@
 "use client";
 
-import { Fragment, useMemo, useRef, useState } from 'react';
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import { useStore } from '@/lib/store';
-import { formatINR, getCaseFeeSummary, parseFeeInput } from '@/lib/fees';
+import {
+  formatINR,
+  getCaseFeeSummary,
+  getFeeSaveErrorMessage,
+  isFeeDraftDirty,
+  parseFeeInput,
+} from '@/lib/fees';
 import { validateDecimalAmount } from '@/lib/validation';
+import { hasRestoredFeeServerMismatch } from '@/lib/navigation-guard';
+import { getWriteSuccessToastContent } from '@/lib/sync';
 import { toast } from '@/components/ui/toast';
-import { Check, CheckCircle2, ChevronRight, Clock, IndianRupee, Pencil, Search } from 'lucide-react';
+import { ConfirmDialog } from '@/components/confirm-dialog';
+import { useUnsavedNavigation } from '@/components/unsaved-navigation';
+import { Check, CheckCircle2, ChevronLeft, ChevronRight, Clock, IndianRupee, Pencil, Search } from 'lucide-react';
 import type { Case } from '@/lib/types';
 
+const PAGE_SIZE = 50;
+
 function getFeeSaveError(error: unknown): string {
-  const code = error && typeof error === 'object' && 'code' in error && typeof error.code === 'string'
-    ? error.code
-    : null;
-  if (code === 'permission-denied') return 'Your account cannot update this case. Check the deployed Firestore rules and try again.';
-  if (error instanceof Error) return error.message;
-  return code ? `The save failed (${code}). Check your connection and try again.` : 'Check your connection and try again.';
+  return getFeeSaveErrorMessage(error);
 }
 
-function FeeCaseCard({ caseData, onOpen }: { caseData: Case; onOpen: () => void }) {
+function FeeCaseCard({
+  caseData,
+  onOpen,
+  onDirtyChange,
+}: {
+  caseData: Case;
+  onOpen: () => void;
+  onDirtyChange: (caseId: string, dirty: boolean) => void;
+}) {
   const { updateCase } = useStore();
-  const [agreed, setAgreed] = useState(caseData.fee?.toString() ?? '');
-  const [paid, setPaid] = useState(caseData.feesPaid?.toString() ?? '');
+  const { getFeeDraft, setFeeDraft, clearFeeDraft } = useUnsavedNavigation();
+  const [restoredDraft] = useState(() => getFeeDraft(caseData.id));
+  const [agreed, setAgreed] = useState(() =>
+    restoredDraft ? restoredDraft.agreedDraft : (caseData.fee?.toString() ?? '')
+  );
+  const [paid, setPaid] = useState(() =>
+    restoredDraft ? restoredDraft.paidDraft : (caseData.feesPaid?.toString() ?? '')
+  );
   const [saving, setSaving] = useState(false);
-  const [editing, setEditing] = useState(false);
+  const [editing, setEditing] = useState(() => Boolean(restoredDraft));
   const [feeError, setFeeError] = useState('');
   const savingRef = useRef(false);
   const summary = getCaseFeeSummary(caseData);
+  const isDirty = isFeeDraftDirty(caseData.fee, caseData.feesPaid, agreed, paid);
+  const serverChangedSinceDraft = Boolean(
+    isDirty &&
+    restoredDraft &&
+    hasRestoredFeeServerMismatch(restoredDraft, caseData.fee, caseData.feesPaid)
+  );
   const inputClass = 'min-h-11 w-full rounded-xl border border-border bg-background px-3 text-base text-foreground outline-none focus:border-navy-700';
+
+  const syncDraft = (nextAgreed: string, nextPaid: string) => {
+    if (isFeeDraftDirty(caseData.fee, caseData.feesPaid, nextAgreed, nextPaid)) {
+      setFeeDraft(caseData.id, {
+        agreedDraft: nextAgreed,
+        paidDraft: nextPaid,
+        baseFee: caseData.fee,
+        baseFeesPaid: caseData.feesPaid,
+      });
+    } else {
+      clearFeeDraft(caseData.id);
+    }
+  };
+
+  useEffect(() => {
+    onDirtyChange(caseData.id, isDirty);
+  }, [caseData.id, isDirty, onDirtyChange]);
+
+  useEffect(() => {
+    return () => onDirtyChange(caseData.id, false);
+  }, [caseData.id, onDirtyChange]);
 
   const save = async () => {
     if (savingRef.current || saving) return;
@@ -47,9 +95,10 @@ function FeeCaseCard({ caseData, onOpen }: { caseData: Case; onOpen: () => void 
     savingRef.current = true;
     setSaving(true);
     try {
-      await updateCase(caseData.id, { fee, feesPaid });
+      const outcome = await updateCase(caseData.id, { fee, feesPaid });
+      clearFeeDraft(caseData.id);
       setEditing(false);
-      toast.add({ type: 'success', title: 'Fees saved', description: `${caseData.clientName}'s fees were updated.` });
+      toast.add(getWriteSuccessToastContent('fees', outcome, caseData.clientName));
     } catch (error: unknown) {
       toast.add({ type: 'error', title: 'Could not save fees', description: getFeeSaveError(error) });
     } finally {
@@ -67,6 +116,11 @@ function FeeCaseCard({ caseData, onOpen }: { caseData: Case; onOpen: () => void 
             <span className="mt-0.5 block truncate text-xs text-muted-foreground">{caseData.caseNumber} · {caseData.court}</span>
           </span>
           <span className="flex shrink-0 items-center gap-1.5 text-right">
+            {isDirty && (
+              <span className="rounded-full bg-amber-500/15 px-2 py-0.5 text-[10px] font-semibold text-amber-700 dark:text-amber-300">
+                Unsaved draft
+              </span>
+            )}
             <span className={`rounded-full px-2 py-0.5 text-[11px] font-semibold ${
               !summary.hasFees
                 ? 'bg-muted text-muted-foreground'
@@ -108,14 +162,19 @@ function FeeCaseCard({ caseData, onOpen }: { caseData: Case; onOpen: () => void 
         </div>
       ) : (
         <>
+          {serverChangedSinceDraft && (
+            <p className="mt-3 rounded-lg bg-amber-500/10 px-3 py-2 text-[11px] font-medium text-amber-700 dark:text-amber-300">
+              Saved fees changed on the server since this draft was started. Review before saving.
+            </p>
+          )}
           <div className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-2">
             <label className="min-w-0 text-xs font-semibold text-muted-foreground">
               Agreed fees (₹)
-              <input aria-label={`Agreed fees for ${caseData.clientName}`} type="text" inputMode="decimal" placeholder="Not set" value={agreed} onChange={event => { setAgreed(event.target.value); setFeeError(''); }} className={`${inputClass} mt-1.5`} />
+              <input aria-label={`Agreed fees for ${caseData.clientName}`} type="text" inputMode="decimal" placeholder="Not set" value={agreed} onChange={event => { const next = event.target.value; setAgreed(next); setFeeError(''); syncDraft(next, paid); }} className={`${inputClass} mt-1.5`} />
             </label>
             <label className="min-w-0 text-xs font-semibold text-muted-foreground">
               Fees paid (₹)
-              <input aria-label={`Fees paid for ${caseData.clientName}`} type="text" inputMode="decimal" placeholder="Not set" value={paid} onChange={event => { setPaid(event.target.value); setFeeError(''); }} className={`${inputClass} mt-1.5`} />
+              <input aria-label={`Fees paid for ${caseData.clientName}`} type="text" inputMode="decimal" placeholder="Not set" value={paid} onChange={event => { const next = event.target.value; setPaid(next); setFeeError(''); syncDraft(agreed, next); }} className={`${inputClass} mt-1.5`} />
             </label>
           </div>
           {feeError && <p role="alert" className="mt-2 text-xs font-medium text-red-status">{feeError}</p>}
@@ -125,7 +184,7 @@ function FeeCaseCard({ caseData, onOpen }: { caseData: Case; onOpen: () => void 
               {summary.hasFees ? `Balance due: ${formatINR(summary.balance)}` : 'No fees recorded yet'}
             </span>
             <div className="flex w-full gap-2 sm:w-auto">
-              <button type="button" onClick={() => { setAgreed(caseData.fee?.toString() ?? ''); setPaid(caseData.feesPaid?.toString() ?? ''); setEditing(false); }} disabled={saving} className="min-h-11 flex-1 rounded-xl border border-border px-4 text-sm font-semibold text-foreground disabled:opacity-60 sm:flex-none">Cancel</button>
+              <button type="button" onClick={() => { clearFeeDraft(caseData.id); setAgreed(caseData.fee?.toString() ?? ''); setPaid(caseData.feesPaid?.toString() ?? ''); setFeeError(''); setEditing(false); }} disabled={saving} className="min-h-11 flex-1 rounded-xl border border-border px-4 text-sm font-semibold text-foreground disabled:opacity-60 sm:flex-none">Cancel</button>
               <button type="button" onClick={save} disabled={saving} className="inline-flex min-h-11 flex-1 items-center justify-center gap-1.5 rounded-xl bg-navy-900 dark:bg-navy-600 px-4 text-sm font-semibold text-white transition-colors hover:bg-navy-800 dark:hover:bg-navy-700 active:scale-[0.98] disabled:opacity-60 sm:flex-none">
                 <Check className="size-4" />{saving ? 'Saving…' : 'Save fees'}
               </button>
@@ -138,15 +197,115 @@ function FeeCaseCard({ caseData, onOpen }: { caseData: Case; onOpen: () => void 
 }
 
 export default function FeesPage() {
-  const { cases, updateCase, workspaceRole } = useStore();
+  const {
+    cases,
+    updateCase,
+    workspaceRole,
+    acquireFinances,
+    retryFinances,
+    financesStatus,
+    financesFromCache,
+    financesError,
+    isOnline,
+  } = useStore();
+  const {
+    registerGuard,
+    getFeeDraft,
+    setFeeDraft,
+    clearFeeDraft,
+    clearAllWorkspaceDrafts,
+    workspaceDrafts,
+  } = useUnsavedNavigation();
   const router = useRouter();
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState<'all' | 'due' | 'paid' | 'unset'>('all');
-  const [editingId, setEditingId] = useState<string | null>(null);
-  const [agreedDraft, setAgreedDraft] = useState('');
-  const [paidDraft, setPaidDraft] = useState('');
+  const [page, setPage] = useState(1);
+  const [editingId, setEditingId] = useState<string | null>(() => workspaceDrafts[0]?.caseId ?? null);
+  const [agreedDraft, setAgreedDraft] = useState(() => workspaceDrafts[0]?.agreedDraft ?? '');
+  const [paidDraft, setPaidDraft] = useState(() => workspaceDrafts[0]?.paidDraft ?? '');
   const [rowFeeError, setRowFeeError] = useState('');
   const [savingId, setSavingId] = useState<string | null>(null);
+  const [mobileDirtyIds, setMobileDirtyIds] = useState<Record<string, boolean>>({});
+  const [discardDialogOpen, setDiscardDialogOpen] = useState(false);
+  const [discardSignal, setDiscardSignal] = useState(0);
+  const pendingActionRef = useRef<(() => void) | null>(null);
+
+  useEffect(() => {
+    if (workspaceRole !== 'senior') return;
+    return acquireFinances();
+  }, [workspaceRole, acquireFinances]);
+
+  const isFinancesLoading = financesStatus === 'idle' || financesStatus === 'loading';
+
+  const handleMobileDirtyChange = useCallback((caseId: string, dirty: boolean) => {
+    setMobileDirtyIds(prev => {
+      if (Boolean(prev[caseId]) === dirty) return prev;
+      if (!dirty) {
+        const next = { ...prev };
+        delete next[caseId];
+        return next;
+      }
+      return { ...prev, [caseId]: true };
+    });
+  }, []);
+
+  const editingCase = useMemo(
+    () => (editingId ? cases.find(c => c.id === editingId) : undefined),
+    [cases, editingId]
+  );
+  const isDesktopDirty = Boolean(
+    editingCase && isFeeDraftDirty(editingCase.fee, editingCase.feesPaid, agreedDraft, paidDraft)
+  );
+  const hasUnsavedEdits = isDesktopDirty || Object.keys(mobileDirtyIds).length > 0 || workspaceDrafts.length > 0;
+  const hasUnsavedEditsRef = useRef(hasUnsavedEdits);
+
+  const discardAllDrafts = useCallback(() => {
+    setEditingId(null);
+    setAgreedDraft('');
+    setPaidDraft('');
+    setRowFeeError('');
+    setMobileDirtyIds({});
+    clearAllWorkspaceDrafts();
+    setDiscardSignal(s => s + 1);
+  }, [clearAllWorkspaceDrafts]);
+
+  const discardAllDraftsRef = useRef(discardAllDrafts);
+
+  useEffect(() => {
+    hasUnsavedEditsRef.current = hasUnsavedEdits;
+    discardAllDraftsRef.current = discardAllDrafts;
+  }, [hasUnsavedEdits, discardAllDrafts]);
+
+  useEffect(() => {
+    return registerGuard({
+      isDirty: () => hasUnsavedEditsRef.current,
+      onDiscard: () => discardAllDraftsRef.current(),
+    });
+  }, [registerGuard]);
+
+  const guardTransition = useCallback((action: () => void) => {
+    if (!hasUnsavedEdits) {
+      action();
+      return;
+    }
+    pendingActionRef.current = action;
+    setDiscardDialogOpen(true);
+  }, [hasUnsavedEdits]);
+
+  const handleConfirmDiscard = useCallback(() => {
+    const action = pendingActionRef.current;
+    pendingActionRef.current = null;
+    setDiscardDialogOpen(false);
+    discardAllDrafts();
+    if (action) action();
+  }, [discardAllDrafts]);
+
+  const handleDiscardDialogOpenChange = useCallback((open: boolean) => {
+    if (!open) {
+      pendingActionRef.current = null;
+    }
+    setDiscardDialogOpen(open);
+  }, []);
 
   const totals = useMemo(() => {
     const res = cases.reduce((result, caseData) => {
@@ -172,10 +331,33 @@ export default function FeesPage() {
       .some(value => value?.toLocaleLowerCase().includes(query)));
   }, [cases, search, statusFilter]);
 
+  const totalPages = Math.max(1, Math.ceil(filtered.length / PAGE_SIZE));
+  const currentPage = Math.min(page, totalPages);
+  const startIndex = (currentPage - 1) * PAGE_SIZE;
+  const visibleCases = useMemo(
+    () => filtered.slice(startIndex, startIndex + PAGE_SIZE),
+    [filtered, startIndex]
+  );
+  const hasPagination = filtered.length > PAGE_SIZE;
+
+  const syncDesktopDraft = (c: Case, nextAgreed: string, nextPaid: string) => {
+    if (isFeeDraftDirty(c.fee, c.feesPaid, nextAgreed, nextPaid)) {
+      setFeeDraft(c.id, {
+        agreedDraft: nextAgreed,
+        paidDraft: nextPaid,
+        baseFee: c.fee,
+        baseFeesPaid: c.feesPaid,
+      });
+    } else {
+      clearFeeDraft(c.id);
+    }
+  };
+
   const startRowEdit = (c: Case) => {
+    const saved = getFeeDraft(c.id);
     setEditingId(c.id);
-    setAgreedDraft(c.fee?.toString() ?? '');
-    setPaidDraft(c.feesPaid?.toString() ?? '');
+    setAgreedDraft(saved ? saved.agreedDraft : (c.fee?.toString() ?? ''));
+    setPaidDraft(saved ? saved.paidDraft : (c.feesPaid?.toString() ?? ''));
     setRowFeeError('');
   };
 
@@ -197,9 +379,12 @@ export default function FeesPage() {
     setRowFeeError('');
     setSavingId(c.id);
     try {
-      await updateCase(c.id, { fee, feesPaid });
+      const outcome = await updateCase(c.id, { fee, feesPaid });
+      clearFeeDraft(c.id);
       setEditingId(null);
-      toast.add({ type: 'success', title: 'Fees updated', description: `${c.clientName}'s fees saved.` });
+      setAgreedDraft('');
+      setPaidDraft('');
+      toast.add(getWriteSuccessToastContent('fees', outcome, c.clientName));
     } catch (error: unknown) {
       toast.add({ type: 'error', title: 'Could not save fees', description: getFeeSaveError(error) });
     } finally {
@@ -242,8 +427,8 @@ export default function FeesPage() {
         <div className="surface-card kpi-card p-4 flex items-center justify-between">
           <div>
             <div className="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">Total Agreed</div>
-            <div className="mt-1 text-xl font-bold text-foreground">{formatINR(totals.agreed)}</div>
-            <div className="mt-0.5 text-[11px] text-muted-foreground">{totals.pct}% collected overall</div>
+            <div className="mt-1 text-xl font-bold text-foreground">{isFinancesLoading ? '—' : formatINR(totals.agreed)}</div>
+            <div className="mt-0.5 text-[11px] text-muted-foreground">{isFinancesLoading ? 'Loading fee records…' : `${totals.pct}% collected overall`}</div>
           </div>
           <div className="flex size-10 items-center justify-center rounded-xl bg-navy-900/10 text-navy-900 dark:bg-navy-600/30 dark:text-sky-300">
             <IndianRupee className="size-5" />
@@ -253,9 +438,9 @@ export default function FeesPage() {
         <div className="surface-card kpi-card p-4 flex items-center justify-between">
           <div>
             <div className="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">Collected</div>
-            <div className="mt-1 text-xl font-bold text-emerald-600 dark:text-emerald-400">{formatINR(totals.paid)}</div>
+            <div className="mt-1 text-xl font-bold text-emerald-600 dark:text-emerald-400">{isFinancesLoading ? '—' : formatINR(totals.paid)}</div>
             <div className="mt-1.5 h-1.5 w-28 overflow-hidden rounded-full bg-muted">
-              <div className="bar-fill h-full rounded-full bg-emerald-500" style={{ width: `${totals.pct}%` }} />
+              <div className="bar-fill h-full rounded-full bg-emerald-500" style={{ width: `${isFinancesLoading ? 0 : totals.pct}%` }} />
             </div>
           </div>
           <div className="flex size-10 items-center justify-center rounded-xl bg-emerald-500/10 text-emerald-600 dark:text-emerald-400">
@@ -266,14 +451,33 @@ export default function FeesPage() {
         <div className="surface-card kpi-card p-4 flex items-center justify-between">
           <div>
             <div className="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">Balance Due</div>
-            <div className="mt-1 text-xl font-bold text-amber-600 dark:text-amber-400">{formatINR(totals.due)}</div>
-            <div className="mt-0.5 text-[11px] text-muted-foreground">Pending across client cases</div>
+            <div className="mt-1 text-xl font-bold text-amber-600 dark:text-amber-400">{isFinancesLoading ? '—' : formatINR(totals.due)}</div>
+            <div className="mt-0.5 text-[11px] text-muted-foreground">{isFinancesLoading ? 'Loading balances…' : 'Pending across client cases'}</div>
           </div>
           <div className="flex size-10 items-center justify-center rounded-xl bg-amber-500/10 text-amber-600 dark:text-amber-400">
             <Clock className="size-5" />
           </div>
         </div>
       </section>
+
+      {financesStatus === 'error' && (
+        <div role="alert" className="mx-4 mb-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-red-status/40 bg-red-500/10 px-4 py-3 text-xs text-red-status lg:mx-0">
+          <span>{financesError || 'Could not load client fee records. Check your connection and retry.'}</span>
+          <button
+            type="button"
+            onClick={retryFinances}
+            className="min-h-8 rounded-lg border border-red-status/40 bg-card px-3 font-semibold text-foreground hover:bg-muted transition-colors"
+          >
+            Retry
+          </button>
+        </div>
+      )}
+
+      {financesStatus === 'ready' && financesFromCache && !isOnline && (
+        <div className="mx-4 mb-4 rounded-xl border border-amber-500/35 bg-amber-500/10 px-4 py-2.5 text-xs font-medium text-amber-800 dark:text-amber-200 lg:mx-0">
+          Showing cached fee records while offline. Totals reflect the last synced device snapshot plus pending offline edits.
+        </div>
+      )}
 
       {/* Search & Filter Toolbar */}
       <div className="px-4 pb-4 lg:px-0">
@@ -284,7 +488,10 @@ export default function FeesPage() {
               className="min-h-10 w-full rounded-xl border border-border bg-background pl-9 pr-3 text-sm text-foreground outline-none placeholder:text-muted-foreground focus:border-navy-700"
               placeholder="Search client name, case number, or court…"
               value={search}
-              onChange={event => setSearch(event.target.value)}
+              onChange={event => {
+                const nextValue = event.target.value;
+                guardTransition(() => { setSearch(nextValue); setPage(1); });
+              }}
               aria-label="Search clients or cases"
             />
           </label>
@@ -298,7 +505,7 @@ export default function FeesPage() {
               <button
                 key={pill.key}
                 type="button"
-                onClick={() => setStatusFilter(pill.key)}
+                onClick={() => guardTransition(() => { setStatusFilter(pill.key); setPage(1); })}
                 className={`min-h-9 rounded-lg px-3 text-xs font-semibold transition-colors ${
                   statusFilter === pill.key
                     ? 'bg-navy-900 text-white dark:bg-navy-600 dark:text-white'
@@ -330,7 +537,7 @@ export default function FeesPage() {
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-border text-sm">
-                  {filtered.map(c => {
+                  {visibleCases.map(c => {
                     const f = getCaseFeeSummary(c);
                     const isEditing = editingId === c.id;
                     return (
@@ -339,7 +546,7 @@ export default function FeesPage() {
                           <td className="py-3.5 pl-4 pr-3 align-middle">
                             <button
                               type="button"
-                              onClick={() => router.push(`/case/?id=${encodeURIComponent(c.id)}`)}
+                              onClick={() => guardTransition(() => router.push(`/case/?id=${encodeURIComponent(c.id)}`))}
                               className="text-left font-semibold text-foreground hover:underline"
                             >
                               {c.clientName}
@@ -385,7 +592,13 @@ export default function FeesPage() {
                           <td className="py-3.5 pl-3 pr-4 align-middle text-right">
                             <button
                               type="button"
-                              onClick={() => (isEditing ? setEditingId(null) : startRowEdit(c))}
+                              onClick={() => {
+                                if (isEditing) {
+                                  guardTransition(() => { setEditingId(null); setAgreedDraft(''); setPaidDraft(''); setRowFeeError(''); });
+                                } else {
+                                  guardTransition(() => startRowEdit(c));
+                                }
+                              }}
                               className="inline-flex items-center gap-1 rounded-lg border border-border px-2.5 py-1.5 text-xs font-semibold text-foreground transition-colors hover:bg-muted"
                             >
                               <Pencil className="size-3" />
@@ -393,55 +606,67 @@ export default function FeesPage() {
                             </button>
                           </td>
                         </tr>
-                        {isEditing && (
-                          <tr className="bg-muted/35">
-                            <td colSpan={7} className="px-4 py-3">
-                              <div className="flex flex-wrap items-end gap-3">
-                                <label className="text-xs font-semibold text-muted-foreground">
-                                  Agreed fees (₹)
-                                  <input
-                                    type="text"
-                                    inputMode="decimal"
-                                    value={agreedDraft}
-                                    onChange={e => { setAgreedDraft(e.target.value); setRowFeeError(''); }}
-                                    className="mt-1 block w-40 rounded-lg border border-border bg-card px-3 py-2 text-sm text-foreground outline-none focus:border-navy-700"
-                                    placeholder="e.g. 50000"
-                                  />
-                                </label>
-                                <label className="text-xs font-semibold text-muted-foreground">
-                                  Fees paid (₹)
-                                  <input
-                                    type="text"
-                                    inputMode="decimal"
-                                    value={paidDraft}
-                                    onChange={e => { setPaidDraft(e.target.value); setRowFeeError(''); }}
-                                    className="mt-1 block w-40 rounded-lg border border-border bg-card px-3 py-2 text-sm text-foreground outline-none focus:border-navy-700"
-                                    placeholder="e.g. 20000"
-                                  />
-                                </label>
-                                <div className="flex gap-2">
-                                  <button
-                                    type="button"
-                                    onClick={() => saveRowEdit(c)}
-                                    disabled={savingId === c.id}
-                                    className="inline-flex items-center gap-1.5 rounded-lg bg-navy-900 dark:bg-navy-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-navy-800 dark:hover:bg-navy-700 disabled:opacity-60"
-                                  >
-                                    <Check className="size-3.5" />
-                                    {savingId === c.id ? 'Saving…' : 'Save Fees'}
-                                  </button>
-                                  <button
-                                    type="button"
-                                    onClick={() => { setEditingId(null); setRowFeeError(''); }}
-                                    className="rounded-lg border border-border px-3 py-2 text-xs font-semibold text-muted-foreground hover:text-foreground"
-                                  >
-                                    Cancel
-                                  </button>
+                        {isEditing && (() => {
+                          const desktopSavedDraft = getFeeDraft(c.id);
+                          const desktopMismatch = Boolean(
+                            desktopSavedDraft &&
+                            hasRestoredFeeServerMismatch(desktopSavedDraft, c.fee, c.feesPaid)
+                          );
+                          return (
+                            <tr className="bg-muted/35">
+                              <td colSpan={7} className="px-4 py-3">
+                                {desktopMismatch && (
+                                  <p className="mb-2 rounded-lg bg-amber-500/10 px-3 py-1.5 text-[11px] font-medium text-amber-700 dark:text-amber-300">
+                                    Saved fees changed on the server since this draft was started. Review before saving.
+                                  </p>
+                                )}
+                                <div className="flex flex-wrap items-end gap-3">
+                                  <label className="text-xs font-semibold text-muted-foreground">
+                                    Agreed fees (₹)
+                                    <input
+                                      type="text"
+                                      inputMode="decimal"
+                                      value={agreedDraft}
+                                      onChange={e => { const next = e.target.value; setAgreedDraft(next); setRowFeeError(''); syncDesktopDraft(c, next, paidDraft); }}
+                                      className="mt-1 block w-40 rounded-lg border border-border bg-card px-3 py-2 text-sm text-foreground outline-none focus:border-navy-700"
+                                      placeholder="e.g. 50000"
+                                    />
+                                  </label>
+                                  <label className="text-xs font-semibold text-muted-foreground">
+                                    Fees paid (₹)
+                                    <input
+                                      type="text"
+                                      inputMode="decimal"
+                                      value={paidDraft}
+                                      onChange={e => { const next = e.target.value; setPaidDraft(next); setRowFeeError(''); syncDesktopDraft(c, agreedDraft, next); }}
+                                      className="mt-1 block w-40 rounded-lg border border-border bg-card px-3 py-2 text-sm text-foreground outline-none focus:border-navy-700"
+                                      placeholder="e.g. 20000"
+                                    />
+                                  </label>
+                                  <div className="flex gap-2">
+                                    <button
+                                      type="button"
+                                      onClick={() => saveRowEdit(c)}
+                                      disabled={savingId === c.id}
+                                      className="inline-flex items-center gap-1.5 rounded-lg bg-navy-900 dark:bg-navy-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-navy-800 dark:hover:bg-navy-700 disabled:opacity-60"
+                                    >
+                                      <Check className="size-3.5" />
+                                      {savingId === c.id ? 'Saving…' : 'Save Fees'}
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => { clearFeeDraft(c.id); setEditingId(null); setAgreedDraft(''); setPaidDraft(''); setRowFeeError(''); }}
+                                      className="rounded-lg border border-border px-3 py-2 text-xs font-semibold text-muted-foreground hover:text-foreground"
+                                    >
+                                      Cancel
+                                    </button>
+                                  </div>
                                 </div>
-                              </div>
-                              {rowFeeError && <p role="alert" className="mt-2 text-xs font-medium text-red-status">{rowFeeError}</p>}
-                            </td>
-                          </tr>
-                        )}
+                                {rowFeeError && <p role="alert" className="mt-2 text-xs font-medium text-red-status">{rowFeeError}</p>}
+                              </td>
+                            </tr>
+                          );
+                        })()}
                       </Fragment>
                     );
                   })}
@@ -459,13 +684,67 @@ export default function FeesPage() {
 
       {/* Mobile Fee Cards */}
       <div className="md:hidden motion-stagger space-y-3 px-4 pb-6">
-        {filtered.length ? filtered.map(caseData => <FeeCaseCard key={caseData.id} caseData={caseData} onOpen={() => router.push(`/case/?id=${encodeURIComponent(caseData.id)}`)} />) : (
+        {visibleCases.length ? visibleCases.map(caseData => (
+          <FeeCaseCard
+            key={`${caseData.id}-${discardSignal}`}
+            caseData={caseData}
+            onOpen={() => guardTransition(() => router.push(`/case/?id=${encodeURIComponent(caseData.id)}`))}
+            onDirtyChange={handleMobileDirtyChange}
+          />
+        )) : (
           <div className="surface-card px-4 py-12 text-center">
             <div className="text-sm font-semibold text-foreground">{cases.length ? 'No matching clients' : 'No cases yet'}</div>
             <p className="mt-1 text-xs text-muted-foreground">{cases.length ? 'Try another search or filter.' : 'Add a case first, then record its fees here.'}</p>
           </div>
         )}
       </div>
+
+      {hasPagination && (
+        <nav
+          aria-label="Fees register pagination"
+          className="px-4 lg:px-0 pb-6 flex flex-wrap items-center justify-between gap-3"
+        >
+          <span className="text-xs text-muted-foreground">
+            Showing {startIndex + 1}–{Math.min(startIndex + PAGE_SIZE, filtered.length)} of {filtered.length} cases
+          </span>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => guardTransition(() => { setEditingId(null); setAgreedDraft(''); setPaidDraft(''); setRowFeeError(''); setPage(Math.max(1, currentPage - 1)); })}
+              disabled={currentPage <= 1}
+              aria-label="Previous page"
+              className="inline-flex min-h-10 items-center gap-1 rounded-xl border border-border bg-card px-3 text-xs font-semibold text-foreground hover:bg-muted transition-colors disabled:opacity-50 disabled:pointer-events-none"
+            >
+              <ChevronLeft className="size-4" />
+              <span>Previous</span>
+            </button>
+            <span className="px-2 text-xs font-semibold text-foreground" aria-live="polite">
+              Page {currentPage} of {totalPages}
+            </span>
+            <button
+              type="button"
+              onClick={() => guardTransition(() => { setEditingId(null); setAgreedDraft(''); setPaidDraft(''); setRowFeeError(''); setPage(Math.min(totalPages, currentPage + 1)); })}
+              disabled={currentPage >= totalPages}
+              aria-label="Next page"
+              className="inline-flex min-h-10 items-center gap-1 rounded-xl border border-border bg-card px-3 text-xs font-semibold text-foreground hover:bg-muted transition-colors disabled:opacity-50 disabled:pointer-events-none"
+            >
+              <span>Next</span>
+              <ChevronRight className="size-4" />
+            </button>
+          </div>
+        </nav>
+      )}
+
+      <ConfirmDialog
+        open={discardDialogOpen}
+        onOpenChange={handleDiscardDialogOpenChange}
+        title="Discard unsaved fee changes?"
+        description="You have unsaved financial changes. Continuing will discard those edits without saving them."
+        confirmLabel="Discard Changes"
+        cancelLabel="Keep Editing"
+        destructive
+        onConfirm={handleConfirmDiscard}
+      />
     </div>
   );
 }

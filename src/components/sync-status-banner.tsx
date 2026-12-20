@@ -4,6 +4,7 @@ import { useState } from "react";
 import Link from "next/link";
 import { Wifi, WifiOff, RefreshCw, CheckCircle2, AlertTriangle, Cloud, Users } from "lucide-react";
 import { useStore } from "@/lib/store";
+import { useUnsavedNavigation } from "@/components/unsaved-navigation";
 import { ConflictDialog } from "@/components/conflict-dialog";
 
 export function SyncStatusBanner() {
@@ -20,6 +21,7 @@ export function SyncStatusBanner() {
     retrySync,
     resolveConflict,
   } = useStore();
+  const { handleLinkClick } = useUnsavedNavigation();
   const [conflictOpen, setConflictOpen] = useState(false);
 
   const activeConflict = conflicts[0] ?? null;
@@ -95,6 +97,7 @@ export function SyncStatusBanner() {
           {incomingInvitations.length > 0 && (
             <Link
               href="/profile#team"
+              onClick={(e) => handleLinkClick(e, "/profile#team")}
               className="rounded-lg bg-sky-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-sky-700 transition-colors"
             >
               Workspace Invite ({incomingInvitations.length})

@@ -6,8 +6,10 @@ import { format, parseISO } from 'date-fns';
 import { useStore } from '@/lib/store';
 import { CaseCard, getCardType } from '@/components/case-card';
 import {
-  Plus, Search, Phone, MessageCircle, ChevronRight,
+  Plus, Search, Phone, MessageCircle, ChevronLeft, ChevronRight,
 } from 'lucide-react';
+
+const PAGE_SIZE = 50;
 
 function toWhatsAppDigits(phone: string): string {
   const digits = phone.replace(/[^0-9]/g, '');
@@ -19,6 +21,7 @@ export default function CasesPage() {
   const router = useRouter();
   const [search, setSearch] = useState('');
   const [filter, setFilter] = useState<'all' | 'active' | 'closed'>('all');
+  const [page, setPage] = useState(1);
 
   const filtered = useMemo(() => {
     let list = cases;
@@ -52,6 +55,15 @@ export default function CasesPage() {
     });
   }, [cases, filter, search]);
 
+  const totalPages = Math.max(1, Math.ceil(filtered.length / PAGE_SIZE));
+  const currentPage = Math.min(page, totalPages);
+  const startIndex = (currentPage - 1) * PAGE_SIZE;
+  const visibleCases = useMemo(
+    () => filtered.slice(startIndex, startIndex + PAGE_SIZE),
+    [filtered, startIndex]
+  );
+  const hasPagination = filtered.length > PAGE_SIZE;
+
   const tabs: { key: typeof filter; label: string; count: number }[] = [
     { key: 'all', label: 'All', count: cases.length },
     { key: 'active', label: 'Active', count: cases.filter(c => c.status === 'Active').length },
@@ -84,7 +96,7 @@ export default function CasesPage() {
               className="w-full pl-9 pr-3 py-2 bg-background border border-border rounded-xl text-sm placeholder:text-muted-foreground outline-none focus:border-navy-700 transition-colors"
               placeholder="Search name, phone, case no., opposite party, CNR…"
               value={search}
-              onChange={e => setSearch(e.target.value)}
+              onChange={e => { setSearch(e.target.value); setPage(1); }}
             />
           </div>
 
@@ -92,7 +104,7 @@ export default function CasesPage() {
             {tabs.map(t => (
               <button
                 key={t.key}
-                onClick={() => setFilter(t.key)}
+                onClick={() => { setFilter(t.key); setPage(1); }}
                 className={`min-h-9 px-3 rounded-lg text-xs font-semibold whitespace-nowrap transition-colors ${
                   filter === t.key
                     ? 'bg-navy-900 text-white dark:bg-navy-600 dark:text-white'
@@ -123,7 +135,7 @@ export default function CasesPage() {
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-border text-sm">
-                  {filtered.map(c => {
+                  {visibleCases.map(c => {
                     const cardType = getCardType(c);
                     const nextDateLabel = c.nextHearingDate
                       ? (() => {
@@ -242,7 +254,7 @@ export default function CasesPage() {
 
       {/* Mobile Case List */}
       <div className="md:hidden motion-stagger space-y-2.5 px-4 pb-6">
-        {filtered.length > 0 ? filtered.map(c => <CaseCard key={c.id} caseData={c} showActions={false} />) : (
+        {visibleCases.length > 0 ? visibleCases.map(c => <CaseCard key={c.id} caseData={c} showActions={false} />) : (
           <div className="surface-card text-center py-16 text-muted-foreground">
             <div className="text-4xl mb-3">🔍</div>
             <div className="text-sm font-medium text-foreground">No cases found</div>
@@ -250,6 +262,42 @@ export default function CasesPage() {
           </div>
         )}
       </div>
+
+      {hasPagination && (
+        <nav
+          aria-label="Case register pagination"
+          className="px-4 lg:px-0 pb-6 flex flex-wrap items-center justify-between gap-3"
+        >
+          <span className="text-xs text-muted-foreground">
+            Showing {startIndex + 1}–{Math.min(startIndex + PAGE_SIZE, filtered.length)} of {filtered.length} cases
+          </span>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setPage(Math.max(1, currentPage - 1))}
+              disabled={currentPage <= 1}
+              aria-label="Previous page"
+              className="inline-flex min-h-10 items-center gap-1 rounded-xl border border-border bg-card px-3 text-xs font-semibold text-foreground hover:bg-muted transition-colors disabled:opacity-50 disabled:pointer-events-none"
+            >
+              <ChevronLeft className="size-4" />
+              <span>Previous</span>
+            </button>
+            <span className="px-2 text-xs font-semibold text-foreground" aria-live="polite">
+              Page {currentPage} of {totalPages}
+            </span>
+            <button
+              type="button"
+              onClick={() => setPage(Math.min(totalPages, currentPage + 1))}
+              disabled={currentPage >= totalPages}
+              aria-label="Next page"
+              className="inline-flex min-h-10 items-center gap-1 rounded-xl border border-border bg-card px-3 text-xs font-semibold text-foreground hover:bg-muted transition-colors disabled:opacity-50 disabled:pointer-events-none"
+            >
+              <span>Next</span>
+              <ChevronRight className="size-4" />
+            </button>
+          </div>
+        </nav>
+      )}
 
     </div>
   );

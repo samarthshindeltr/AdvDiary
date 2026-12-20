@@ -108,7 +108,7 @@
 /* Safe area for mobile PWA */
 .pb-safe { padding-bottom: env(safe-area-inset-bottom, 0px); }
 
-.app-main { padding-bottom: calc(5rem + env(safe-area-inset-bottom, 0px)); }
+.app-main { padding-bottom: calc(5.75rem + env(safe-area-inset-bottom, 0px)); }
 .app-fab {
   right: 1rem;
   bottom: calc(5rem + env(safe-area-inset-bottom, 0px));

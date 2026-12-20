@@ -9,6 +9,7 @@ import { AuthGate } from "@/components/auth-gate";
 import { ThemeWatcher } from "@/components/theme-watcher";
 import { ReminderProvider } from "@/components/reminder-context";
 import { SyncStatusBanner } from "@/components/sync-status-banner";
+import { UnsavedNavigationProvider } from "@/components/unsaved-navigation";
 
 const inter = Inter({ variable: "--font-sans", subsets: ["latin"] });
 const notoSansDevanagari = Noto_Sans_Devanagari({
@@ -48,22 +49,24 @@ export default function RootLayout({ children }: Readonly<{ children: React.Reac
         <link rel="manifest" href="/manifest.json" />
         <script dangerouslySetInnerHTML={{ __html: themeInitScript }} />
       </head>
-      <body className={`${inter.variable} ${notoSansDevanagari.variable} font-sans min-h-screen bg-background text-foreground antialiased`}>
+      <body className={`${inter.variable} ${notoSansDevanagari.variable} font-sans min-h-dvh bg-background text-foreground antialiased`}>
         <ThemeWatcher />
         <AuthProvider>
           <AuthGate>
             <Toaster>
               <DataProvider>
                 <ReminderProvider>
-                  <div className="min-h-screen bg-background text-foreground lg:flex">
-                    <BottomNav />
-                    <main className="w-full min-w-0 flex-1 app-main lg:ml-64 lg:px-8 lg:py-8 lg:pb-8">
-                      <div className="mx-auto w-full max-w-[1280px]">
-                        <SyncStatusBanner />
-                        {children}
-                      </div>
-                    </main>
-                  </div>
+                  <UnsavedNavigationProvider>
+                    <div className="min-h-dvh overflow-x-clip bg-background text-foreground lg:flex">
+                      <BottomNav />
+                      <main className="w-full min-w-0 flex-1 app-main lg:ml-64 lg:px-8 lg:py-8 lg:pb-8">
+                        <div className="mx-auto w-full max-w-[1280px]">
+                          <SyncStatusBanner />
+                          {children}
+                        </div>
+                      </main>
+                    </div>
+                  </UnsavedNavigationProvider>
                 </ReminderProvider>
               </DataProvider>
             </Toaster>

@@ -67,3 +67,6 @@ target/
 *.log
 tsc-output.txt
 Thumbs.db
+
+# Generated CI Emulator reports
+/artifacts/

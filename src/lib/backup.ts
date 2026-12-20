@@ -1,4 +1,5 @@
 import { format } from "date-fns";
+import { normalizeHearingId } from "./hearing-id";
 import type { Case, Hearing } from "./types";
 
 export const BACKUP_FORMAT = "advdiary-backup-v1" as const;
@@ -9,6 +10,7 @@ export interface BackupDataEnvelope {
   format: typeof BACKUP_FORMAT;
   exportedAt: string;
   accountLabel: string;
+  workspaceId?: string;
   counts: {
     cases: number;
     hearings: number;
@@ -21,10 +23,17 @@ export interface BackupDataEnvelope {
 export interface VerifiedBackup {
   exportedAt: string;
   accountLabel: string;
+  workspaceId?: string;
+  checksumSha256: string;
   checksumVerified: boolean;
   cases: Case[];
   hearings: Hearing[];
 }
+
+export type BackupWorkspaceCompatibility =
+  | { status: "matched" }
+  | { status: "mismatch"; message: string }
+  | { status: "legacy_unverified"; message: string };
 
 export interface RestorePlan {
   casesToAdd: Case[];
@@ -37,6 +46,19 @@ export interface RestorePlan {
   mergedHearings: Hearing[];
 }
 
+export interface RestoreProgress {
+  phase: "preparing" | "cases" | "hearings" | "done";
+  totalItems: number;
+  completedItems: number;
+  casesAdded: number;
+  casesUpdated: number;
+  casesPreserved: number;
+  hearingsAdded: number;
+  hearingsUpdated: number;
+  hearingsPreserved: number;
+  failedCount: number;
+}
+
 export interface RestoreSummary {
   casesAdded: number;
   casesUpdated: number;
@@ -44,6 +66,7 @@ export interface RestoreSummary {
   hearingsAdded: number;
   hearingsUpdated: number;
   hearingsPreserved: number;
+  failedCount?: number;
 }
 
 export interface BackupReminderInfo {
@@ -98,13 +121,23 @@ function normalizeCaseRecord(raw: Record<string, unknown>): Case {
 }
 
 function normalizeHearingRecord(raw: Record<string, unknown>): Hearing {
+  const ownerId =
+    typeof raw.ownerId === "string" && raw.ownerId.trim() ? raw.ownerId.trim() : undefined;
+  const time =
+    typeof raw.time === "string" && raw.time.trim() ? raw.time.trim().slice(0, 20) : undefined;
   return {
     id: String(raw.id),
+    ...(ownerId ? { ownerId } : {}),
     caseId: String(raw.caseId),
     date: String(raw.date),
+    ...(time ? { time } : {}),
     notes: typeof raw.notes === "string" && raw.notes.trim() ? raw.notes.trim().slice(0, 2000) : undefined,
     result: typeof raw.result === "string" && raw.result.trim() ? raw.result.trim().slice(0, 500) : undefined,
     completed: Boolean(raw.completed),
+    ...(typeof raw.createdByUid === "string" ? { createdByUid: raw.createdByUid } : {}),
+    ...(typeof raw.createdByName === "string" ? { createdByName: raw.createdByName } : {}),
+    ...(typeof raw.updatedByUid === "string" ? { updatedByUid: raw.updatedByUid } : {}),
+    ...(typeof raw.updatedByName === "string" ? { updatedByName: raw.updatedByName } : {}),
     createdAt: typeof raw.createdAt === "string" && raw.createdAt ? raw.createdAt : new Date().toISOString(),
     updatedAt: typeof raw.updatedAt === "string" && raw.updatedAt ? raw.updatedAt : new Date().toISOString(),
   };
@@ -121,15 +154,58 @@ export async function sha256Hex(input: string): Promise<string> {
     .join("");
 }
 
+let lastBackupBaseStamp = "";
+let sameStampSeq = 0;
+
+/** Build a sanitized, collision-resistant backup filename scoped by workspace and timestamp. */
+export function buildBackupFilename(workspaceId?: string, now: Date = new Date()): string {
+  const safeWs = (workspaceId || "").trim().replace(/[^A-Za-z0-9_-]/g, "").slice(0, 8) || "ws";
+  const baseStamp = format(now, "yyyy-MM-dd-HHmmss-SSS");
+  if (baseStamp === lastBackupBaseStamp) {
+    sameStampSeq += 1;
+  } else {
+    lastBackupBaseStamp = baseStamp;
+    sameStampSeq = 0;
+  }
+  const suffix = sameStampSeq > 0 ? `-${sameStampSeq}` : "";
+  return `advdiary-backup-${safeWs}-${baseStamp}${suffix}.json`;
+}
+
+/** Validate whether a parsed backup's workspaceId matches the active workspace. */
+export function validateBackupWorkspaceCompatibility(
+  backupWorkspaceId: string | undefined,
+  currentWorkspaceId: string
+): BackupWorkspaceCompatibility {
+  const cleanBackupWs = typeof backupWorkspaceId === "string" ? backupWorkspaceId.trim() : "";
+  const cleanCurrentWs = typeof currentWorkspaceId === "string" ? currentWorkspaceId.trim() : "";
+  if (!cleanBackupWs) {
+    return {
+      status: "legacy_unverified",
+      message:
+        "This older backup does not record a workspace ID, so its original workspace cannot be verified. Confirm explicitly before merging.",
+    };
+  }
+  if (!cleanCurrentWs || cleanBackupWs !== cleanCurrentWs) {
+    return {
+      status: "mismatch",
+      message:
+        "This backup belongs to a different workspace and cannot be restored into the current workspace.",
+    };
+  }
+  return { status: "matched" };
+}
+
 /** Build a complete verified JSON backup covering active & closed cases, client info, fees, and hearings. */
 export async function buildBackupFile({
   cases,
   hearings,
   accountLabel,
+  workspaceId,
 }: {
   cases: Case[];
   hearings: Hearing[];
   accountLabel: string;
+  workspaceId?: string;
 }): Promise<{ json: string; filename: string; counts: { cases: number; hearings: number } }> {
   const activeCases = cases
     .filter((c) => !c.deletedAt)
@@ -141,12 +217,19 @@ export async function buildBackupFile({
 
   const canonicalData = JSON.stringify({ cases: activeCases, hearings: activeHearings });
   const checksumSha256 = await sha256Hex(canonicalData);
+  if (checksumSha256 === "unavailable-non-secure-context") {
+    throw new Error(
+      "Cannot export verified backup in an insecure browser context (SHA-256 unavailable). Open the app over HTTPS or localhost."
+    );
+  }
   const exportedAt = new Date().toISOString();
+  const cleanWorkspaceId = typeof workspaceId === "string" && workspaceId.trim() ? workspaceId.trim() : undefined;
 
   const envelope: BackupDataEnvelope = {
     format: BACKUP_FORMAT,
     exportedAt,
     accountLabel,
+    ...(cleanWorkspaceId ? { workspaceId: cleanWorkspaceId } : {}),
     counts: {
       cases: activeCases.length,
       hearings: activeHearings.length,
@@ -158,7 +241,7 @@ export async function buildBackupFile({
 
   return {
     json: JSON.stringify(envelope, null, 2),
-    filename: `advdiary-backup-${format(new Date(), "yyyy-MM-dd")}.json`,
+    filename: buildBackupFilename(cleanWorkspaceId),
     counts: envelope.counts,
   };
 }
@@ -185,6 +268,7 @@ export async function parseAndVerifyBackupFile(rawText: string): Promise<Verifie
   }
 
   const normalizedCases: Case[] = [];
+  const seenCaseIds = new Set<string>();
   for (const item of record.cases) {
     if (!item || typeof item !== "object") {
       throw new Error("Backup contains an invalid case entry.");
@@ -202,6 +286,11 @@ export async function parseAndVerifyBackupFile(rawText: string): Promise<Verifie
     ) {
       throw new Error("One or more cases in the backup are missing required identifiers.");
     }
+    const caseId = c.id.trim();
+    if (seenCaseIds.has(caseId)) {
+      throw new Error("Backup file contains duplicate case IDs and cannot be restored safely.");
+    }
+    seenCaseIds.add(caseId);
     for (const feeKey of ["fee", "feesPaid"] as const) {
       const val = c[feeKey];
       if (val !== undefined && val !== null) {
@@ -215,6 +304,7 @@ export async function parseAndVerifyBackupFile(rawText: string): Promise<Verifie
 
   const caseIdSet = new Set(normalizedCases.map((c) => c.id));
   const normalizedHearings: Hearing[] = [];
+  const seenHearingIds = new Set<string>();
   for (const item of record.hearings) {
     if (!item || typeof item !== "object") {
       throw new Error("Backup contains an invalid hearing entry.");
@@ -230,28 +320,44 @@ export async function parseAndVerifyBackupFile(rawText: string): Promise<Verifie
     ) {
       throw new Error("One or more hearings in the backup have invalid dates or missing case references.");
     }
+    const hearingId = h.id.trim();
+    if (seenHearingIds.has(hearingId)) {
+      throw new Error("Backup file contains duplicate hearing IDs and cannot be restored safely.");
+    }
+    seenHearingIds.add(hearingId);
     normalizedHearings.push(normalizeHearingRecord(h));
   }
 
   if (typeof record.checksumSha256 !== "string" || !record.checksumSha256.trim()) {
     throw new Error("Backup file is missing its SHA-256 integrity checksum.");
   }
-
-  let checksumVerified = false;
-  if (record.checksumSha256 !== "unavailable-non-secure-context") {
-    const expected = await sha256Hex(JSON.stringify({ cases: normalizedCases, hearings: normalizedHearings }));
-    if (expected !== "unavailable-non-secure-context") {
-      if (expected !== record.checksumSha256) {
-        throw new Error("Backup integrity check failed (checksum mismatch). The file may have been modified or corrupted.");
-      }
-      checksumVerified = true;
-    }
+  if (record.checksumSha256 === "unavailable-non-secure-context") {
+    throw new Error(
+      "Backup integrity could not be verified (checksum unavailable during export). Export a new backup over HTTPS or localhost."
+    );
   }
+
+  const expected = await sha256Hex(JSON.stringify({ cases: normalizedCases, hearings: normalizedHearings }));
+  if (expected === "unavailable-non-secure-context") {
+    throw new Error(
+      "Cannot verify backup SHA-256 checksum in an insecure browser context. Open the app over HTTPS or localhost."
+    );
+  }
+  if (expected !== record.checksumSha256) {
+    throw new Error("Backup integrity check failed (checksum mismatch). The file may have been modified or corrupted.");
+  }
+
+  const backupWorkspaceId =
+    typeof record.workspaceId === "string" && record.workspaceId.trim()
+      ? record.workspaceId.trim()
+      : undefined;
 
   return {
     exportedAt: typeof record.exportedAt === "string" ? record.exportedAt : new Date().toISOString(),
     accountLabel: typeof record.accountLabel === "string" ? record.accountLabel : "Unknown account",
-    checksumVerified,
+    ...(backupWorkspaceId ? { workspaceId: backupWorkspaceId } : {}),
+    checksumSha256: record.checksumSha256,
+    checksumVerified: true,
     cases: normalizedCases,
     hearings: normalizedHearings,
   };
@@ -313,16 +419,23 @@ export function planBackupRestore({
   let hearingsSkippedNewer = 0;
 
   for (const bHearing of backupHearings) {
-    const existing = existingHearingMap.get(bHearing.id);
-    if (!existing) {
-      hearingsToAdd.push(bHearing);
+    const norm = normalizeHearingId(bHearing.caseId, bHearing.id, bHearing.date);
+    if (!norm.ok) {
+      hearingsSkippedNewer += 1;
       continue;
     }
-    if (toTimestampMs(bHearing.updatedAt) > toTimestampMs(existing.updatedAt)) {
+    const normalizedHearing: Hearing =
+      norm.canonicalId === bHearing.id ? bHearing : { ...bHearing, id: norm.canonicalId };
+    const existing = existingHearingMap.get(normalizedHearing.id);
+    if (!existing) {
+      hearingsToAdd.push(normalizedHearing);
+      continue;
+    }
+    if (toTimestampMs(normalizedHearing.updatedAt) > toTimestampMs(existing.updatedAt)) {
       hearingsToUpdate.push({
         ...existing,
-        ...bHearing,
-        createdAt: existing.createdAt || bHearing.createdAt,
+        ...normalizedHearing,
+        createdAt: existing.createdAt || normalizedHearing.createdAt,
       });
     } else {
       hearingsSkippedNewer += 1;

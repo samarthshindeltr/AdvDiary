@@ -1,0 +1,94 @@
+name: Firestore Emulator Security & Reliability CI
+
+on:
+  push:
+    branches:
+      - 'feature/**'
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+jobs:
+  firestore-emulator-tests:
+    name: Firestore Rules & Reliability Suite (Isolated Emulator)
+    runs-on: ubuntu-latest
+    env:
+      # Strictly isolated Emulator-only project ID — never connects to production adv-diary-100ff
+      FIREBASE_PROJECT_ID: adv-diary-rules-test
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Setup Java JDK 25 (required by Firestore Emulator)
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '25'
+
+      - name: Install project dependencies
+        run: npm ci
+
+      - name: Install isolated Firebase CLI and rules-unit-testing
+        run: npm install --no-save firebase-tools @firebase/rules-unit-testing
+
+      - name: TypeScript & ESLint verification
+        run: |
+          npx tsc --noEmit
+          npx eslint src
+
+      - name: Run compiled regression test suite
+        run: |
+          mkdir -p .tmp-test-out
+          npx tsc --outDir .tmp-test-out --module commonjs --moduleResolution node --target es2020 --esModuleInterop --strict --skipLibCheck src/lib/__tests__/regression.test.ts
+          NODE_PATH="$PWD/node_modules" node --test .tmp-test-out/__tests__/regression.test.js
+          rm -rf .tmp-test-out
+
+      - name: Run migration rollback test suite
+        run: node --test scripts/rollback.test.mjs
+
+      - name: Initialize Emulator report directory
+        run: mkdir -p artifacts/firestore-emulator-report
+
+      - name: Execute Firestore Emulator security & batch-budget suite
+        id: emulator_tests
+        env:
+          EMULATOR_RAW_RESULTS_PATH: artifacts/firestore-emulator-report/raw-emulator-results.json
+        run: |
+          npx firebase emulators:exec --only firestore --project adv-diary-rules-test "node scripts/emulator-rules.test.mjs"
+
+      - name: Execute Firestore Emulator Cases pagination integration suite
+        id: pagination_emulator_tests
+        run: |
+          npx firebase emulators:exec --only firestore --project adv-diary-rules-test "node --test scripts/cases-pagination-emulator.test.mjs"
+
+      - name: Finalize Firestore Emulator report & job summary
+        if: always()
+        env:
+          EMULATOR_STEP_OUTCOME: ${{ steps.emulator_tests.outcome }}
+          EMULATOR_REPORT_DIR: artifacts/firestore-emulator-report
+          EMULATOR_RAW_RESULTS_PATH: artifacts/firestore-emulator-report/raw-emulator-results.json
+        run: |
+          JAVA_VERSION_INFO="$(java -version 2>&1 | head -n 1 || echo 'unknown')"
+          NODE_VERSION_INFO="$(node -v || echo 'unknown')"
+          export JAVA_VERSION_INFO NODE_VERSION_INFO
+          node scripts/finalize-emulator-report.mjs
+
+      - name: Upload Firestore Emulator report artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: firestore-emulator-report-${{ github.run_id }}
+          path: |
+            artifacts/firestore-emulator-report/emulator-results.json
+            artifacts/firestore-emulator-report/emulator-report.md
+          retention-days: 14
+          if-no-files-found: error

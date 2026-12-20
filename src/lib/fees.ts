@@ -1,4 +1,5 @@
 import type { Case } from "./types";
+import { isFirestorePermissionDeniedError } from "./sync";
 
 const inrFormatter = new Intl.NumberFormat("en-IN", {
   style: "currency",
@@ -57,4 +58,31 @@ export function parseFeeInput(raw: string): number | undefined {
   const num = Number(trimmed);
   if (!Number.isFinite(num) || num < 0 || num > 1_000_000_000) return undefined;
   return Math.round(num * 100) / 100;
+}
+
+/** Return true when draft fee inputs differ from the case's saved fee values. */
+export function isFeeDraftDirty(
+  savedFee: number | undefined,
+  savedFeesPaid: number | undefined,
+  agreedDraft: string,
+  paidDraft: string
+): boolean {
+  const origAgreed = savedFee?.toString() ?? "";
+  const origPaid = savedFeesPaid?.toString() ?? "";
+  return agreedDraft !== origAgreed || paidDraft !== origPaid;
+}
+
+/** Format user-facing fee-save errors, normalizing all permission-denied variants. */
+export function getFeeSaveErrorMessage(error: unknown): string {
+  if (isFirestorePermissionDeniedError(error)) {
+    return "Your account cannot update this case. Check the deployed Firestore rules and try again.";
+  }
+  const code =
+    error && typeof error === "object" && "code" in error && typeof error.code === "string"
+      ? error.code
+      : null;
+  if (error instanceof Error) return error.message;
+  return code
+    ? `The save failed (${code}). Check your connection and try again.`
+    : "Check your connection and try again.";
 }
