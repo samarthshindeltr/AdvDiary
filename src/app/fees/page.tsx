@@ -7,8 +7,10 @@ import {
   formatINR,
   getCaseFeeSummary,
   getFeeSaveErrorMessage,
+  hasActiveDirtyWorkspaceDrafts,
   isFeeDraftDirty,
   parseFeeInput,
+  shouldWarnOnFeeRowOpen,
 } from '@/lib/fees';
 import { validateDecimalAmount } from '@/lib/validation';
 import { hasRestoredFeeServerMismatch } from '@/lib/navigation-guard';
@@ -48,11 +50,14 @@ function FeeCaseCard({
   const [feeError, setFeeError] = useState('');
   const savingRef = useRef(false);
   const summary = getCaseFeeSummary(caseData);
-  const isDirty = isFeeDraftDirty(caseData.fee, caseData.feesPaid, agreed, paid);
+  const activeDraft = getFeeDraft(caseData.id);
+  const effectiveAgreed = editing || activeDraft ? agreed : (caseData.fee?.toString() ?? '');
+  const effectivePaid = editing || activeDraft ? paid : (caseData.feesPaid?.toString() ?? '');
+  const isDirty = isFeeDraftDirty(caseData.fee, caseData.feesPaid, effectiveAgreed, effectivePaid);
   const serverChangedSinceDraft = Boolean(
     isDirty &&
-    restoredDraft &&
-    hasRestoredFeeServerMismatch(restoredDraft, caseData.fee, caseData.feesPaid)
+    activeDraft &&
+    hasRestoredFeeServerMismatch(activeDraft, caseData.fee, caseData.feesPaid)
   );
   const inputClass = 'min-h-11 w-full rounded-xl border border-border bg-background px-3 text-base text-foreground outline-none focus:border-navy-700';
 
@@ -135,7 +140,16 @@ function FeeCaseCard({
         </button>
         <button
           type="button"
-          onClick={() => setEditing(value => !value)}
+          onClick={() => {
+            if (editing) {
+              setEditing(false);
+              return;
+            }
+            const saved = getFeeDraft(caseData.id);
+            setAgreed(saved ? saved.agreedDraft : (caseData.fee?.toString() ?? ''));
+            setPaid(saved ? saved.paidDraft : (caseData.feesPaid?.toString() ?? ''));
+            setEditing(true);
+          }}
           aria-expanded={editing}
           className="ml-2 inline-flex min-h-11 shrink-0 items-center gap-1 rounded-xl border border-border px-3 text-xs font-semibold text-foreground transition-colors hover:bg-muted"
         >
@@ -256,7 +270,13 @@ export default function FeesPage() {
   const isDesktopDirty = Boolean(
     editingCase && isFeeDraftDirty(editingCase.fee, editingCase.feesPaid, agreedDraft, paidDraft)
   );
-  const hasUnsavedEdits = isDesktopDirty || Object.keys(mobileDirtyIds).length > 0 || workspaceDrafts.length > 0;
+  const hasUnsavedEdits = useMemo(
+    () =>
+      isDesktopDirty ||
+      Object.values(mobileDirtyIds).some(Boolean) ||
+      hasActiveDirtyWorkspaceDrafts(workspaceDrafts, cases),
+    [isDesktopDirty, mobileDirtyIds, workspaceDrafts, cases]
+  );
   const hasUnsavedEditsRef = useRef(hasUnsavedEdits);
 
   const discardAllDrafts = useCallback(() => {
@@ -353,13 +373,29 @@ export default function FeesPage() {
     }
   };
 
-  const startRowEdit = (c: Case) => {
+  const startRowEdit = useCallback((c: Case) => {
     const saved = getFeeDraft(c.id);
     setEditingId(c.id);
     setAgreedDraft(saved ? saved.agreedDraft : (c.fee?.toString() ?? ''));
     setPaidDraft(saved ? saved.paidDraft : (c.feesPaid?.toString() ?? ''));
     setRowFeeError('');
-  };
+  }, [getFeeDraft]);
+
+  const guardRowOpen = useCallback((c: Case) => {
+    const shouldWarn = shouldWarnOnFeeRowOpen({
+      isDesktopDirty,
+      mobileDirtyIds,
+      workspaceDrafts,
+      cases,
+      targetCaseId: c.id,
+    });
+    if (!shouldWarn) {
+      startRowEdit(c);
+      return;
+    }
+    pendingActionRef.current = () => startRowEdit(c);
+    setDiscardDialogOpen(true);
+  }, [isDesktopDirty, mobileDirtyIds, workspaceDrafts, cases, startRowEdit]);
 
   const saveRowEdit = async (c: Case) => {
     if (workspaceRole === 'junior') return;
@@ -596,7 +632,7 @@ export default function FeesPage() {
                                 if (isEditing) {
                                   guardTransition(() => { setEditingId(null); setAgreedDraft(''); setPaidDraft(''); setRowFeeError(''); });
                                 } else {
-                                  guardTransition(() => startRowEdit(c));
+                                  guardRowOpen(c);
                                 }
                               }}
                               className="inline-flex items-center gap-1 rounded-lg border border-border px-2.5 py-1.5 text-xs font-semibold text-foreground transition-colors hover:bg-muted"

@@ -12,10 +12,13 @@ import {
 } from "../validation";
 import {
   formatINR,
+  getActiveDirtyWorkspaceDrafts,
   getCaseFeeSummary,
   getFeeSaveErrorMessage,
+  hasActiveDirtyWorkspaceDrafts,
   isFeeDraftDirty,
   parseFeeInput,
+  shouldWarnOnFeeRowOpen,
 } from "../fees";
 import {
   clearScopedFeeDraft,
@@ -2185,7 +2188,7 @@ test("phase1 remediation: navigation guard link filtering, workspace-scoped draf
 
   // 3. Mobile FeeCaseCard dirty status is independent of `editing` (Close does not clear dirty state)
   const feesSrc = fs.readFileSync(path.resolve(process.cwd(), "src/app/fees/page.tsx"), "utf8");
-  assert.match(feesSrc, /const isDirty = isFeeDraftDirty\(caseData\.fee, caseData\.feesPaid, agreed, paid\);/);
+  assert.match(feesSrc, /const isDirty = isFeeDraftDirty\(caseData\.fee, caseData\.feesPaid, effectiveAgreed, effectivePaid\);/);
   assert.match(feesSrc, /Unsaved draft/);
 
   // 4. BottomNav & RootLayout wire UnsavedNavigationProvider for links and router.push
@@ -3905,4 +3908,111 @@ test("follow-up remediation: concurrent recovery, stale user switch, retry-after
     ),
     true
   );
+});
+
+test("demo ui polish: Fees Add/Edit dirty-draft detection ignores stale/matching drafts and preserves real unsaved edits", () => {
+  const activeCase1 = { id: "c1", fee: 10000, feesPaid: 1000, deletedAt: null };
+  const activeCase2 = { id: "c2", fee: undefined, feesPaid: undefined, deletedAt: null };
+  const deletedCase = { id: "c-del", fee: 5000, feesPaid: 0, deletedAt: "2026-12-20T00:00:00.000Z" };
+  const casesList = [activeCase1, activeCase2, deletedCase];
+
+  // 1. Clicking Add with no unsaved edits does not warn
+  assert.equal(
+    shouldWarnOnFeeRowOpen({
+      isDesktopDirty: false,
+      mobileDirtyIds: {},
+      workspaceDrafts: [],
+      cases: casesList,
+      targetCaseId: "c2",
+    }),
+    false
+  );
+  assert.equal(hasActiveDirtyWorkspaceDrafts([], casesList), false);
+
+  // 2. Stale workspace drafts (nonexistent or soft-deleted case IDs) do not warn
+  const staleDrafts = [
+    { caseId: "c-nonexistent", agreedDraft: "9000", paidDraft: "0" },
+    { caseId: "c-del", agreedDraft: "7000", paidDraft: "500" },
+  ];
+  assert.equal(hasActiveDirtyWorkspaceDrafts(staleDrafts, casesList), false);
+  assert.equal(
+    shouldWarnOnFeeRowOpen({
+      isDesktopDirty: false,
+      mobileDirtyIds: {},
+      workspaceDrafts: staleDrafts,
+      cases: casesList,
+      targetCaseId: "c2",
+    }),
+    false
+  );
+
+  // 3. Drafts whose values already match saved case values do not warn
+  const matchingDrafts = [
+    { caseId: "c1", agreedDraft: "10000", paidDraft: "1000" },
+    { caseId: "c2", agreedDraft: "", paidDraft: "" },
+  ];
+  assert.equal(hasActiveDirtyWorkspaceDrafts(matchingDrafts, casesList), false);
+  assert.equal(
+    shouldWarnOnFeeRowOpen({
+      isDesktopDirty: false,
+      mobileDirtyIds: {},
+      workspaceDrafts: matchingDrafts,
+      cases: casesList,
+      targetCaseId: "c2",
+    }),
+    false
+  );
+
+  // 4. Genuine unsaved edits on another desktop row, mobile card, or other active workspace draft DO warn
+  assert.equal(
+    shouldWarnOnFeeRowOpen({
+      isDesktopDirty: true,
+      mobileDirtyIds: {},
+      workspaceDrafts: [],
+      cases: casesList,
+      targetCaseId: "c2",
+    }),
+    true
+  );
+  assert.equal(
+    shouldWarnOnFeeRowOpen({
+      isDesktopDirty: false,
+      mobileDirtyIds: { c1: true },
+      workspaceDrafts: [],
+      cases: casesList,
+      targetCaseId: "c2",
+    }),
+    true
+  );
+  const dirtyOtherDraft = [{ caseId: "c1", agreedDraft: "12000", paidDraft: "1000" }];
+  assert.equal(hasActiveDirtyWorkspaceDrafts(dirtyOtherDraft, casesList), true);
+  assert.deepEqual(getActiveDirtyWorkspaceDrafts(dirtyOtherDraft, casesList), dirtyOtherDraft);
+  assert.equal(
+    shouldWarnOnFeeRowOpen({
+      isDesktopDirty: false,
+      mobileDirtyIds: {},
+      workspaceDrafts: dirtyOtherDraft,
+      cases: casesList,
+      targetCaseId: "c2",
+    }),
+    true
+  );
+
+  // Reopening the same case that owns the retained draft does not warn to discard its own draft
+  assert.equal(
+    shouldWarnOnFeeRowOpen({
+      isDesktopDirty: false,
+      mobileDirtyIds: {},
+      workspaceDrafts: dirtyOtherDraft,
+      cases: casesList,
+      targetCaseId: "c1",
+    }),
+    false
+  );
+
+  // 5. Verify FeesPage wires hasActiveDirtyWorkspaceDrafts, guardRowOpen, and preserves drafts on error
+  const feesSrc = fs.readFileSync(path.resolve(process.cwd(), "src/app/fees/page.tsx"), "utf8");
+  assert.match(feesSrc, /hasActiveDirtyWorkspaceDrafts\(workspaceDrafts,\s*cases\)/);
+  assert.match(feesSrc, /guardRowOpen\(c\)/);
+  assert.match(feesSrc, /const effectiveAgreed = editing \|\| activeDraft \? agreed : \(caseData\.fee\?\.toString\(\) \?\? ''\);/);
 });
