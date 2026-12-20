@@ -139,6 +139,27 @@ import {
   istDateTimeToEpochMs,
   reconcileReminders,
 } from "../reminders";
+import {
+  addDaysToDateKey,
+  buildSmartNotificationId,
+  buildSmartNotificationScopeKey,
+  createSmartNotificationsAtomically,
+  DEFAULT_SMART_NOTIFICATION_PREFERENCES,
+  dismissSmartNotification,
+  evaluateDueSmartNotifications,
+  formatSmartNotificationContent,
+  getLocalDateTimeParts,
+  isSmartScheduleDataReady,
+  loadSmartNotificationPreferences,
+  loadSmartNotifications,
+  markAllSmartNotificationsRead,
+  markSmartNotificationRead,
+  MAX_STORED_NOTIFICATIONS,
+  msUntilLocalTime,
+  resolveLocalTimeZone,
+  saveSmartNotificationPreferences,
+} from "../smart-notifications";
+import { buildDocketSummary, countScheduledCasesForDateKey } from "../docket";
 import type { Case, Hearing } from "../types";
 
 function makeCase(overrides: Partial<Case> = {}): Case {
@@ -4015,4 +4036,428 @@ test("demo ui polish: Fees Add/Edit dirty-draft detection ignores stale/matching
   assert.match(feesSrc, /hasActiveDirtyWorkspaceDrafts\(workspaceDrafts,\s*cases\)/);
   assert.match(feesSrc, /guardRowOpen\(c\)/);
   assert.match(feesSrc, /const effectiveAgreed = editing \|\| activeDraft \? agreed : \(caseData\.fee\?\.toString\(\) \?\? ''\);/);
+});
+
+test("smart court notifications: scheduling windows, exact docket count parity, privacy, dedup, retention, and wiring", async () => {
+  // Mock localStorage in Node test environment for fallback persistence tests
+  const memStorage = new Map<string, string>();
+  const prevStorage = (globalThis as { localStorage?: Storage }).localStorage;
+  (globalThis as { localStorage: Storage }).localStorage = {
+    get length() {
+      return memStorage.size;
+    },
+    clear() {
+      memStorage.clear();
+    },
+    getItem(k: string) {
+      return memStorage.get(k) ?? null;
+    },
+    key(i: number) {
+      return [...memStorage.keys()][i] ?? null;
+    },
+    removeItem(k: string) {
+      memStorage.delete(k);
+    },
+    setItem(k: string, v: string) {
+      memStorage.set(k, v);
+    },
+  };
+
+  try {
+    const wsId = "senior_ws_1";
+    const seniorUid = "senior_ws_1";
+    const juniorUid = "junior_uid_1";
+    const tz = "Asia/Kolkata";
+    const todayKey = "2026-12-21";
+    const tomorrowKey = "2026-12-22";
+
+    // 1. Timezone & date key helpers (never drift on UTC boundaries)
+    const fallbackTz = resolveLocalTimeZone("Invalid/Zone");
+    assert.ok(typeof fallbackTz === "string" && fallbackTz.length > 0);
+    assert.equal(resolveLocalTimeZone("Asia/Kolkata"), "Asia/Kolkata");
+    assert.equal(addDaysToDateKey("2026-12-31", 1), "2027-01-01");
+    // 2026-12-21 00:30 IST = 2026-12-20 19:00 UTC
+    const earlyMorningIst = new Date("2026-12-20T19:00:00.000Z");
+    const earlyParts = getLocalDateTimeParts(earlyMorningIst, tz);
+    assert.equal(earlyParts.localDate, "2026-12-21");
+    assert.equal(earlyParts.hour, 0);
+    assert.equal(earlyParts.minute, 30);
+
+    // 2. Formatting & Privacy (0, 1, plural; zero PII)
+    assert.deepEqual(formatSmartNotificationContent("today_cases", 0), {
+      title: "Good morning!",
+      heading: "No cases today",
+      message: "Your court schedule is ready.",
+      destination: "/today",
+      browserBody: "No cases today. Your court schedule is ready.",
+    });
+    assert.deepEqual(formatSmartNotificationContent("today_cases", 1), {
+      title: "Good morning!",
+      heading: "1 case today",
+      message: "Your court schedule is ready.",
+      destination: "/today",
+      browserBody: "1 case today. Your court schedule is ready.",
+    });
+    assert.deepEqual(formatSmartNotificationContent("tomorrow_cases", 3), {
+      title: "Tomorrow's cases",
+      heading: "3 cases tomorrow",
+      message: "Review your upcoming hearings.",
+      destination: "/tomorrow",
+      browserBody: "3 cases tomorrow. Review your upcoming hearings.",
+    });
+
+    // 3. Exact parity with /today & /tomorrow docket rules
+    const baseCaseFields = {
+      court: "High Court",
+      ownerId: wsId,
+      members: { [wsId]: "senior" as const },
+      memberIds: [wsId],
+      deletedAt: null,
+      createdAt: "2026-12-01T00:00:00.000Z",
+      updatedAt: "2026-12-01T00:00:00.000Z",
+    };
+    const baseHearingFields = {
+      createdAt: "2026-12-01T00:00:00.000Z",
+      updatedAt: "2026-12-01T00:00:00.000Z",
+    };
+    const cases: Case[] = [
+      // Active legacy case for today (counted once)
+      {
+        ...baseCaseFields,
+        id: "c_legacy_today",
+        clientName: "PII Secret Client A",
+        caseNumber: "WP/101/2026",
+        status: "Active",
+        nextHearingDate: todayKey,
+      },
+      // Active case with 2 incomplete canonical hearings today (counted ONCE, not twice)
+      {
+        ...baseCaseFields,
+        id: "c_multi_today",
+        clientName: "PII Secret Client B",
+        caseNumber: "CRL/202/2026",
+        status: "Active",
+        nextHearingDate: tomorrowKey,
+      },
+      // Closed case with today's date (excluded)
+      {
+        ...baseCaseFields,
+        id: "c_closed",
+        clientName: "Closed Client",
+        caseNumber: "CS/303/2026",
+        status: "Closed",
+        nextHearingDate: todayKey,
+      },
+      // Soft-deleted case with tomorrow's date (excluded)
+      {
+        ...baseCaseFields,
+        id: "c_deleted",
+        clientName: "Deleted Client",
+        caseNumber: "CS/404/2026",
+        status: "Active",
+        nextHearingDate: tomorrowKey,
+        deletedAt: "2026-12-10T00:00:00.000Z",
+        updatedAt: "2026-12-10T00:00:00.000Z",
+      },
+      // Active case with completed hearing today (excluded from today) and incomplete tomorrow
+      {
+        ...baseCaseFields,
+        id: "c_tomorrow_only",
+        clientName: "Tomorrow Client",
+        caseNumber: "FA/505/2026",
+        status: "Active",
+        nextHearingDate: tomorrowKey,
+      },
+    ];
+    const hearings: Hearing[] = [
+      { ...baseHearingFields, id: "h1", caseId: "c_multi_today", date: todayKey, completed: false },
+      { ...baseHearingFields, id: "h2", caseId: "c_multi_today", date: todayKey, completed: false },
+      { ...baseHearingFields, id: "h3", caseId: "c_tomorrow_only", date: todayKey, completed: true },
+      { ...baseHearingFields, id: "h4", caseId: "c_tomorrow_only", date: tomorrowKey, completed: false },
+    ];
+
+    // Verify countScheduledCasesForDateKey matches buildDocketSummary
+    const refDate = new Date("2026-12-21T03:30:00.000Z"); // 09:00 IST on 2026-12-21
+    assert.equal(countScheduledCasesForDateKey(cases, hearings, todayKey), 2);
+    assert.equal(countScheduledCasesForDateKey(cases, hearings, tomorrowKey), 2);
+    // buildDocketSummary uses local system clock, so verify parity with countScheduledCasesForDateKey using local today/tomorrow
+    const localTodayParts = getLocalDateTimeParts(new Date());
+    const localToday = localTodayParts.localDate;
+    const localTomorrow = addDaysToDateKey(localToday, 1);
+    const parityCases: Case[] = [
+      { ...cases[0], nextHearingDate: localToday },
+      { ...cases[1], nextHearingDate: localTomorrow },
+      { ...cases[2], nextHearingDate: localToday },
+    ];
+    const parityHearings: Hearing[] = [
+      { ...baseHearingFields, id: "ph1", caseId: "c_multi_today", date: localToday, completed: false },
+      { ...baseHearingFields, id: "ph2", caseId: "c_multi_today", date: localToday, completed: false },
+    ];
+    const paritySummary = buildDocketSummary(parityCases, parityHearings);
+    assert.equal(
+      countScheduledCasesForDateKey(parityCases, parityHearings, localToday),
+      paritySummary.today.length
+    );
+    assert.equal(
+      countScheduledCasesForDateKey(parityCases, parityHearings, localTomorrow),
+      paritySummary.tomorrow.length
+    );
+
+    // 4. Readiness guard prevents false zeros while loading / failed / unconfirmed
+    assert.equal(
+      isSmartScheduleDataReady({
+        loaded: false,
+        userId: seniorUid,
+        workspaceId: wsId,
+        isOnline: true,
+        syncStatus: "online",
+        casesServerConfirmed: true,
+        hearingsServerConfirmed: true,
+        casesCount: 0,
+        hearingsCount: 0,
+      }),
+      false
+    );
+    assert.equal(
+      isSmartScheduleDataReady({
+        loaded: true,
+        userId: seniorUid,
+        workspaceId: wsId,
+        isOnline: true,
+        syncStatus: "online",
+        casesServerConfirmed: false,
+        hearingsServerConfirmed: false,
+        casesCount: 0,
+        hearingsCount: 0,
+      }),
+      false
+    );
+    assert.equal(
+      isSmartScheduleDataReady({
+        loaded: true,
+        userId: seniorUid,
+        workspaceId: wsId,
+        isOnline: false,
+        syncStatus: "offline",
+        casesServerConfirmed: false,
+        hearingsServerConfirmed: false,
+        casesCount: 0,
+        hearingsCount: 0,
+      }),
+      false
+    );
+    assert.equal(
+      isSmartScheduleDataReady({
+        loaded: true,
+        userId: seniorUid,
+        workspaceId: wsId,
+        isOnline: false,
+        syncStatus: "offline",
+        casesServerConfirmed: false,
+        hearingsServerConfirmed: false,
+        casesCount: 2,
+        hearingsCount: 1,
+      }),
+      true
+    );
+
+    // 5. Window checks: 04:59 (no), 09:00 (today_cases), 12:00 (no), 18:59 (no), 19:00 (tomorrow_cases), 21:30 (catch-up)
+    const beforeMorning = new Date("2026-12-20T23:29:00.000Z"); // 04:59 IST
+    assert.equal(
+      evaluateDueSmartNotifications({
+        workspaceId: wsId,
+        userId: seniorUid,
+        cases,
+        hearings,
+        preferences: DEFAULT_SMART_NOTIFICATION_PREFERENCES,
+        existingNotifications: [],
+        now: beforeMorning,
+        timeZone: tz,
+        scheduleReady: true,
+      }).length,
+      0
+    );
+
+    const morningDue = evaluateDueSmartNotifications({
+      workspaceId: wsId,
+      userId: seniorUid,
+      cases,
+      hearings,
+      preferences: DEFAULT_SMART_NOTIFICATION_PREFERENCES,
+      existingNotifications: [],
+      now: refDate, // 09:00 IST
+      timeZone: tz,
+      scheduleReady: true,
+    });
+    assert.equal(morningDue.length, 1);
+    assert.equal(morningDue[0].type, "today_cases");
+    assert.equal(morningDue[0].title, "Good morning!");
+    assert.equal(morningDue[0].heading, "2 cases today");
+    assert.equal(morningDue[0].destination, "/today");
+    assert.equal(
+      morningDue[0].id,
+      buildSmartNotificationId(wsId, seniorUid, "today_cases", todayKey)
+    );
+    // Ensure no client PII leaked into notification fields
+    assert.equal(JSON.stringify(morningDue[0]).includes("PII Secret"), false);
+
+    // 12:00 IST -> outside morning window, before 7 PM
+    const noonIst = new Date("2026-12-21T06:30:00.000Z");
+    assert.equal(
+      evaluateDueSmartNotifications({
+        workspaceId: wsId,
+        userId: seniorUid,
+        cases,
+        hearings,
+        preferences: DEFAULT_SMART_NOTIFICATION_PREFERENCES,
+        existingNotifications: [],
+        now: noonIst,
+        timeZone: tz,
+        scheduleReady: true,
+      }).length,
+      0
+    );
+
+    // 18:59 IST -> not yet 7:00 PM
+    const beforeSevenPm = new Date("2026-12-21T13:29:00.000Z");
+    assert.equal(
+      evaluateDueSmartNotifications({
+        workspaceId: wsId,
+        userId: seniorUid,
+        cases,
+        hearings,
+        preferences: DEFAULT_SMART_NOTIFICATION_PREFERENCES,
+        existingNotifications: [],
+        now: beforeSevenPm,
+        timeZone: tz,
+        scheduleReady: true,
+      }).length,
+      0
+    );
+
+    // 19:00 IST -> tomorrow_cases fires
+    const atSevenPm = new Date("2026-12-21T13:30:00.000Z");
+    const eveningDue = evaluateDueSmartNotifications({
+      workspaceId: wsId,
+      userId: seniorUid,
+      cases,
+      hearings,
+      preferences: DEFAULT_SMART_NOTIFICATION_PREFERENCES,
+      existingNotifications: morningDue,
+      now: atSevenPm,
+      timeZone: tz,
+      scheduleReady: true,
+    });
+    assert.equal(eveningDue.length, 1);
+    assert.equal(eveningDue[0].type, "tomorrow_cases");
+    assert.equal(eveningDue[0].title, "Tomorrow's cases");
+    assert.equal(eveningDue[0].heading, "2 cases tomorrow");
+    assert.equal(eveningDue[0].destination, "/tomorrow");
+
+    // 21:30 IST catch-up when not yet generated
+    const nineThirtyPm = new Date("2026-12-21T16:00:00.000Z");
+    assert.equal(
+      evaluateDueSmartNotifications({
+        workspaceId: wsId,
+        userId: seniorUid,
+        cases,
+        hearings,
+        preferences: DEFAULT_SMART_NOTIFICATION_PREFERENCES,
+        existingNotifications: morningDue,
+        now: nineThirtyPm,
+        timeZone: tz,
+        scheduleReady: true,
+      }).length,
+      1
+    );
+
+    // msUntilLocalTime computes exact delay to 19:00 IST from 18:59 IST (~60s)
+    const delayMs = msUntilLocalTime(beforeSevenPm, 19, 0, tz);
+    assert.ok(delayMs >= 59_000 && delayMs <= 61_000);
+
+    // 6. Atomic persistence dedup, read/dismiss/markAllRead, retention cap, and scope isolation
+    const seniorScope = buildSmartNotificationScopeKey(wsId, seniorUid);
+    const juniorScope = buildSmartNotificationScopeKey(wsId, juniorUid);
+
+    const firstWrite = await createSmartNotificationsAtomically(seniorScope, [
+      ...morningDue,
+      ...eveningDue,
+    ]);
+    assert.equal(firstWrite.created.length, 2);
+
+    // Duplicate creation attempt (e.g., reload or second tab) produces zero duplicates
+    const dupWrite = await createSmartNotificationsAtomically(seniorScope, [
+      ...morningDue,
+      ...eveningDue,
+    ]);
+    assert.equal(dupWrite.created.length, 0);
+    assert.equal((await loadSmartNotifications(seniorScope)).length, 2);
+
+    // Junior scope is completely isolated from Senior scope
+    assert.equal((await loadSmartNotifications(juniorScope)).length, 0);
+
+    // Read, dismiss, and markAllRead
+    const afterRead = await markSmartNotificationRead(seniorScope, morningDue[0].id);
+    assert.ok(afterRead.find((n) => n.id === morningDue[0].id)?.readAtIso);
+    const afterDismiss = await dismissSmartNotification(seniorScope, morningDue[0].id);
+    assert.ok(afterDismiss.find((n) => n.id === morningDue[0].id)?.dismissedAtIso);
+    const afterAllRead = await markAllSmartNotificationsRead(seniorScope);
+    assert.equal(afterAllRead.filter((n) => !n.readAtIso).length, 0);
+
+    // Retention cap: inserting > 50 items retains at most MAX_STORED_NOTIFICATIONS (50)
+    const bulkScope = buildSmartNotificationScopeKey(wsId, "retention_user");
+    const bulkItems = Array.from({ length: 60 }, (_, idx) => ({
+      ...morningDue[0],
+      id: `${bulkScope}:today_cases:2026-01-${String(idx + 1).padStart(2, "0")}`,
+      scopeKey: bulkScope,
+      userId: "retention_user",
+      createdAtIso: new Date(Date.UTC(2026, 0, idx + 1)).toISOString(),
+    }));
+    const bulkResult = await createSmartNotificationsAtomically(bulkScope, bulkItems);
+    assert.equal(bulkResult.all.length, MAX_STORED_NOTIFICATIONS);
+
+    // 7. Preference toggles suppress disabled types & persist per scope
+    await saveSmartNotificationPreferences(seniorScope, {
+      todayCasesEnabled: false,
+      tomorrowCasesEnabled: true,
+    });
+    const loadedPrefs = await loadSmartNotificationPreferences(seniorScope);
+    assert.equal(loadedPrefs.todayCasesEnabled, false);
+    assert.equal(loadedPrefs.tomorrowCasesEnabled, true);
+    assert.equal(
+      evaluateDueSmartNotifications({
+        workspaceId: wsId,
+        userId: seniorUid,
+        cases,
+        hearings,
+        preferences: loadedPrefs,
+        existingNotifications: [],
+        now: refDate,
+        timeZone: tz,
+        scheduleReady: true,
+      }).length,
+      0
+    );
+
+    // 8. Structural wiring checks
+    const layoutSrc = fs.readFileSync(path.resolve(process.cwd(), "src/app/layout.tsx"), "utf8");
+    assert.match(layoutSrc, /SmartNotificationProvider/);
+    const navSrc = fs.readFileSync(path.resolve(process.cwd(), "src/components/bottom-nav.tsx"), "utf8");
+    assert.match(navSrc, /NotificationBell/);
+    const settingsSrc = fs.readFileSync(
+      path.resolve(process.cwd(), "src/components/notification-settings-card.tsx"),
+      "utf8"
+    );
+    assert.match(settingsSrc, /Enable browser notifications/);
+    assert.match(settingsSrc, /Today&apos;s cases summary/);
+    assert.match(settingsSrc, /Tomorrow&apos;s cases at 7:00 PM/);
+    const swSrc = fs.readFileSync(path.resolve(process.cwd(), "src/sw.ts"), "utf8");
+    assert.match(swSrc, /notificationclick/);
+  } finally {
+    if (prevStorage === undefined) {
+      delete (globalThis as { localStorage?: Storage }).localStorage;
+    } else {
+      (globalThis as { localStorage: Storage }).localStorage = prevStorage;
+    }
+  }
 });

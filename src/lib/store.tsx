@@ -280,6 +280,8 @@ interface StoreCtx {
   cases: Case[];
   hearings: Hearing[];
   loaded: boolean;
+  casesServerConfirmed: boolean;
+  hearingsServerConfirmed: boolean;
   workspaceId: string;
   workspaceRole: WorkspaceRole;
   workspaceName: string;
@@ -3482,6 +3484,8 @@ export function DataProvider({ children }: { children: ReactNode }) {
       cases: activeCases,
       hearings: activeHearings,
       loaded,
+      casesServerConfirmed,
+      hearingsServerConfirmed,
       workspaceId,
       workspaceRole,
       workspaceName,

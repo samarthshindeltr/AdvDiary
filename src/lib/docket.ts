@@ -17,14 +17,13 @@ export interface DocketSummary {
 }
 
 /**
- * Dynamically group active cases into Today, Tomorrow, Upcoming (beyond tomorrow),
- * Next 7 Days, and Overdue while deduplicating by (caseId, date) so no date is mixed or counted twice.
+ * Collect the deduplicated set of scheduled YYYY-MM-DD dates for an active,
+ * non-deleted case from both incomplete canonical hearings and legacy nextHearingDate.
  */
-export function buildDocketSummary(cases: Case[], hearings: Hearing[]): DocketSummary {
-  const todayStart = startOfDay(new Date());
-  const tomorrowStart = addDays(todayStart, 1);
-  const sevenDaysEnd = addDays(todayStart, 7);
-
+function collectActiveCaseScheduledDates(
+  cases: Case[],
+  hearings: Hearing[]
+): Map<Case, Set<string>> {
   const datesByCase = new Map<string, Set<string>>();
   for (const hearing of hearings) {
     if (hearing.completed || !hearing.date) continue;
@@ -33,6 +32,51 @@ export function buildDocketSummary(cases: Case[], hearings: Hearing[]): DocketSu
     datesByCase.set(hearing.caseId, dates);
   }
 
+  const result = new Map<Case, Set<string>>();
+  for (const c of cases) {
+    if (c.deletedAt || c.status === "Closed") continue;
+    const dates = new Set<string>(datesByCase.get(c.id));
+    if (c.nextHearingDate) dates.add(c.nextHearingDate);
+    result.set(c, dates);
+  }
+  return result;
+}
+
+/**
+ * Count unique active, non-deleted cases scheduled for a specific YYYY-MM-DD date key.
+ * Uses the exact same case eligibility and deduplication rules as /today and /tomorrow.
+ */
+export function countScheduledCasesForDateKey(
+  cases: Case[],
+  hearings: Hearing[],
+  dateKey: string
+): number {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(dateKey)) return 0;
+  const scheduledByCase = collectActiveCaseScheduledDates(cases, hearings);
+  let count = 0;
+  for (const dates of scheduledByCase.values()) {
+    if (dates.has(dateKey)) {
+      count += 1;
+    }
+  }
+  return count;
+}
+
+/**
+ * Dynamically group active cases into Today, Tomorrow, Upcoming (beyond tomorrow),
+ * Next 7 Days, and Overdue while deduplicating by (caseId, date) so no date is mixed or counted twice.
+ */
+export function buildDocketSummary(
+  cases: Case[],
+  hearings: Hearing[],
+  referenceDate: Date = new Date()
+): DocketSummary {
+  const todayStart = startOfDay(referenceDate);
+  const tomorrowStart = addDays(todayStart, 1);
+  const sevenDaysEnd = addDays(todayStart, 7);
+
+  const scheduledByCase = collectActiveCaseScheduledDates(cases, hearings);
+
   const today: DocketItem[] = [];
   const tomorrow: DocketItem[] = [];
   const upcoming: DocketItem[] = [];
@@ -40,11 +84,7 @@ export function buildDocketSummary(cases: Case[], hearings: Hearing[]): DocketSu
   const laterIn7Days: DocketItem[] = [];
   const overdue: DocketItem[] = [];
 
-  for (const c of cases) {
-    if (c.deletedAt || c.status === "Closed") continue;
-    const dates = new Set<string>(datesByCase.get(c.id));
-    if (c.nextHearingDate) dates.add(c.nextHearingDate);
-
+  for (const [c, dates] of scheduledByCase.entries()) {
     for (const date of dates) {
       let parsed: Date;
       try {

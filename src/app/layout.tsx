@@ -7,7 +7,7 @@ import { BottomNav } from "@/components/bottom-nav";
 import { Toaster } from "@/components/ui/toast";
 import { AuthGate } from "@/components/auth-gate";
 import { ThemeWatcher } from "@/components/theme-watcher";
-import { ReminderProvider } from "@/components/reminder-context";
+import { SmartNotificationProvider } from "@/components/smart-notification-context";
 import { SyncStatusBanner } from "@/components/sync-status-banner";
 import { UnsavedNavigationProvider } from "@/components/unsaved-navigation";
 
@@ -55,7 +55,7 @@ export default function RootLayout({ children }: Readonly<{ children: React.Reac
           <AuthGate>
             <Toaster>
               <DataProvider>
-                <ReminderProvider>
+                <SmartNotificationProvider>
                   <UnsavedNavigationProvider>
                     <div className="min-h-dvh overflow-x-clip bg-background text-foreground lg:flex">
                       <BottomNav />
@@ -67,7 +67,7 @@ export default function RootLayout({ children }: Readonly<{ children: React.Reac
                       </main>
                     </div>
                   </UnsavedNavigationProvider>
-                </ReminderProvider>
+                </SmartNotificationProvider>
               </DataProvider>
             </Toaster>
           </AuthGate>

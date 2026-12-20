@@ -4,6 +4,7 @@ import { usePathname, useRouter } from 'next/navigation';
 import Link from 'next/link';
 import { useStore } from '@/lib/store';
 import { useUnsavedNavigation } from '@/components/unsaved-navigation';
+import { NotificationBell } from '@/components/notification-bell';
 import { Scale, Home, Clock, Folder, Calendar, IndianRupee, Plus, FilePlus2 } from 'lucide-react';
 
 const allItems = [
@@ -42,28 +43,34 @@ export function BottomNav() {
           <span className="text-base font-bold tracking-tight text-foreground">AdvDiary</span>
         </Link>
 
-        <Link
-          href="/new-case"
-          onClick={(e) => handleLinkClick(e, '/new-case')}
-          aria-label="New Case"
-          className="inline-flex min-h-9 items-center gap-1.5 rounded-xl bg-navy-900 dark:bg-navy-600 px-3.5 text-xs font-semibold text-white shadow-sm transition-all hover:bg-navy-800 dark:hover:bg-navy-700 active:scale-[0.98]"
-        >
-          <Plus className="size-3.5" strokeWidth={2.5} />
-          <span>New Case</span>
-        </Link>
+        <div className="flex items-center gap-2">
+          <NotificationBell placement="mobile" />
+          <Link
+            href="/new-case"
+            onClick={(e) => handleLinkClick(e, '/new-case')}
+            aria-label="New Case"
+            className="inline-flex min-h-9 items-center gap-1.5 rounded-xl bg-navy-900 dark:bg-navy-600 px-3.5 text-xs font-semibold text-white shadow-sm transition-all hover:bg-navy-800 dark:hover:bg-navy-700 active:scale-[0.98]"
+          >
+            <Plus className="size-3.5" strokeWidth={2.5} />
+            <span>New Case</span>
+          </Link>
+        </div>
       </header>
 
       {/* Desktop Sidebar — 5 Primary Links + Dedicated New Case Shortcut Tab */}
       <aside className="fixed inset-y-0 left-0 z-40 hidden w-64 flex-col border-r border-border bg-card/95 backdrop-blur-md px-5 py-6 lg:flex">
-        <Link href="/" onClick={(e) => handleLinkClick(e, '/')} className="group mb-9 flex items-center gap-3 rounded-xl px-2 py-1 transition-colors hover:bg-muted/60" aria-label="AdvDiary home">
-          <span className="flex size-11 items-center justify-center rounded-2xl bg-gradient-to-br from-navy-900 to-navy-700 text-white shadow-sm transition-transform duration-200 group-hover:scale-105">
-            <Scale className="size-5" strokeWidth={1.9} />
-          </span>
-          <span className="min-w-0">
-            <span className="block text-lg font-bold tracking-tight text-foreground">AdvDiary</span>
-            <span className="block text-[11px] font-medium text-muted-foreground">Legal Practice Suite</span>
-          </span>
-        </Link>
+        <div className="mb-9 flex items-center justify-between gap-2">
+          <Link href="/" onClick={(e) => handleLinkClick(e, '/')} className="group flex min-w-0 items-center gap-3 rounded-xl px-2 py-1 transition-colors hover:bg-muted/60" aria-label="AdvDiary home">
+            <span className="flex size-11 shrink-0 items-center justify-center rounded-2xl bg-gradient-to-br from-navy-900 to-navy-700 text-white shadow-sm transition-transform duration-200 group-hover:scale-105">
+              <Scale className="size-5" strokeWidth={1.9} />
+            </span>
+            <span className="min-w-0">
+              <span className="block text-lg font-bold tracking-tight text-foreground">AdvDiary</span>
+              <span className="block text-[11px] font-medium text-muted-foreground truncate">Legal Practice Suite</span>
+            </span>
+          </Link>
+          <NotificationBell placement="sidebar" />
+        </div>
 
         <div className="mb-3 px-3 text-[10px] font-bold uppercase tracking-[0.16em] text-muted-foreground">
           Navigation
