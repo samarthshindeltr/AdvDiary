@@ -3,6 +3,11 @@ import { useState, useMemo, useEffect, useRef, useSyncExternalStore } from 'reac
 import { useRouter } from 'next/navigation';
 import { useStore } from '@/lib/store';
 import { useAuth } from '@/lib/auth';
+import {
+  getWriteSuccessToastContent,
+  resolveCaseDetailState,
+  type CaseFallbackResultState,
+} from '@/lib/sync';
 import { AddHearingDialog } from '@/components/add-hearing-dialog';
 import { ConfirmDialog } from '@/components/confirm-dialog';
 import { EditCaseSheet } from '@/components/edit-case-sheet';
@@ -37,7 +42,7 @@ function toWhatsAppDigits(phone: string): string {
 export default function CaseDetailPage() {
   const id = useSyncExternalStore(subscribeToLocation, getCaseIdFromLocation, getServerCaseId);
   const router = useRouter();
-  const { getCase, getCaseHearings, getCaseActivity, ensureInitialHearing, updateHearing, updateCase, deleteCase, deleteHearing } = useStore();
+  const { getCase, getCaseById, getCaseHearings, getCaseActivity, ensureInitialHearing, updateHearing, updateCase, deleteCase, deleteHearing, workspaceId, workspaceRole } = useStore();
   const { user, displayName } = useAuth();
 
   const [tab, setTab] = useState<Tab>('hearings');
@@ -51,11 +56,67 @@ export default function CaseDetailPage() {
   const [actionLoading, setActionLoading] = useState<string | null>(null);
   const [confirmDeleteCaseOpen, setConfirmDeleteCaseOpen] = useState(false);
   const [confirmDeleteHearingId, setConfirmDeleteHearingId] = useState<string | null>(null);
+  const [fallbackState, setFallbackState] = useState<CaseFallbackResultState | null>(null);
+  const [retryNonce, setRetryNonce] = useState(0);
   const initialHearingAttempts = useRef(new Set<string>());
 
-  const caseData = getCase(id);
+  const activeScopeKey = user?.uid && workspaceId ? `${user.uid}:${workspaceId}` : '';
+  const storeCase = getCase(id);
+  const detailState = useMemo(
+    () =>
+      resolveCaseDetailState({
+        caseId: id,
+        activeScopeKey,
+        retryNonce,
+        storeCase,
+        fallbackState,
+        isSenior: workspaceRole === 'senior',
+      }),
+    [id, activeScopeKey, retryNonce, storeCase, fallbackState, workspaceRole]
+  );
+  const caseData = detailState.caseData;
   const caseHearings = useMemo(() => getCaseHearings(id), [id, getCaseHearings]);
   const caseActivity = useMemo(() => getCaseActivity(id), [id, getCaseActivity]);
+
+  useEffect(() => {
+    if (!detailState.shouldFetchFallback || !id || !activeScopeKey) return;
+
+    let cancelled = false;
+    const requestCaseId = id;
+    const requestScopeKey = activeScopeKey;
+    const requestNonce = retryNonce;
+
+    void getCaseById(requestCaseId)
+      .then((res) => {
+        if (cancelled) return;
+        if (res.scopeKey !== requestScopeKey) return;
+        setFallbackState({
+          status: 'ready',
+          caseId: requestCaseId,
+          scopeKey: requestScopeKey,
+          retryNonce: requestNonce,
+          caseData: res.caseData,
+        });
+      })
+      .catch((error: unknown) => {
+        if (cancelled) return;
+        const message =
+          error instanceof Error && error.message
+            ? error.message
+            : 'Unable to load case details.';
+        setFallbackState({
+          status: 'error',
+          caseId: requestCaseId,
+          scopeKey: requestScopeKey,
+          retryNonce: requestNonce,
+          errorMessage: message,
+        });
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [detailState.shouldFetchFallback, id, activeScopeKey, retryNonce, getCaseById]);
 
   useEffect(() => {
     const nextDate = caseData?.nextHearingDate;
@@ -75,7 +136,7 @@ export default function CaseDetailPage() {
     });
   }, [id, caseData?.nextHearingDate, caseHearings, ensureInitialHearing]);
 
-  if (!id) {
+  if (!id || detailState.phase === 'loading') {
     return (
       <div className="flex items-center justify-center min-h-screen text-muted-foreground">
         <div className="text-sm">Loading case…</div>
@@ -83,7 +144,35 @@ export default function CaseDetailPage() {
     );
   }
 
-  if (!caseData) {
+  if (detailState.phase === 'error') {
+    return (
+      <div className="flex items-center justify-center min-h-screen text-muted-foreground px-4">
+        <div className="text-center max-w-sm">
+          <div className="text-4xl mb-3">⚠️</div>
+          <div className="text-sm font-medium text-foreground">Unable to load case</div>
+          <p className="text-xs text-muted-foreground mt-1">{detailState.errorMessage || 'Please check your connection and try again.'}</p>
+          <div className="mt-4 flex items-center justify-center gap-3">
+            <button
+              type="button"
+              onClick={() => setRetryNonce(n => n + 1)}
+              className="px-4 py-2 rounded-xl bg-navy-900 text-white text-xs font-semibold hover:bg-navy-800 transition-colors"
+            >
+              Retry
+            </button>
+            <button
+              type="button"
+              onClick={() => router.back()}
+              className="text-navy-700 dark:text-sky-400 text-xs font-medium underline"
+            >
+              Go back
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  if (detailState.phase === 'not_found' || !caseData) {
     return (
       <div className="flex items-center justify-center min-h-screen text-muted-foreground">
         <div className="text-center">
@@ -133,6 +222,7 @@ export default function CaseDetailPage() {
     setActionLoading('status');
     try {
       await updateCase(id, { status: next });
+      if (!storeCase) setRetryNonce(n => n + 1);
       toast.add({ type: 'success', title: `Case ${next === 'Closed' ? 'Closed' : 'Reopened'}` });
     } catch {
       toast.add({ type: 'error', title: 'Failed to update status' });
@@ -144,12 +234,16 @@ export default function CaseDetailPage() {
   const handleDeleteCase = async () => {
     setActionLoading('delete');
     try {
-      await deleteCase(id);
+      const outcome = await deleteCase(id);
       setConfirmDeleteCaseOpen(false);
-      toast.add({ type: 'success', title: 'Case Deleted' });
+      toast.add(getWriteSuccessToastContent('case_delete', outcome));
       router.replace('/cases');
-    } catch {
-      toast.add({ type: 'error', title: 'Failed to delete case' });
+    } catch (error) {
+      toast.add({
+        type: 'error',
+        title: 'Failed to delete case',
+        description: error instanceof Error ? error.message : undefined,
+      });
     } finally {
       setActionLoading(null);
     }
@@ -159,6 +253,7 @@ export default function CaseDetailPage() {
     setActionLoading('notes');
     try {
       await updateCase(id, { notes: notesText });
+      if (!storeCase) setRetryNonce(n => n + 1);
       setEditingNotes(false);
       toast.add({ type: 'success', title: 'Notes Saved' });
     } catch {

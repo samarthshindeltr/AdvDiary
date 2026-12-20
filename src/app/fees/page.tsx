@@ -3,9 +3,16 @@
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import { useStore } from '@/lib/store';
-import { formatINR, getCaseFeeSummary, isFeeDraftDirty, parseFeeInput } from '@/lib/fees';
+import {
+  formatINR,
+  getCaseFeeSummary,
+  getFeeSaveErrorMessage,
+  isFeeDraftDirty,
+  parseFeeInput,
+} from '@/lib/fees';
 import { validateDecimalAmount } from '@/lib/validation';
 import { hasRestoredFeeServerMismatch } from '@/lib/navigation-guard';
+import { getWriteSuccessToastContent } from '@/lib/sync';
 import { toast } from '@/components/ui/toast';
 import { ConfirmDialog } from '@/components/confirm-dialog';
 import { useUnsavedNavigation } from '@/components/unsaved-navigation';
@@ -15,12 +22,7 @@ import type { Case } from '@/lib/types';
 const PAGE_SIZE = 50;
 
 function getFeeSaveError(error: unknown): string {
-  const code = error && typeof error === 'object' && 'code' in error && typeof error.code === 'string'
-    ? error.code
-    : null;
-  if (code === 'permission-denied') return 'Your account cannot update this case. Check the deployed Firestore rules and try again.';
-  if (error instanceof Error) return error.message;
-  return code ? `The save failed (${code}). Check your connection and try again.` : 'Check your connection and try again.';
+  return getFeeSaveErrorMessage(error);
 }
 
 function FeeCaseCard({
@@ -93,10 +95,10 @@ function FeeCaseCard({
     savingRef.current = true;
     setSaving(true);
     try {
-      await updateCase(caseData.id, { fee, feesPaid });
+      const outcome = await updateCase(caseData.id, { fee, feesPaid });
       clearFeeDraft(caseData.id);
       setEditing(false);
-      toast.add({ type: 'success', title: 'Fees saved', description: `${caseData.clientName}'s fees were updated.` });
+      toast.add(getWriteSuccessToastContent('fees', outcome, caseData.clientName));
     } catch (error: unknown) {
       toast.add({ type: 'error', title: 'Could not save fees', description: getFeeSaveError(error) });
     } finally {
@@ -377,12 +379,12 @@ export default function FeesPage() {
     setRowFeeError('');
     setSavingId(c.id);
     try {
-      await updateCase(c.id, { fee, feesPaid });
+      const outcome = await updateCase(c.id, { fee, feesPaid });
       clearFeeDraft(c.id);
       setEditingId(null);
       setAgreedDraft('');
       setPaidDraft('');
-      toast.add({ type: 'success', title: 'Fees updated', description: `${c.clientName}'s fees saved.` });
+      toast.add(getWriteSuccessToastContent('fees', outcome, c.clientName));
     } catch (error: unknown) {
       toast.add({ type: 'error', title: 'Could not save fees', description: getFeeSaveError(error) });
     } finally {

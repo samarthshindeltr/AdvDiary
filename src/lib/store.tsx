@@ -32,6 +32,7 @@ import {
   canExportOfflineCompleteBackup,
   canSafelyCompleteRestoredHearing,
   commitOutboxRemovalAndEnqueueRecalcAsync,
+  createOneShotAuthRefreshGuard,
   enqueueAndVerifyPendingRecalcAsync,
   enqueueOutboxMutation,
   enqueueOutboxMutationDurableAsync,
@@ -55,6 +56,8 @@ import {
   normalizeCasesPageSize,
   normalizeOutboxHearingTargetId,
   prepareCompleteWorkspaceBackupPayload,
+  runReadPermissionDeniedRecovery,
+  readConsistentCaseWithRetry,
   removeAndVerifyPendingRecalcAsync,
   removePendingCompletionAsync,
   replayUpdateHearingTransaction,
@@ -72,6 +75,7 @@ import {
   type CasesPageCursor,
   type CasesPageResult,
   type ConflictStrategy,
+  type MutationWriteOutcome,
   type OutboxMutation,
   type PendingCompletionRecord,
   type ScopedSlice,
@@ -305,8 +309,8 @@ interface StoreCtx {
   getCaseById: (caseId: string) => Promise<CaseByIdResult>;
   addCase: (d: Partial<Case>) => Promise<Case>;
   ensureInitialHearing: (caseId: string, date: string) => Promise<void>;
-  updateCase: (id: string, d: Partial<Case>) => Promise<void>;
-  deleteCase: (id: string) => Promise<void>;
+  updateCase: (id: string, d: Partial<Case>) => Promise<MutationWriteOutcome>;
+  deleteCase: (id: string) => Promise<MutationWriteOutcome>;
   getCase: (id: string) => Case | undefined;
   getCaseHearings: (caseId: string) => Hearing[];
   addHearing: (d: Partial<Hearing> & { caseId: string; date: string }) => Promise<Hearing>;
@@ -481,6 +485,8 @@ export function DataProvider({ children }: { children: ReactNode }) {
   const financesLeaseCountRef = useRef(0);
   const [financesRequested, setFinancesRequested] = useState(false);
   const [financesRetryNonce, setFinancesRetryNonce] = useState(0);
+  const [authRecoveryNonce, setAuthRecoveryNonce] = useState(0);
+  const authRefreshGuardRef = useRef(createOneShotAuthRefreshGuard());
   const [baseActivitiesState, setBaseActivitiesState] = useState<ScopedSlice<CaseActivityEntry[]>>({ scopeKey: '', data: EMPTY_ACTIVITIES });
   const [outboxState, setOutboxState] = useState<ScopedSlice<OutboxMutation[]>>({ scopeKey: '', data: EMPTY_OUTBOX });
   const outboxRef = useRef<OutboxMutation[]>([]);
@@ -1356,6 +1362,58 @@ export function DataProvider({ children }: { children: ReactNode }) {
     return () => unsubSync();
   }, [userUid, updateSyncStatus]);
 
+  useEffect(() => {
+    authRefreshGuardRef.current.reset();
+  }, [userUid]);
+
+  const handleReadPermissionDenied = useCallback(
+    (
+      error: unknown,
+      options?: { scopeKey?: string; isFinance?: boolean; onNonPermissionError?: () => void }
+    ) => {
+      const initiatingUid = userRef.current?.uid ?? null;
+      void runReadPermissionDeniedRecovery({
+        error,
+        guard: authRefreshGuardRef.current,
+        initiatingUid,
+        getCurrentUid: () => userRef.current?.uid ?? null,
+        refreshToken: async () => {
+          const activeUser = userRef.current;
+          if (!activeUser || activeUser.uid !== initiatingUid) {
+            throw new Error('Signed-in user changed');
+          }
+          await activeUser.getIdToken(true);
+        },
+        isFinance: options?.isFinance,
+        onAuthRecovery: () => {
+          setAuthRecoveryNonce((n) => n + 1);
+        },
+        onFinanceRetry: () => {
+          setFinancesRetryNonce((n) => n + 1);
+        },
+        onSessionError: (message) => {
+          setSyncError(message);
+          updateSyncStatus('failed');
+          if (options?.isFinance && options.scopeKey) {
+            setFinancesServerConfirmedState({ scopeKey: options.scopeKey, data: false });
+            setFinancesErrorState({
+              scopeKey: options.scopeKey,
+              data: message,
+            });
+            setFinancesStatusState({ scopeKey: options.scopeKey, data: 'error' });
+          }
+          toast.add({
+            type: 'error',
+            title: 'Session authorization error',
+            description: message,
+          });
+        },
+        onNonPermissionError: options?.onNonPermissionError,
+      });
+    },
+    [updateSyncStatus]
+  );
+
   // Subscribe to workspace link, membership, and incoming invitations
   useEffect(() => {
     const currentUser = userRef.current;
@@ -1367,20 +1425,32 @@ export function DataProvider({ children }: { children: ReactNode }) {
       // Offline or transient init errors are handled safely by fallback to user.uid
     });
 
-    const unsubLink = subscribeToUserWorkspaceLink(userUid, (link) => {
-      setWorkspaceLink(link);
-    });
+    const unsubLink = subscribeToUserWorkspaceLink(
+      userUid,
+      (link) => {
+        setWorkspaceLink(link);
+      },
+      (err) => {
+        handleReadPermissionDenied(err);
+      }
+    );
     const unsubInvites = userEmail
-      ? subscribeToIncomingInvitations(userEmail, (invites) => {
-          setIncomingInvitations(invites);
-        })
+      ? subscribeToIncomingInvitations(
+          userEmail,
+          (invites) => {
+            setIncomingInvitations(invites);
+          },
+          (err) => {
+            handleReadPermissionDenied(err);
+          }
+        )
       : () => {};
 
     return () => {
       unsubLink();
       unsubInvites();
     };
-  }, [userUid, userEmail]);
+  }, [userUid, userEmail, authRecoveryNonce, handleReadPermissionDenied]);
 
   useEffect(() => {
     if (!userUid || workspaceLinkRole !== 'junior' || !workspaceLinkId || workspaceLinkId === userUid) {
@@ -1392,12 +1462,16 @@ export function DataProvider({ children }: { children: ReactNode }) {
       (member) => {
         setActiveMembership(member);
       },
-      () => {
-        setActiveMembership(null);
+      (err) => {
+        handleReadPermissionDenied(err, {
+          onNonPermissionError: () => {
+            setActiveMembership(null);
+          },
+        });
       }
     );
     return () => unsubMember();
-  }, [userUid, workspaceLinkRole, workspaceLinkId]);
+  }, [userUid, workspaceLinkRole, workspaceLinkId, authRecoveryNonce, handleReadPermissionDenied]);
 
   // Subscribe to Firestore workspace cases, hearings, finances (senior-only), and activity
   useEffect(() => {
@@ -1614,15 +1688,19 @@ export function DataProvider({ children }: { children: ReactNode }) {
               : 'online'
         );
       }
-    }, () => {
+    }, (err) => {
       setLoaded(true);
-      if (navigator.onLine) {
-        toast.add({
-          type: 'error',
-          title: 'Could not sync cases',
-          description: 'Showing locally cached cases. Check your connection.',
-        });
-      }
+      handleReadPermissionDenied(err, {
+        onNonPermissionError: () => {
+          if (navigator.onLine) {
+            toast.add({
+              type: 'error',
+              title: 'Could not sync cases',
+              description: 'Showing locally cached cases. Check your connection.',
+            });
+          }
+        },
+      });
     });
 
     // Single workspace-scoped hearings listener (replaces N per-case subcollection listeners)
@@ -1656,14 +1734,18 @@ export function DataProvider({ children }: { children: ReactNode }) {
       if (!hSnap.metadata.fromCache) {
         scheduleCloudCacheSave();
       }
-    }, () => {
-      if (navigator.onLine) {
-        toast.add({
-          type: 'error',
-          title: 'Could not refresh hearings',
-          description: 'Showing locally cached hearings until connection stabilizes.',
-        });
-      }
+    }, (err) => {
+      handleReadPermissionDenied(err, {
+        onNonPermissionError: () => {
+          if (navigator.onLine) {
+            toast.add({
+              type: 'error',
+              title: 'Could not refresh hearings',
+              description: 'Showing locally cached hearings until connection stabilizes.',
+            });
+          }
+        },
+      });
     });
 
     // Activity feed subscription (bounded to latest 50 entries for fast loads)
@@ -1674,6 +1756,9 @@ export function DataProvider({ children }: { children: ReactNode }) {
         scopeKey,
         data: aSnap.docs.map(d => docToCaseActivity(d.id, d.data() as Record<string, unknown>)),
       });
+    }, (err) => {
+      if (!isScopeCallbackValid(scopeKey, storageScopeRef.current, effectDisposed)) return;
+      handleReadPermissionDenied(err);
     });
 
     // Recover any interrupted completed-hearing restores or decoupled recalc tasks when online
@@ -1692,7 +1777,7 @@ export function DataProvider({ children }: { children: ReactNode }) {
       unsubHearings();
       unsubActivity();
     };
-  }, [userUid, workspaceId, workspaceRole, storageScope, flushOutbox, recoverPendingCompletions, retryPendingRecalculations, updateSyncStatus, setOutbox, setConflicts]);
+  }, [userUid, workspaceId, workspaceRole, storageScope, authRecoveryNonce, flushOutbox, recoverPendingCompletions, retryPendingRecalculations, updateSyncStatus, setOutbox, setConflicts, handleReadPermissionDenied]);
 
   // Lazy Senior-only financial subscription (attached only when FeesPage or another Senior finance consumer acquires a lease)
   useEffect(() => {
@@ -1738,9 +1823,15 @@ export function DataProvider({ children }: { children: ReactNode }) {
       (err) => {
         if (!isScopeCallbackValid(scopeKey, storageScopeRef.current, effectDisposed)) return;
         snapshotArrived = true;
-        setFinancesServerConfirmedState({ scopeKey, data: false });
-        setFinancesErrorState({ scopeKey, data: formatSyncErrorMessage(err) });
-        setFinancesStatusState({ scopeKey, data: 'error' });
+        handleReadPermissionDenied(err, {
+          scopeKey,
+          isFinance: true,
+          onNonPermissionError: () => {
+            setFinancesServerConfirmedState({ scopeKey, data: false });
+            setFinancesErrorState({ scopeKey, data: formatSyncErrorMessage(err) });
+            setFinancesStatusState({ scopeKey, data: 'error' });
+          },
+        });
       }
     );
 
@@ -1749,7 +1840,7 @@ export function DataProvider({ children }: { children: ReactNode }) {
       window.clearTimeout(loadingTimer);
       unsubFinances();
     };
-  }, [userUid, workspaceId, workspaceRole, storageScope, financesRequested, financesRetryNonce]);
+  }, [userUid, workspaceId, workspaceRole, storageScope, financesRequested, financesRetryNonce, handleReadPermissionDenied]);
 
   // ── CASE CRUD ─────────────────────────────────────────────────────────────
   const addCase = useCallback(async (d: Partial<Case>): Promise<Case> => {
@@ -1872,7 +1963,7 @@ export function DataProvider({ children }: { children: ReactNode }) {
     });
   }, [user, workspaceId]);
 
-  const updateCase = useCallback(async (id: string, d: Partial<Case>): Promise<void> => {
+  const updateCase = useCallback(async (id: string, d: Partial<Case>): Promise<MutationWriteOutcome> => {
     if (!user || !workspaceId || !storageScope) {
       throw new Error('Please sign in with Google to update this case.');
     }
@@ -1902,7 +1993,7 @@ export function DataProvider({ children }: { children: ReactNode }) {
 
     if (isOfflineBrowser()) {
       await queueMutation(scopeKey, mutation);
-      return;
+      return { queuedOffline: true };
     }
 
     updateSyncStatus('syncing');
@@ -1939,6 +2030,7 @@ export function DataProvider({ children }: { children: ReactNode }) {
 
       setSyncError(null);
       updateSyncStatus(outboxRef.current.length > 0 ? 'pending' : 'synced');
+      return { queuedOffline: false };
     } catch (error) {
       if (error instanceof FinanceConflictDetectedError) {
         const fConflict: SyncFinanceConflict = {
@@ -1989,7 +2081,7 @@ export function DataProvider({ children }: { children: ReactNode }) {
       }
       if (isNetworkUnavailableError(error)) {
         await queueMutation(scopeKey, mutation);
-        return;
+        return { queuedOffline: true };
       }
       setSyncError(formatSyncErrorMessage(error));
       updateSyncStatus('failed');
@@ -1997,7 +2089,7 @@ export function DataProvider({ children }: { children: ReactNode }) {
     }
   }, [user, workspaceId, workspaceRole, storageScope, rawCases, baseFinances, queueMutation, updateSyncStatus, recordCaseActivity, setConflicts]);
 
-  const deleteCase = useCallback(async (id: string): Promise<void> => {
+  const deleteCase = useCallback(async (id: string): Promise<MutationWriteOutcome> => {
     if (!user || !workspaceId || !storageScope) {
       throw new Error('Please sign in with Google to delete this case.');
     }
@@ -2018,13 +2110,15 @@ export function DataProvider({ children }: { children: ReactNode }) {
 
     if (isOfflineBrowser()) {
       await queueMutation(scopeKey, mutation);
-      return;
+      return { queuedOffline: true };
     }
 
     try {
       await runTransaction(db, async (tx) => {
         const snap = await tx.get(caseDoc(wsId, id));
-        if (!snap.exists()) return;
+        if (!snap.exists()) {
+          throw new Error('This case could not be found on the server.');
+        }
         const serverCase = docToCase(id, snap.data() as Record<string, unknown>);
         if (existing && hasConflictingChanges(serverCase, { deletedAt: isoNow }, existing.updatedAt)) {
           throw new ConflictDetectedError(serverCase);
@@ -2040,6 +2134,7 @@ export function DataProvider({ children }: { children: ReactNode }) {
       void recordCaseActivity(wsId, id, 'case_deleted', `Removed case ${existing?.caseNumber || id}`);
       setSyncError(null);
       updateSyncStatus(outboxRef.current.length > 0 ? 'pending' : 'synced');
+      return { queuedOffline: false };
     } catch (error) {
       if (error instanceof ConflictDetectedError) {
         const conflict: SyncCaseConflict = {
@@ -2064,7 +2159,7 @@ export function DataProvider({ children }: { children: ReactNode }) {
       }
       if (isNetworkUnavailableError(error)) {
         await queueMutation(scopeKey, mutation);
-        return;
+        return { queuedOffline: true };
       }
       setSyncError(formatSyncErrorMessage(error));
       updateSyncStatus('failed');
@@ -3336,33 +3431,38 @@ export function DataProvider({ children }: { children: ReactNode }) {
     const wsId = workspaceId;
     const expectedRole = workspaceRole;
 
-    const snap = await getDoc(caseDoc(wsId, cleanId));
-
-    assertActiveScopeAndRole({
+    const { caseData, fromCache } = await readConsistentCaseWithRetry({
+      caseId: cleanId,
+      baseHearings,
       expectedScopeKey: scopeKey,
-      activeScopeKey: storageScopeRef.current,
-      expectedRole,
-      activeRole: workspaceRoleRef.current,
+      getActiveScopeKey: () => storageScopeRef.current,
+      getEpoch: () => syncMutationEpochRef.current,
+      isFlushing: () => flushingRef.current,
+      readServerCase: async () => {
+        const snap = await getDoc(caseDoc(wsId, cleanId));
+        const serverCase = snap.exists()
+          ? docToCase(snap.id, snap.data() as Record<string, unknown>, snap.metadata.hasPendingWrites)
+          : null;
+        return { serverCase, fromCache: snap.metadata.fromCache };
+      },
+      readOutbox: () => loadOutboxAsync<OutboxMutation>(scopeKey),
+      assertScopeAndRole: () => {
+        assertActiveScopeAndRole({
+          expectedScopeKey: scopeKey,
+          activeScopeKey: storageScopeRef.current,
+          expectedRole,
+          activeRole: workspaceRoleRef.current,
+        });
+        return { isSenior: workspaceRoleRef.current === 'senior' };
+      },
     });
-    const currentIsSenior = workspaceRoleRef.current === 'senior';
-
-    if (!snap.exists()) {
-      return {
-        caseData: null,
-        fromCache: snap.metadata.fromCache,
-        scopeKey,
-      };
-    }
-
-    const mapped = docToCase(snap.id, snap.data() as Record<string, unknown>, snap.metadata.hasPendingWrites);
-    const caseData = currentIsSenior ? mapped : stripLegacyCaseFees(mapped);
 
     return {
       caseData,
-      fromCache: snap.metadata.fromCache,
+      fromCache,
       scopeKey,
     };
-  }, [userUid, workspaceId, storageScope, workspaceRole]);
+  }, [userUid, workspaceId, storageScope, workspaceRole, baseHearings]);
 
   // Loading screen
   if (!loaded) return (

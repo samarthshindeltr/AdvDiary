@@ -10,7 +10,13 @@ import {
   validateDecimalAmount,
   validateIndianPhoneField,
 } from "../validation";
-import { formatINR, getCaseFeeSummary, isFeeDraftDirty, parseFeeInput } from "../fees";
+import {
+  formatINR,
+  getCaseFeeSummary,
+  getFeeSaveErrorMessage,
+  isFeeDraftDirty,
+  parseFeeInput,
+} from "../fees";
 import {
   clearScopedFeeDraft,
   clearWorkspaceFeeDrafts,
@@ -24,6 +30,7 @@ import {
 } from "../navigation-guard";
 import {
   applyOutboxOverlay,
+  applyOutboxOverlayToCasesPage,
   areFirestoreTimestampsEqual,
   assertActiveScopeAndRole,
   assertCasesPageCursorCollectionPath,
@@ -36,16 +43,22 @@ import {
   canExportOfflineCompleteBackup,
   canExportOfflineSeniorFinances,
   canSafelyCompleteRestoredHearing,
+  CASE_READ_CONSISTENCY_ERROR,
+  classifyFirestoreListenerError,
   commitOutboxRemovalAndEnqueueRecalcAsync,
+  createOneShotAuthRefreshGuard,
   enqueueAndVerifyPendingRecalcAsync,
   enqueueOutboxMutation,
   enqueueOutboxMutationDurableAsync,
+  getWriteSuccessToastContent,
   hasConflictingChanges,
   hasConflictingFinanceChanges,
   hasConflictingHearingChanges,
+  isFirestorePermissionDeniedError,
   isOutboxMutationExpiredForAutoReplay,
   isReceiptEligibleForTrustedCleanup,
   isScopeCallbackValid,
+  LISTENER_SYNC_ERROR_MESSAGE,
   loadOutboxAsync,
   MAX_AUTO_REPLAY_AGE_MS,
   mergeCasesWithFinancesForBackup,
@@ -55,10 +68,15 @@ import {
   mergeScopedCacheArray,
   migrateLegacyCaseFinanceTransaction,
   normalizeCasesPageSize,
+  PERMISSION_DENIED_SESSION_MESSAGE,
   prepareCompleteWorkspaceBackupPayload,
+  runReadPermissionDeniedRecovery,
+  readConsistentCaseWithRetry,
+  reconcileCaseWithOutbox,
   RECEIPT_RETENTION_POLICY,
   removeAndVerifyPendingRecalcAsync,
   replayUpdateHearingTransaction,
+  resolveCaseDetailState,
   resolveNextHearingDateFromServer,
   resolveScopedData,
   saveOutboxAsync,
@@ -2785,17 +2803,21 @@ test("phase3A.2: store.tsx getCasesPage and getCaseById are workspace-scoped, re
   assert.match(pageBody, /assertCasesPageCursorCollectionPath\(options\.cursor\.snapshot, casesCollectionRef\.path\)/);
   assert.match(pageBody, /assertActiveScopeAndRole\(/);
 
-  // Single-document lookup without collection fallback, returning null if missing
+  // Single-document lookup without collection fallback, returning null if missing and reconciling outbox consistently
   assert.match(byIdBody, /validateCaseLookupId\(caseId\)/);
   assert.match(byIdBody, /getDoc\(caseDoc\(wsId, cleanId\)\)/);
-  assert.match(byIdBody, /if \(!snap\.exists\(\)\) \{[\s\S]*caseData:\s*null/);
+  assert.match(byIdBody, /loadOutboxAsync<OutboxMutation>\(scopeKey\)/);
+  assert.match(byIdBody, /readConsistentCaseWithRetry\(/);
+  assert.match(byIdBody, /syncMutationEpochRef\.current/);
+  assert.match(byIdBody, /flushingRef\.current/);
   assert.match(byIdBody, /assertActiveScopeAndRole\(/);
   assert.equal(/getDocs\(/.test(byIdBody), false);
 
-  // Junior fee stripping via stripLegacyCaseFees and zero mutation of global/offline state
+  // Junior fee stripping via stripLegacyCaseFees / reconcileCaseWithOutbox and zero mutation of global/offline state
+  assert.match(pageBody, /workspaceRoleRef\.current === 'senior'/);
+  assert.match(pageBody, /stripLegacyCaseFees\(mapped\)/);
+  assert.match(byIdBody, /workspaceRoleRef\.current === 'senior'/);
   for (const body of [pageBody, byIdBody]) {
-    assert.match(body, /workspaceRoleRef\.current === 'senior'/);
-    assert.match(body, /stripLegacyCaseFees\(mapped\)/);
     assert.equal(/setBaseCases|setCasesServerConfirmedState|saveCloudCacheAsync|enqueueOutbox/.test(body), false);
   }
 
@@ -2923,4 +2945,964 @@ test("phase3A.2 polish: cursor collection path, role revalidation, and immutable
   assert.equal(stripped.cnrNumber, originalCase.cnrNumber);
   assert.equal(stripped.notes, originalCase.notes);
   assert.equal(stripped.nextHearingDate, originalCase.nextHearingDate);
+});
+
+test("phase3A.3 step 1: reconcileCaseWithOutbox and applyOutboxOverlayToCasesPage handle all 6 mutations, ordering, deletion, roles, conflicts, and immutability", () => {
+  const makeCase = (id: string, overrides: Partial<Parameters<typeof stripLegacyCaseFees>[0]> = {}) => ({
+    id,
+    clientName: `Client ${id}`,
+    caseNumber: `CN/${id}/2026`,
+    court: "District Court",
+    status: "Active" as const,
+    fee: 20000,
+    feesPaid: 5000,
+    nextHearingDate: "2026-12-20",
+    ownerId: "ws-A",
+    members: { "ws-A": "senior" },
+    memberIds: ["ws-A"],
+    createdAt: "2026-01-01T00:00:00.000Z",
+    updatedAt: "2026-01-01T00:00:00.000Z",
+    deletedAt: null,
+    ...overrides,
+  });
+
+  const makeHearing = (id: string, caseId: string, date: string, completed = false) => ({
+    id,
+    ownerId: "ws-A",
+    caseId,
+    date,
+    completed,
+    createdAt: "2026-01-01T00:00:00.000Z",
+    updatedAt: "2026-01-01T00:00:00.000Z",
+  });
+
+  const serverCase1 = makeCase("c-1", { clientName: "Server Name", nextHearingDate: "2026-12-20" });
+  const serverCase2 = makeCase("c-2", { nextHearingDate: "2026-12-25" });
+  const baseHearings = [
+    makeHearing("h-1", "c-1", "2026-12-20", false),
+    makeHearing("h-2", "c-2", "2026-12-25", false),
+  ];
+
+  const outbox: OutboxMutation[] = [
+    // Offline addCase for c-new
+    {
+      mutationId: "m-1",
+      kind: "addCase",
+      targetId: "c-new",
+      payload: makeCase("c-new", { clientName: "Offline New", nextHearingDate: "2026-12-30", fee: 9000, feesPaid: 1000 }),
+      hasInitialHearing: true,
+      createdAtIso: "2026-12-19T10:00:00.000Z",
+    },
+    // Multiple ordered updates on c-1 (last wins)
+    {
+      mutationId: "m-2",
+      kind: "updateCase",
+      targetId: "c-1",
+      baseUpdatedAtIso: "2026-01-01T00:00:00.000Z",
+      patch: { clientName: "First Patch", fee: 30000 },
+      createdAtIso: "2026-12-19T10:01:00.000Z",
+    },
+    {
+      mutationId: "m-3",
+      kind: "updateCase",
+      targetId: "c-1",
+      baseUpdatedAtIso: "2026-01-01T00:00:00.000Z",
+      patch: { clientName: "Final Patch" },
+      createdAtIso: "2026-12-19T10:02:00.000Z",
+    },
+    // Hearing mutations on c-1: complete h-1, add h-3 (earlier), update h-3 date, delete h-2 on c-2
+    {
+      mutationId: "m-4",
+      kind: "updateHearing",
+      targetId: "h-1",
+      caseId: "c-1",
+      baseUpdatedAtIso: "2026-01-01T00:00:00.000Z",
+      patch: { completed: true },
+      createdAtIso: "2026-12-19T10:03:00.000Z",
+    },
+    {
+      mutationId: "m-5",
+      kind: "addHearing",
+      targetId: "h-3",
+      caseId: "c-1",
+      payload: makeHearing("h-3", "c-1", "2026-12-22", false),
+      createdAtIso: "2026-12-19T10:04:00.000Z",
+    },
+    {
+      mutationId: "m-6",
+      kind: "updateHearing",
+      targetId: "h-3",
+      caseId: "c-1",
+      baseUpdatedAtIso: "2026-12-19T10:04:00.000Z",
+      patch: { date: "2026-12-21" },
+      createdAtIso: "2026-12-19T10:05:00.000Z",
+    },
+    {
+      mutationId: "m-7",
+      kind: "deleteHearing",
+      targetId: "h-2",
+      caseId: "c-2",
+      baseUpdatedAtIso: "2026-01-01T00:00:00.000Z",
+      createdAtIso: "2026-12-19T10:06:00.000Z",
+    },
+    // Missing target mutations should be safely ignored
+    {
+      mutationId: "m-8",
+      kind: "updateCase",
+      targetId: "missing-id",
+      baseUpdatedAtIso: "2026-01-01T00:00:00.000Z",
+      patch: { clientName: "Ghost" },
+      createdAtIso: "2026-12-19T10:07:00.000Z",
+    },
+    {
+      mutationId: "m-9",
+      kind: "deleteCase",
+      targetId: "missing-id-2",
+      baseUpdatedAtIso: "2026-01-01T00:00:00.000Z",
+      deletedAtIso: "2026-12-19T10:08:00.000Z",
+      createdAtIso: "2026-12-19T10:08:00.000Z",
+    },
+  ];
+
+  const conflicts = [
+    {
+      entityKind: "case" as const,
+      id: "conf-1",
+      caseId: "c-1",
+      mutationId: "m-3",
+      detectedAtIso: "2026-12-19T10:09:00.000Z",
+      baseUpdatedAtIso: "2026-01-01T00:00:00.000Z",
+      localPatch: { clientName: "Final Patch" },
+      localCase: makeCase("c-1", { clientName: "Final Patch" }),
+      serverCase: serverCase1,
+    },
+  ];
+
+  const beforeServer1 = structuredClone(serverCase1);
+  const beforeServer2 = structuredClone(serverCase2);
+  const beforeHearings = structuredClone(baseHearings);
+  const beforeOutbox = structuredClone(outbox);
+  const beforeConflicts = structuredClone(conflicts);
+
+  // 1. Single-case reconciliation (Senior): sees Final Patch, recalculated nextHearingDate, fee, and unresolvedConflicts
+  const seniorC1 = reconcileCaseWithOutbox({
+    caseId: "c-1",
+    serverCase: serverCase1,
+    baseHearings,
+    outbox,
+    conflicts,
+    isSenior: true,
+    expectedScopeKey: "uid-1:ws-A",
+    activeScopeKey: "uid-1:ws-A",
+  });
+  assert.equal(seniorC1.isDeleted, false);
+  assert.equal(seniorC1.caseData?.clientName, "Final Patch");
+  assert.equal(seniorC1.caseData?.nextHearingDate, "2026-12-21");
+  assert.equal(seniorC1.caseData?.fee, 30000);
+  assert.equal(seniorC1.unresolvedConflicts.length, 1);
+
+  // 2. Single-case reconciliation (Junior) on offline addCase: strips fee/feesPaid
+  const juniorNew = reconcileCaseWithOutbox({
+    caseId: "c-new",
+    serverCase: null,
+    baseHearings,
+    outbox,
+    conflicts,
+    isSenior: false,
+    expectedScopeKey: "uid-2:ws-A",
+    activeScopeKey: "uid-2:ws-A",
+  });
+  assert.equal(juniorNew.caseData?.clientName, "Offline New");
+  assert.equal("fee" in (juniorNew.caseData ?? {}), false);
+  assert.equal("feesPaid" in (juniorNew.caseData ?? {}), false);
+
+  // 3. Deleted case cannot be resurrected by non-restore updateCase, but explicit deletedAt: null restores it
+  const deleteThenUpdateOutbox: OutboxMutation[] = [
+    {
+      mutationId: "d-1",
+      kind: "deleteCase",
+      targetId: "c-1",
+      baseUpdatedAtIso: "2026-01-01T00:00:00.000Z",
+      deletedAtIso: "2026-12-19T11:00:00.000Z",
+      createdAtIso: "2026-12-19T11:00:00.000Z",
+    },
+    {
+      mutationId: "d-2",
+      kind: "updateCase",
+      targetId: "c-1",
+      baseUpdatedAtIso: "2026-01-01T00:00:00.000Z",
+      patch: { clientName: "Should Not Resurrect" },
+      createdAtIso: "2026-12-19T11:01:00.000Z",
+    },
+  ];
+  const deletedRes = reconcileCaseWithOutbox({
+    caseId: "c-1",
+    serverCase: serverCase1,
+    outbox: deleteThenUpdateOutbox,
+    isSenior: true,
+  });
+  assert.equal(deletedRes.isDeleted, true);
+  assert.equal(deletedRes.caseData, null);
+
+  const restoredRes = reconcileCaseWithOutbox({
+    caseId: "c-1",
+    serverCase: serverCase1,
+    outbox: [
+      ...deleteThenUpdateOutbox,
+      {
+        mutationId: "d-3",
+        kind: "updateCase",
+        targetId: "c-1",
+        baseUpdatedAtIso: "2026-01-01T00:00:00.000Z",
+        patch: { deletedAt: null },
+        createdAtIso: "2026-12-19T11:02:00.000Z",
+      },
+    ],
+    isSenior: true,
+  });
+  assert.equal(restoredRes.isDeleted, false);
+  assert.equal(restoredRes.caseData?.deletedAt, null);
+
+  // 4. Paginated page overlay: does NOT insert c-new into arbitrary page, preserves order, strips fees for Junior, filters deleted
+  const pageInput = [serverCase1, serverCase2];
+  const pageRes = applyOutboxOverlayToCasesPage({
+    pageCases: pageInput,
+    baseHearings,
+    outbox: [
+      ...outbox,
+      {
+        mutationId: "m-10",
+        kind: "deleteCase",
+        targetId: "c-2",
+        baseUpdatedAtIso: "2026-01-01T00:00:00.000Z",
+        deletedAtIso: "2026-12-19T10:10:00.000Z",
+        createdAtIso: "2026-12-19T10:10:00.000Z",
+      },
+    ],
+    conflicts,
+    isSenior: false,
+    expectedScopeKey: "uid-2:ws-A",
+    activeScopeKey: "uid-2:ws-A",
+  });
+  assert.deepEqual(pageRes.cases.map((c) => c.id), ["c-1"]);
+  assert.deepEqual(pageRes.removedIds, ["c-2"]);
+  assert.equal(pageRes.cases[0].clientName, "Final Patch");
+  assert.equal(pageRes.cases[0].nextHearingDate, "2026-12-21");
+  assert.equal("fee" in pageRes.cases[0], false);
+  assert.equal("feesPaid" in pageRes.cases[0], false);
+  assert.equal(pageRes.unresolvedConflicts.length, 1);
+
+  // 5. Missing target returns null safely
+  const missingRes = reconcileCaseWithOutbox({
+    caseId: "missing-id",
+    serverCase: null,
+    outbox,
+    isSenior: true,
+  });
+  assert.equal(missingRes.caseData, null);
+  assert.equal(missingRes.isDeleted, false);
+
+  // 6. Workspace isolation rejects scope mismatch
+  assert.throws(
+    () =>
+      reconcileCaseWithOutbox({
+        caseId: "c-1",
+        serverCase: serverCase1,
+        outbox,
+        isSenior: true,
+        expectedScopeKey: "uid-1:ws-A",
+        activeScopeKey: "uid-1:ws-B",
+      }),
+    /Workspace changed/
+  );
+  assert.throws(
+    () =>
+      applyOutboxOverlayToCasesPage({
+        pageCases: pageInput,
+        outbox,
+        isSenior: true,
+        expectedScopeKey: "uid-1:ws-A",
+        activeScopeKey: "uid-1:ws-B",
+      }),
+    /Workspace changed/
+  );
+
+  // 7. Input immutability verified
+  assert.deepEqual(serverCase1, beforeServer1);
+  assert.deepEqual(serverCase2, beforeServer2);
+  assert.deepEqual(baseHearings, beforeHearings);
+  assert.deepEqual(outbox, beforeOutbox);
+  assert.deepEqual(conflicts, beforeConflicts);
+});
+
+test("phase3A.3 step 2: CaseDetailPage fallback resolution handles sync, async, missing/deleted, error/retry, races, Junior fees, and offline outbox", () => {
+  const makeCase = (id: string, overrides: Partial<Parameters<typeof stripLegacyCaseFees>[0]> = {}) => ({
+    id,
+    clientName: `Client ${id}`,
+    caseNumber: `CN/${id}/2026`,
+    court: "District Court",
+    status: "Active" as const,
+    fee: 15000,
+    feesPaid: 4000,
+    nextHearingDate: "2026-12-28",
+    ownerId: "ws-A",
+    members: { "ws-A": "senior" },
+    memberIds: ["ws-A"],
+    createdAt: "2026-01-01T00:00:00.000Z",
+    updatedAt: "2026-01-01T00:00:00.000Z",
+    deletedAt: null,
+    ...overrides,
+  });
+
+  const c1 = makeCase("c-1");
+
+  // 1. Case found synchronously through getCase (storeCase)
+  const syncRes = resolveCaseDetailState({
+    caseId: "c-1",
+    activeScopeKey: "uid-1:ws-A",
+    retryNonce: 0,
+    storeCase: c1,
+    fallbackState: null,
+    isSenior: true,
+  });
+  assert.equal(syncRes.phase, "ready");
+  assert.equal(syncRes.shouldFetchFallback, false);
+  assert.equal(syncRes.caseData?.id, "c-1");
+  assert.equal(syncRes.caseData?.fee, 15000);
+
+  // 2. Missing from store -> loading & triggers async getCaseById
+  const loadingRes = resolveCaseDetailState({
+    caseId: "c-1",
+    activeScopeKey: "uid-1:ws-A",
+    retryNonce: 0,
+    storeCase: undefined,
+    fallbackState: null,
+    isSenior: true,
+  });
+  assert.equal(loadingRes.phase, "loading");
+  assert.equal(loadingRes.shouldFetchFallback, true);
+
+  // 3. Case found asynchronously through getCaseById
+  const asyncReady = resolveCaseDetailState({
+    caseId: "c-1",
+    activeScopeKey: "uid-1:ws-A",
+    retryNonce: 0,
+    storeCase: undefined,
+    fallbackState: { status: "ready", caseId: "c-1", scopeKey: "uid-1:ws-A", retryNonce: 0, caseData: c1 },
+    isSenior: true,
+  });
+  assert.equal(asyncReady.phase, "ready");
+  assert.equal(asyncReady.shouldFetchFallback, false);
+  assert.equal(asyncReady.caseData?.id, "c-1");
+
+  // 4. Missing case after successful lookup -> not_found
+  const missingRes = resolveCaseDetailState({
+    caseId: "c-missing",
+    activeScopeKey: "uid-1:ws-A",
+    retryNonce: 0,
+    storeCase: undefined,
+    fallbackState: { status: "ready", caseId: "c-missing", scopeKey: "uid-1:ws-A", retryNonce: 0, caseData: null },
+    isSenior: true,
+  });
+  assert.equal(missingRes.phase, "not_found");
+  assert.equal(missingRes.shouldFetchFallback, false);
+
+  // 5. Deleted case -> not_found
+  const deletedRes = resolveCaseDetailState({
+    caseId: "c-del",
+    activeScopeKey: "uid-1:ws-A",
+    retryNonce: 0,
+    storeCase: undefined,
+    fallbackState: {
+      status: "ready",
+      caseId: "c-del",
+      scopeKey: "uid-1:ws-A",
+      retryNonce: 0,
+      caseData: makeCase("c-del", { deletedAt: "2026-12-19T12:00:00.000Z" }),
+    },
+    isSenior: true,
+  });
+  assert.equal(deletedRes.phase, "not_found");
+
+  // 6. Read error and retry
+  const errRes = resolveCaseDetailState({
+    caseId: "c-1",
+    activeScopeKey: "uid-1:ws-A",
+    retryNonce: 0,
+    storeCase: undefined,
+    fallbackState: { status: "error", caseId: "c-1", scopeKey: "uid-1:ws-A", retryNonce: 0, errorMessage: "Network offline" },
+    isSenior: true,
+  });
+  assert.equal(errRes.phase, "error");
+  assert.equal(errRes.errorMessage, "Network offline");
+  assert.equal(errRes.shouldFetchFallback, false);
+
+  const retryRes = resolveCaseDetailState({
+    caseId: "c-1",
+    activeScopeKey: "uid-1:ws-A",
+    retryNonce: 1,
+    storeCase: undefined,
+    fallbackState: { status: "error", caseId: "c-1", scopeKey: "uid-1:ws-A", retryNonce: 0, errorMessage: "Network offline" },
+    isSenior: true,
+  });
+  assert.equal(retryRes.phase, "loading");
+  assert.equal(retryRes.shouldFetchFallback, true);
+
+  // 7. Workspace switched while lookup is pending -> stale workspace fallback ignored
+  const wsSwitchRes = resolveCaseDetailState({
+    caseId: "c-1",
+    activeScopeKey: "uid-1:ws-B",
+    retryNonce: 0,
+    storeCase: undefined,
+    fallbackState: { status: "ready", caseId: "c-1", scopeKey: "uid-1:ws-A", retryNonce: 0, caseData: c1 },
+    isSenior: false,
+  });
+  assert.equal(wsSwitchRes.phase, "loading");
+  assert.equal(wsSwitchRes.caseData, null);
+  assert.equal(wsSwitchRes.shouldFetchFallback, true);
+
+  // 8. Case ID changed while lookup is pending -> previous caseId fallback ignored
+  const idSwitchRes = resolveCaseDetailState({
+    caseId: "c-2",
+    activeScopeKey: "uid-1:ws-A",
+    retryNonce: 0,
+    storeCase: undefined,
+    fallbackState: { status: "ready", caseId: "c-1", scopeKey: "uid-1:ws-A", retryNonce: 0, caseData: c1 },
+    isSenior: true,
+  });
+  assert.equal(idSwitchRes.phase, "loading");
+  assert.equal(idSwitchRes.caseData, null);
+  assert.equal(idSwitchRes.shouldFetchFallback, true);
+
+  // 9. Global listener supplies the case while fallback is pending -> prefers storeCase
+  const storeUpdated = makeCase("c-1", { clientName: "Live Store Name" });
+  const preferStoreRes = resolveCaseDetailState({
+    caseId: "c-1",
+    activeScopeKey: "uid-1:ws-A",
+    retryNonce: 0,
+    storeCase: storeUpdated,
+    fallbackState: { status: "ready", caseId: "c-1", scopeKey: "uid-1:ws-A", retryNonce: 0, caseData: c1 },
+    isSenior: true,
+  });
+  assert.equal(preferStoreRes.phase, "ready");
+  assert.equal(preferStoreRes.caseData?.clientName, "Live Store Name");
+  assert.equal(preferStoreRes.shouldFetchFallback, false);
+
+  // 10. Junior financial-field isolation + offline-created case returned through outbox reconciliation
+  const offlineOutbox: OutboxMutation[] = [
+    {
+      mutationId: "m-offline",
+      kind: "addCase",
+      targetId: "c-offline",
+      payload: makeCase("c-offline", { clientName: "Offline Client", fee: 99000, feesPaid: 10000 }),
+      hasInitialHearing: false,
+      createdAtIso: "2026-12-19T12:00:00.000Z",
+    },
+  ];
+  const reconciledOffline = reconcileCaseWithOutbox({
+    caseId: "c-offline",
+    serverCase: null,
+    outbox: offlineOutbox,
+    isSenior: false,
+  });
+  const juniorOfflineRes = resolveCaseDetailState({
+    caseId: "c-offline",
+    activeScopeKey: "uid-2:ws-A",
+    retryNonce: 0,
+    storeCase: undefined,
+    fallbackState: {
+      status: "ready",
+      caseId: "c-offline",
+      scopeKey: "uid-2:ws-A",
+      retryNonce: 0,
+      caseData: reconciledOffline.caseData,
+    },
+    isSenior: false,
+  });
+  assert.equal(juniorOfflineRes.phase, "ready");
+  assert.equal(juniorOfflineRes.caseData?.clientName, "Offline Client");
+  assert.equal("fee" in (juniorOfflineRes.caseData ?? {}), false);
+  assert.equal("feesPaid" in (juniorOfflineRes.caseData ?? {}), false);
+
+  // 11. Source verification of src/app/case/page.tsx cancellation, scope check, and Retry UI
+  const casePageSrc = fs.readFileSync(path.resolve(process.cwd(), "src/app/case/page.tsx"), "utf8");
+  assert.match(casePageSrc, /resolveCaseDetailState\(/);
+  assert.match(casePageSrc, /getCaseById\(requestCaseId\)/);
+  assert.match(casePageSrc, /if \(cancelled\) return;/);
+  assert.match(casePageSrc, /if \(res\.scopeKey !== requestScopeKey\) return;/);
+  assert.match(casePageSrc, /setRetryNonce\(n => n \+ 1\)/);
+});
+
+test("phase3A.3 hardening: readConsistentCaseWithRetry discards mid-read epoch changes, retries safely, and fails closed", async () => {
+  const makeCase = (id: string, overrides: Partial<Parameters<typeof stripLegacyCaseFees>[0]> = {}) => ({
+    id,
+    clientName: `Client ${id}`,
+    caseNumber: `CN/${id}/2026`,
+    court: "District Court",
+    status: "Active" as const,
+    fee: 25000,
+    feesPaid: 5000,
+    nextHearingDate: "2026-12-28",
+    ownerId: "ws-A",
+    members: { "ws-A": "senior" },
+    memberIds: ["ws-A"],
+    createdAt: "2026-01-01T00:00:00.000Z",
+    updatedAt: "2026-01-01T00:00:00.000Z",
+    deletedAt: null,
+    ...overrides,
+  });
+
+  // 1. Outbox epoch changes while attempt 1 is pending -> attempt 1 discarded, attempt 2 succeeds with flushed state
+  let epoch = 10;
+  let readCall = 0;
+  const retrySuccess = await readConsistentCaseWithRetry({
+    caseId: "c-1",
+    expectedScopeKey: "uid-1:ws-A",
+    getActiveScopeKey: () => "uid-1:ws-A",
+    getEpoch: () => epoch,
+    isFlushing: () => false,
+    readServerCase: async () => {
+      readCall += 1;
+      if (readCall === 1) {
+        // Attempt 1 sees stale server name, and flush bumps epoch while read is in flight
+        epoch += 1;
+        return { serverCase: makeCase("c-1", { clientName: "Stale Server" }), fromCache: false };
+      }
+      // Attempt 2 sees updated server state with stable epoch
+      return { serverCase: makeCase("c-1", { clientName: "Flushed Name" }), fromCache: false };
+    },
+    readOutbox: async () => [],
+    assertScopeAndRole: () => ({ isSenior: true }),
+  });
+  assert.equal(retrySuccess.attempts, 2);
+  assert.equal(retrySuccess.caseData?.clientName, "Flushed Name");
+
+  // 2. Repeated epoch changes exhaust bounded retries and fail closed (never returns stale result)
+  let alwaysChangingEpoch = 1;
+  await assert.rejects(
+    () =>
+      readConsistentCaseWithRetry({
+        caseId: "c-1",
+        expectedScopeKey: "uid-1:ws-A",
+        getActiveScopeKey: () => "uid-1:ws-A",
+        getEpoch: () => alwaysChangingEpoch,
+        isFlushing: () => false,
+        readServerCase: async () => {
+          alwaysChangingEpoch += 1;
+          return { serverCase: makeCase("c-1"), fromCache: false };
+        },
+        readOutbox: async () => [],
+        assertScopeAndRole: () => ({ isSenior: true }),
+        maxAttempts: 3,
+      }),
+    new RegExp(CASE_READ_CONSISTENCY_ERROR.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))
+  );
+
+  // 3. Workspace switch during retry fails immediately with scope error
+  let activeScope = "uid-1:ws-A";
+  await assert.rejects(
+    () =>
+      readConsistentCaseWithRetry({
+        caseId: "c-1",
+        expectedScopeKey: "uid-1:ws-A",
+        getActiveScopeKey: () => activeScope,
+        getEpoch: () => 1,
+        readServerCase: async () => {
+          activeScope = "uid-1:ws-B";
+          return { serverCase: makeCase("c-1"), fromCache: false };
+        },
+        readOutbox: async () => [],
+        assertScopeAndRole: () => {
+          assertActiveScopeAndRole({
+            expectedScopeKey: "uid-1:ws-A",
+            activeScopeKey: activeScope,
+            expectedRole: "senior",
+            activeRole: "junior",
+          });
+          return { isSenior: false };
+        },
+      }),
+    /Workspace changed/
+  );
+
+  // 4. Junior financial-field isolation + offline-created case retrieval
+  const offlineAdd: OutboxMutation[] = [
+    {
+      mutationId: "m-add",
+      kind: "addCase",
+      targetId: "c-off",
+      payload: makeCase("c-off", { clientName: "Offline Case", fee: 50000, feesPaid: 10000 }),
+      hasInitialHearing: false,
+      createdAtIso: "2026-12-19T12:00:00.000Z",
+    },
+  ];
+  const juniorOffline = await readConsistentCaseWithRetry({
+    caseId: "c-off",
+    expectedScopeKey: "uid-2:ws-A",
+    getActiveScopeKey: () => "uid-2:ws-A",
+    getEpoch: () => 5,
+    readServerCase: async () => ({ serverCase: null, fromCache: true }),
+    readOutbox: async () => offlineAdd,
+    assertScopeAndRole: () => ({ isSenior: false }),
+  });
+  assert.equal(juniorOffline.attempts, 1);
+  assert.equal(juniorOffline.fromCache, true);
+  assert.equal(juniorOffline.caseData?.clientName, "Offline Case");
+  assert.equal("fee" in (juniorOffline.caseData ?? {}), false);
+  assert.equal("feesPaid" in (juniorOffline.caseData ?? {}), false);
+});
+
+test("auth recovery & listener safety: one-shot token refresh, no infinite loops, and listener error callbacks", async () => {
+  // 1. Permission-denied classification never masks auth rejections as offline errors
+  assert.equal(isFirestorePermissionDeniedError({ code: "permission-denied" }), true);
+  assert.equal(isFirestorePermissionDeniedError({ code: "firestore/permission-denied" }), true);
+  assert.equal(
+    isFirestorePermissionDeniedError(new Error("Missing or insufficient permissions.")),
+    true
+  );
+  assert.equal(isFirestorePermissionDeniedError({ code: "unavailable" }), false);
+
+  const permClass = classifyFirestoreListenerError({ code: "permission-denied" });
+  assert.equal(permClass.isPermissionDenied, true);
+  assert.equal(permClass.message, PERMISSION_DENIED_SESSION_MESSAGE);
+
+  const netClass = classifyFirestoreListenerError({ code: "unavailable" });
+  assert.equal(netClass.isPermissionDenied, false);
+  assert.equal(netClass.message, LISTENER_SYNC_ERROR_MESSAGE);
+
+  // 2. One-shot token refresh guard executes getIdToken(true) at most once per auth cycle
+  const guard = createOneShotAuthRefreshGuard();
+  let refreshCalls = 0;
+  const first = await guard.tryRefreshOnce(async () => {
+    refreshCalls += 1;
+  });
+  assert.deepEqual(first, { attemptedNow: true, refreshed: true });
+  assert.equal(refreshCalls, 1);
+  assert.equal(guard.hasAttempted(), true);
+
+  // Subsequent permission-denied after refresh does NOT trigger another refresh (no infinite loop)
+  const second = await guard.tryRefreshOnce(async () => {
+    refreshCalls += 1;
+  });
+  assert.deepEqual(second, { attemptedNow: false, refreshed: false });
+  assert.equal(refreshCalls, 1);
+
+  // Resetting on user change allows a fresh one-shot refresh for the new session
+  guard.reset();
+  assert.equal(guard.hasAttempted(), false);
+  const failedRefresh = await guard.tryRefreshOnce(async () => {
+    refreshCalls += 1;
+    throw new Error("auth/network-request-failed");
+  });
+  assert.deepEqual(failedRefresh, { attemptedNow: true, refreshed: false });
+  assert.equal(refreshCalls, 2);
+
+  // 3. Verify AuthProvider & DataProvider wire onError callbacks and never retry writes on permission-denied
+  const authSrc = fs.readFileSync(path.resolve(process.cwd(), "src/lib/auth.tsx"), "utf8");
+  assert.match(authSrc, /runReadPermissionDeniedRecovery/);
+  assert.match(authSrc, /createOneShotAuthRefreshGuard/);
+  assert.match(authSrc, /u\.getIdToken\(true\)/);
+
+  const storeSrc = fs.readFileSync(path.resolve(process.cwd(), "src/lib/store.tsx"), "utf8");
+  assert.match(storeSrc, /subscribeToUserWorkspaceLink\([\s\S]*?\(err\) => \{\s*handleReadPermissionDenied\(err\);/);
+  assert.match(storeSrc, /subscribeToIncomingInvitations\([\s\S]*?\(err\) => \{\s*handleReadPermissionDenied\(err\);/);
+  assert.match(storeSrc, /onSnapshot\(actQ,[\s\S]*?\(err\) => \{\s*if \(!isScopeCallbackValid/);
+  assert.match(storeSrc, /handleReadPermissionDenied\(err,\s*\{/);
+});
+
+test("write notifications: accurate server-confirmed vs offline pending-sync toasts and delete existence guard", () => {
+  // 1. Server-confirmed fee save
+  assert.deepEqual(
+    getWriteSuccessToastContent("fees", { queuedOffline: false }, "Rao"),
+    {
+      type: "success",
+      title: "Fees saved",
+      description: "Rao's fees were updated.",
+    }
+  );
+
+  // 2. Offline queued fee save warns pending sync instead of claiming server confirmation
+  assert.deepEqual(
+    getWriteSuccessToastContent("fees", { queuedOffline: true }, "Rao"),
+    {
+      type: "warning",
+      title: "Fees saved locally (pending sync)",
+      description: "Rao's fee changes are queued locally and will sync when online.",
+    }
+  );
+
+  // 3. Server-confirmed vs offline queued case deletion
+  assert.deepEqual(
+    getWriteSuccessToastContent("case_delete", { queuedOffline: false }),
+    {
+      type: "success",
+      title: "Case Deleted",
+    }
+  );
+  assert.deepEqual(
+    getWriteSuccessToastContent("case_delete", { queuedOffline: true }),
+    {
+      type: "warning",
+      title: "Case removed locally (pending sync)",
+      description: "Case deletion is queued locally and will sync when online.",
+    }
+  );
+
+  // 4. Verify store deleteCase throws if server doc does not exist, and pages use getWriteSuccessToastContent
+  const storeSrc = fs.readFileSync(path.resolve(process.cwd(), "src/lib/store.tsx"), "utf8");
+  assert.match(storeSrc, /if \(!snap\.exists\(\)\)\s*\{\s*throw new Error\('This case could not be found on the server\.'\);\s*\}/);
+
+  const feesSrc = fs.readFileSync(path.resolve(process.cwd(), "src/app/fees/page.tsx"), "utf8");
+  assert.match(feesSrc, /getWriteSuccessToastContent\('fees',\s*outcome/);
+
+  const caseSrc = fs.readFileSync(path.resolve(process.cwd(), "src/app/case/page.tsx"), "utf8");
+  assert.match(caseSrc, /getWriteSuccessToastContent\('case_delete',\s*outcome\)/);
+});
+
+test("follow-up remediation: concurrent recovery, stale user switch, retry-after-refresh failure, fee error classification, and ambiguous ack conflict safety", async () => {
+  // 1. Concurrent tryRefreshOnce calls share a single in-flight refresh
+  const sharedGuard = createOneShotAuthRefreshGuard();
+  let sharedRefreshCount = 0;
+  let releaseRefresh!: () => void;
+  const refreshGate = new Promise<void>((resolve) => {
+    releaseRefresh = resolve;
+  });
+
+  const p1 = sharedGuard.tryRefreshOnce(async () => {
+    sharedRefreshCount += 1;
+    await refreshGate;
+  });
+  const p2 = sharedGuard.tryRefreshOnce(async () => {
+    sharedRefreshCount += 1;
+    await refreshGate;
+  });
+  const p3 = sharedGuard.tryRefreshOnce(async () => {
+    sharedRefreshCount += 1;
+    await refreshGate;
+  });
+
+  releaseRefresh();
+  const [r1, r2, r3] = await Promise.all([p1, p2, p3]);
+  assert.equal(sharedRefreshCount, 1);
+  assert.deepEqual(r1, { attemptedNow: true, refreshed: true });
+  assert.deepEqual(r2, { attemptedNow: false, refreshed: true });
+  assert.deepEqual(r3, { attemptedNow: false, refreshed: true });
+
+  // 2. Concurrent listener recovery: primary triggers authRecovery once, concurrent finance triggers financeRetry, ZERO false session errors
+  const concurrentGuard = createOneShotAuthRefreshGuard();
+  let concRefreshCount = 0;
+  let authRecoveryCount = 0;
+  let financeRetryCount = 0;
+  const sessionErrors: string[] = [];
+  let releaseConc!: () => void;
+  const concGate = new Promise<void>((resolve) => {
+    releaseConc = resolve;
+  });
+
+  const casesRec = runReadPermissionDeniedRecovery({
+    error: { code: "permission-denied" },
+    guard: concurrentGuard,
+    initiatingUid: "uid-A",
+    getCurrentUid: () => "uid-A",
+    refreshToken: async () => {
+      concRefreshCount += 1;
+      await concGate;
+    },
+    onAuthRecovery: () => {
+      authRecoveryCount += 1;
+    },
+    onFinanceRetry: () => {
+      financeRetryCount += 1;
+    },
+    onSessionError: (msg) => {
+      sessionErrors.push(msg);
+    },
+  });
+  const financesRec = runReadPermissionDeniedRecovery({
+    error: { code: "firestore/permission-denied" },
+    guard: concurrentGuard,
+    initiatingUid: "uid-A",
+    getCurrentUid: () => "uid-A",
+    isFinance: true,
+    refreshToken: async () => {
+      concRefreshCount += 1;
+      await concGate;
+    },
+    onAuthRecovery: () => {
+      authRecoveryCount += 1;
+    },
+    onFinanceRetry: () => {
+      financeRetryCount += 1;
+    },
+    onSessionError: (msg) => {
+      sessionErrors.push(msg);
+    },
+  });
+
+  releaseConc();
+  const [casesOutcome, financesOutcome] = await Promise.all([casesRec, financesRec]);
+  assert.equal(concRefreshCount, 1);
+  assert.equal(casesOutcome, "refreshed_primary");
+  assert.equal(financesOutcome, "refreshed_concurrent");
+  assert.equal(authRecoveryCount, 1);
+  assert.equal(financeRetryCount, 1);
+  assert.equal(sessionErrors.length, 0);
+
+  // 3. Refresh succeeds, then re-subscribed listener fails again with permission-denied -> NO infinite loop, surfaces session error
+  const secondCycleOutcome = await runReadPermissionDeniedRecovery({
+    error: { code: "permission-denied" },
+    guard: concurrentGuard,
+    initiatingUid: "uid-A",
+    getCurrentUid: () => "uid-A",
+    isFinance: true,
+    refreshToken: async () => {
+      concRefreshCount += 1;
+    },
+    onAuthRecovery: () => {
+      authRecoveryCount += 1;
+    },
+    onFinanceRetry: () => {
+      financeRetryCount += 1;
+    },
+    onSessionError: (msg) => {
+      sessionErrors.push(msg);
+    },
+  });
+  assert.equal(concRefreshCount, 1);
+  assert.equal(secondCycleOutcome, "session_error");
+  assert.equal(authRecoveryCount, 1);
+  assert.equal(financeRetryCount, 1);
+  assert.deepEqual(sessionErrors, [PERMISSION_DENIED_SESSION_MESSAGE]);
+
+  // 4. User switch / sign-out while refresh is pending: stale callback never mutates new user's session
+  const switchGuard = createOneShotAuthRefreshGuard();
+  let currentUid: string | null = "uid-A";
+  let releaseSwitch!: () => void;
+  const switchGate = new Promise<void>((resolve) => {
+    releaseSwitch = resolve;
+  });
+  let newSessionSideEffects = 0;
+
+  const stalePromise = runReadPermissionDeniedRecovery({
+    error: { code: "permission-denied" },
+    guard: switchGuard,
+    initiatingUid: "uid-A",
+    getCurrentUid: () => currentUid,
+    isFinance: true,
+    refreshToken: async () => {
+      await switchGate;
+      throw new Error("stale token refresh failed");
+    },
+    onAuthRecovery: () => {
+      newSessionSideEffects += 1;
+    },
+    onFinanceRetry: () => {
+      newSessionSideEffects += 1;
+    },
+    onSessionError: () => {
+      newSessionSideEffects += 1;
+    },
+  });
+
+  // Switch to uid-B (and reset guard as store.tsx does on userUid change) before uid-A refresh settles
+  currentUid = "uid-B";
+  switchGuard.reset();
+  releaseSwitch();
+  assert.equal(await stalePromise, "stale_user");
+  assert.equal(newSessionSideEffects, 0);
+
+  // Also verify sign-out (currentUid -> null) discards stale callback
+  const signOutGuard = createOneShotAuthRefreshGuard();
+  currentUid = "uid-B";
+  let releaseSignOut!: () => void;
+  const signOutGate = new Promise<void>((resolve) => {
+    releaseSignOut = resolve;
+  });
+  const signOutPromise = runReadPermissionDeniedRecovery({
+    error: { code: "permission-denied" },
+    guard: signOutGuard,
+    initiatingUid: "uid-B",
+    getCurrentUid: () => currentUid,
+    refreshToken: async () => {
+      await signOutGate;
+    },
+    onAuthRecovery: () => {
+      newSessionSideEffects += 1;
+    },
+    onSessionError: () => {
+      newSessionSideEffects += 1;
+    },
+  });
+  currentUid = null;
+  signOutGuard.reset();
+  releaseSignOut();
+  assert.equal(await signOutPromise, "stale_user");
+  assert.equal(newSessionSideEffects, 0);
+
+  // 5. Membership listener wires handleReadPermissionDenied and authRecoveryNonce
+  const storeSrc = fs.readFileSync(path.resolve(process.cwd(), "src/lib/store.tsx"), "utf8");
+  assert.match(
+    storeSrc,
+    /subscribeToOwnMembership\([\s\S]*?handleReadPermissionDenied\(err,\s*\{[\s\S]*?onNonPermissionError:\s*\(\)\s*=>\s*\{\s*setActiveMembership\(null\);\s*\},?\s*\}\);[\s\S]*?\[userUid,\s*workspaceLinkRole,\s*workspaceLinkId,\s*authRecoveryNonce,\s*handleReadPermissionDenied\]/
+  );
+
+  // 6. Fee error classification handles both permission-denied and firestore/permission-denied
+  const expectedPermMsg =
+    "Your account cannot update this case. Check the deployed Firestore rules and try again.";
+  assert.equal(getFeeSaveErrorMessage({ code: "permission-denied" }), expectedPermMsg);
+  assert.equal(getFeeSaveErrorMessage({ code: "firestore/permission-denied" }), expectedPermMsg);
+  assert.equal(
+    getFeeSaveErrorMessage(new Error("Missing or insufficient permissions.")),
+    expectedPermMsg
+  );
+  assert.equal(getFeeSaveErrorMessage(new Error("Custom save failure")), "Custom save failure");
+  assert.equal(
+    getFeeSaveErrorMessage({ code: "unavailable" }),
+    "The save failed (unavailable). Check your connection and try again."
+  );
+
+  // 7. Mobile & desktop fee-save handlers preserve draft/editor state on error and only clear on success
+  const feesSrc = fs.readFileSync(path.resolve(process.cwd(), "src/app/fees/page.tsx"), "utf8");
+  assert.match(
+    feesSrc,
+    /const outcome = await updateCase\(caseData\.id,\s*\{\s*fee,\s*feesPaid\s*\}\);\s*clearFeeDraft\(caseData\.id\);\s*setEditing\(false\);\s*toast\.add\(getWriteSuccessToastContent\('fees',\s*outcome,\s*caseData\.clientName\)\);\s*\}\s*catch\s*\(error:\s*unknown\)\s*\{\s*toast\.add\(\{\s*type:\s*'error',\s*title:\s*'Could not save fees',\s*description:\s*getFeeSaveError\(error\)\s*\}\);/
+  );
+  assert.match(
+    feesSrc,
+    /const outcome = await updateCase\(c\.id,\s*\{\s*fee,\s*feesPaid\s*\}\);\s*clearFeeDraft\(c\.id\);\s*setEditingId\(null\);\s*setAgreedDraft\(''\);\s*setPaidDraft\(''\);\s*toast\.add\(getWriteSuccessToastContent\('fees',\s*outcome,\s*c\.clientName\)\);\s*\}\s*catch\s*\(error:\s*unknown\)\s*\{\s*toast\.add\(\{\s*type:\s*'error',\s*title:\s*'Could not save fees',\s*description:\s*getFeeSaveError\(error\)\s*\}\);/
+  );
+
+  // 8. Ambiguous write acknowledgement queued to outbox detects conflict safely on replay when server already advanced
+  const serverAfterLostAck = {
+    id: "c-ambig",
+    clientName: "Ambiguous Client",
+    caseNumber: "90/2026",
+    court: "High Court",
+    status: "Active" as const,
+    ownerId: "ws-1",
+    members: {},
+    memberIds: [],
+    createdAt: "2026-01-01T00:00:00.000Z",
+    updatedAt: "2026-01-02T10:00:00.000Z",
+    deletedAt: null,
+    notes: "Original",
+  };
+  // Queued updateCase with older baseUpdatedAtIso flags conflict instead of blind overwrite
+  assert.equal(
+    hasConflictingChanges(
+      serverAfterLostAck,
+      { notes: "Edited offline after lost ack" },
+      "2026-01-01T09:00:00.000Z"
+    ),
+    true
+  );
+  // Finance conflict detection when server finance updatedAt advanced after lost ack
+  assert.equal(
+    hasConflictingFinanceChanges(
+      { caseId: "c-ambig", fee: 10000, feesPaid: 5000, updatedAt: "2026-01-02T10:00:00.000Z" },
+      { feesPaid: 6000 },
+      "2026-01-01T09:00:00.000Z"
+    ),
+    true
+  );
 });

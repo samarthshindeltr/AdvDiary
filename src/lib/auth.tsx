@@ -22,6 +22,10 @@ import {
   saveLocalProfilePhoto,
   subscribeToLocalProfilePhotoChanges,
 } from "@/lib/profile-photo";
+import {
+  createOneShotAuthRefreshGuard,
+  runReadPermissionDeniedRecovery,
+} from "@/lib/sync";
 
 interface AuthCtx {
   user: User | null;
@@ -98,21 +102,41 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           u.uid,
           () => { void loadLocalPhoto(u.uid, currentGeneration); }
         );
-        unsubscribeProfile = onSnapshot(
-          doc(db, "profiles", u.uid),
-          (profile) => {
-            const savedName = profile.data()?.displayName;
-            setDisplayName(
-              typeof savedName === "string" && savedName.trim()
-                ? savedName
-                : u.displayName || "Advocate"
-            );
-            setProfileError(null);
-          },
-          () => {
-            setProfileError("Could not sync your profile. Check your connection and reload.");
-          }
-        );
+        const profileRefreshGuard = createOneShotAuthRefreshGuard();
+        const attachProfileListener = () => {
+          unsubscribeProfile?.();
+          unsubscribeProfile = onSnapshot(
+            doc(db, "profiles", u.uid),
+            (profile) => {
+              const savedName = profile.data()?.displayName;
+              setDisplayName(
+                typeof savedName === "string" && savedName.trim()
+                  ? savedName
+                  : u.displayName || "Advocate"
+              );
+              setProfileError(null);
+            },
+            (error) => {
+              void runReadPermissionDeniedRecovery({
+                error,
+                guard: profileRefreshGuard,
+                initiatingUid: u.uid,
+                getCurrentUid: () => (profileGeneration === currentGeneration ? u.uid : null),
+                refreshToken: () => u.getIdToken(true),
+                onAuthRecovery: () => {
+                  attachProfileListener();
+                },
+                onSessionError: (message) => {
+                  setProfileError(message);
+                },
+                onNonPermissionError: () => {
+                  setProfileError("Could not sync your profile. Check your connection and reload.");
+                },
+              });
+            }
+          );
+        };
+        attachProfileListener();
       } else {
         setDisplayName("Advocate");
       }

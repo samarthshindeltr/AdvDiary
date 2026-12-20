@@ -1268,3 +1268,586 @@ export function buildCasesPageResult<TSnap>(args: {
     scopeKey: args.scopeKey,
   };
 }
+
+export interface ReconcileCaseWithOutboxResult {
+  caseData: Case | null;
+  isDeleted: boolean;
+  unresolvedConflicts: SyncConflict[];
+}
+
+export interface ApplyOutboxToCasesPageResult {
+  cases: Case[];
+  removedIds: string[];
+  unresolvedConflicts: SyncConflict[];
+}
+
+function applySingleCaseMutationStep(args: {
+  caseId: string;
+  current: Case | null;
+  mutation: OutboxMutation;
+  hearingMap: Map<string, Hearing>;
+  affectedHearingCases: Set<string>;
+  explicitNextDateCases: Set<string>;
+  allowAddCase: boolean;
+}): Case | null {
+  const { caseId, mutation: m, hearingMap, affectedHearingCases, explicitNextDateCases, allowAddCase } = args;
+  let current = args.current;
+
+  if (m.kind === "addCase") {
+    if (allowAddCase && m.payload.id === caseId) {
+      current = { ...m.payload };
+      if (m.hasInitialHearing && m.payload.nextHearingDate) {
+        const hId = makeInitialHearingId(m.payload.id, m.payload.nextHearingDate);
+        if (!hearingMap.has(hId)) {
+          hearingMap.set(hId, {
+            id: hId,
+            ownerId: m.payload.ownerId,
+            caseId: m.payload.id,
+            date: m.payload.nextHearingDate,
+            completed: false,
+            createdAt: m.createdAtIso,
+            updatedAt: m.createdAtIso,
+          });
+        }
+      }
+    }
+  } else if (m.kind === "updateCase" && m.targetId === caseId) {
+    if ("nextHearingDate" in m.patch) {
+      explicitNextDateCases.add(caseId);
+    }
+    if (current) {
+      const isExplicitRestore = "deletedAt" in m.patch && m.patch.deletedAt === null;
+      const merged: Case = {
+        ...current,
+        ...m.patch,
+        updatedAt: m.createdAtIso,
+      };
+      // Prevent non-restore updates from accidentally clearing an existing deletedAt marker.
+      if (current.deletedAt && !isExplicitRestore) {
+        merged.deletedAt = current.deletedAt;
+      }
+      current = merged;
+    }
+  } else if (m.kind === "deleteCase" && m.targetId === caseId) {
+    if (current) {
+      current = {
+        ...current,
+        deletedAt: m.deletedAtIso,
+        updatedAt: m.deletedAtIso,
+      };
+    }
+  } else if (m.kind === "addHearing" && m.caseId === caseId) {
+    const targetId = normalizeOutboxHearingTargetId(m.caseId, m.targetId);
+    hearingMap.set(targetId, { ...m.payload, id: targetId });
+    affectedHearingCases.add(caseId);
+  } else if (m.kind === "updateHearing" && m.caseId === caseId) {
+    const targetId = normalizeOutboxHearingTargetId(m.caseId, m.targetId);
+    const existing = hearingMap.get(targetId);
+    if (existing) {
+      hearingMap.set(targetId, { ...existing, ...m.patch, id: targetId, updatedAt: m.createdAtIso });
+    }
+    affectedHearingCases.add(caseId);
+  } else if (m.kind === "deleteHearing" && m.caseId === caseId) {
+    const targetId = normalizeOutboxHearingTargetId(m.caseId, m.targetId);
+    hearingMap.delete(targetId);
+    affectedHearingCases.add(caseId);
+  }
+
+  return current;
+}
+
+function recomputeNextHearingDateFromMap(caseId: string, hearingMap: Map<string, Hearing>): string | null {
+  return (
+    [...hearingMap.values()]
+      .filter((h) => h.caseId === caseId && !h.completed)
+      .sort((a, b) => a.date.localeCompare(b.date))[0]?.date ?? null
+  );
+}
+
+/** Reconcile a single fetched case (or offline addCase) with pending outbox mutations without mutating inputs. */
+export function reconcileCaseWithOutbox(args: {
+  caseId: string;
+  serverCase: Case | null;
+  baseHearings?: readonly Hearing[];
+  outbox: readonly OutboxMutation[];
+  conflicts?: readonly SyncConflict[];
+  isSenior: boolean;
+  expectedScopeKey?: string;
+  activeScopeKey?: string | null;
+}): ReconcileCaseWithOutboxResult {
+  if (args.expectedScopeKey !== undefined && args.activeScopeKey !== args.expectedScopeKey) {
+    throw new Error("Workspace changed while reconciling case.");
+  }
+
+  const cleanId = validateCaseLookupId(args.caseId);
+  let current: Case | null = args.serverCase ? { ...args.serverCase } : null;
+  const hearingMap = new Map<string, Hearing>(
+    (args.baseHearings ?? [])
+      .filter((h) => h.caseId === cleanId)
+      .map((h) => [h.id, { ...h }])
+  );
+  const affectedHearingCases = new Set<string>();
+  const explicitNextDateCases = new Set<string>();
+
+  for (const m of args.outbox) {
+    current = applySingleCaseMutationStep({
+      caseId: cleanId,
+      current,
+      mutation: m,
+      hearingMap,
+      affectedHearingCases,
+      explicitNextDateCases,
+      allowAddCase: true,
+    });
+  }
+
+  if (current && !current.deletedAt && affectedHearingCases.has(cleanId) && !explicitNextDateCases.has(cleanId)) {
+    current = {
+      ...current,
+      nextHearingDate: recomputeNextHearingDateFromMap(cleanId, hearingMap),
+    };
+  }
+
+  const unresolvedConflicts = (args.conflicts ?? []).filter((c) => c.caseId === cleanId);
+  const isDeleted = Boolean(current?.deletedAt);
+  if (!current || isDeleted) {
+    return {
+      caseData: null,
+      isDeleted,
+      unresolvedConflicts,
+    };
+  }
+
+  return {
+    caseData: args.isSenior ? current : stripLegacyCaseFees(current),
+    isDeleted: false,
+    unresolvedConflicts,
+  };
+}
+
+/**
+ * Reconcile an already-fetched Firestore page with pending outbox mutations in place.
+ * Does not insert un-fetched addCase records into arbitrary pages or re-sort globally.
+ */
+export function applyOutboxOverlayToCasesPage(args: {
+  pageCases: readonly Case[];
+  baseHearings?: readonly Hearing[];
+  outbox: readonly OutboxMutation[];
+  conflicts?: readonly SyncConflict[];
+  isSenior: boolean;
+  expectedScopeKey?: string;
+  activeScopeKey?: string | null;
+}): ApplyOutboxToCasesPageResult {
+  if (args.expectedScopeKey !== undefined && args.activeScopeKey !== args.expectedScopeKey) {
+    throw new Error("Workspace changed while reconciling cases page.");
+  }
+
+  const pageIds = new Set(args.pageCases.map((c) => c.id));
+  const hearingMap = new Map<string, Hearing>(
+    (args.baseHearings ?? [])
+      .filter((h) => pageIds.has(h.caseId))
+      .map((h) => [h.id, { ...h }])
+  );
+  const affectedHearingCases = new Set<string>();
+  const explicitNextDateCases = new Set<string>();
+  const caseMap = new Map<string, Case>(args.pageCases.map((c) => [c.id, { ...c }]));
+
+  for (const m of args.outbox) {
+    const targetCaseId =
+      m.kind === "addCase" || m.kind === "updateCase" || m.kind === "deleteCase"
+        ? m.targetId
+        : m.caseId;
+    if (!pageIds.has(targetCaseId)) continue;
+
+    const updated = applySingleCaseMutationStep({
+      caseId: targetCaseId,
+      current: caseMap.get(targetCaseId) ?? null,
+      mutation: m,
+      hearingMap,
+      affectedHearingCases,
+      explicitNextDateCases,
+      allowAddCase: false,
+    });
+    if (updated) {
+      caseMap.set(targetCaseId, updated);
+    }
+  }
+
+  const cases: Case[] = [];
+  const removedIds: string[] = [];
+
+  for (const original of args.pageCases) {
+    let resolved = caseMap.get(original.id) ?? { ...original };
+    if (!resolved.deletedAt && affectedHearingCases.has(original.id) && !explicitNextDateCases.has(original.id)) {
+      resolved = {
+        ...resolved,
+        nextHearingDate: recomputeNextHearingDateFromMap(original.id, hearingMap),
+      };
+    }
+    if (resolved.deletedAt) {
+      removedIds.push(original.id);
+      continue;
+    }
+    cases.push(args.isSenior ? resolved : stripLegacyCaseFees(resolved));
+  }
+
+  const unresolvedConflicts = (args.conflicts ?? []).filter((c) => pageIds.has(c.caseId));
+  return {
+    cases,
+    removedIds,
+    unresolvedConflicts,
+  };
+}
+
+export type CaseFallbackResultState =
+  | {
+      status: "ready";
+      caseId: string;
+      scopeKey: string;
+      retryNonce: number;
+      caseData: Case | null;
+    }
+  | {
+      status: "error";
+      caseId: string;
+      scopeKey: string;
+      retryNonce: number;
+      errorMessage: string;
+    };
+
+export interface ResolvedCaseDetailState {
+  phase: "loading" | "ready" | "not_found" | "error";
+  caseData: Case | null;
+  errorMessage: string | null;
+  shouldFetchFallback: boolean;
+}
+
+/** Resolve CaseDetailPage state by preferring synchronous storeCase and validating fallback scope/caseId/retryNonce. */
+export function resolveCaseDetailState(args: {
+  caseId: string;
+  activeScopeKey: string;
+  retryNonce: number;
+  storeCase: Case | undefined;
+  fallbackState: CaseFallbackResultState | null;
+  isSenior: boolean;
+}): ResolvedCaseDetailState {
+  if (!args.caseId) {
+    return {
+      phase: "loading",
+      caseData: null,
+      errorMessage: null,
+      shouldFetchFallback: false,
+    };
+  }
+
+  if (args.storeCase && !args.storeCase.deletedAt) {
+    return {
+      phase: "ready",
+      caseData: args.isSenior ? args.storeCase : stripLegacyCaseFees(args.storeCase),
+      errorMessage: null,
+      shouldFetchFallback: false,
+    };
+  }
+
+  if (!args.activeScopeKey) {
+    return {
+      phase: "loading",
+      caseData: null,
+      errorMessage: null,
+      shouldFetchFallback: false,
+    };
+  }
+
+  const matchesCurrentRequest =
+    args.fallbackState !== null &&
+    args.fallbackState.caseId === args.caseId &&
+    args.fallbackState.scopeKey === args.activeScopeKey &&
+    args.fallbackState.retryNonce === args.retryNonce;
+
+  if (!matchesCurrentRequest || !args.fallbackState) {
+    return {
+      phase: "loading",
+      caseData: null,
+      errorMessage: null,
+      shouldFetchFallback: true,
+    };
+  }
+
+  if (args.fallbackState.status === "error") {
+    return {
+      phase: "error",
+      caseData: null,
+      errorMessage: args.fallbackState.errorMessage,
+      shouldFetchFallback: false,
+    };
+  }
+
+  if (!args.fallbackState.caseData || args.fallbackState.caseData.deletedAt) {
+    return {
+      phase: "not_found",
+      caseData: null,
+      errorMessage: null,
+      shouldFetchFallback: false,
+    };
+  }
+
+  return {
+    phase: "ready",
+    caseData: args.isSenior
+      ? args.fallbackState.caseData
+      : stripLegacyCaseFees(args.fallbackState.caseData),
+    errorMessage: null,
+    shouldFetchFallback: false,
+  };
+}
+
+export const DEFAULT_CASE_READ_MAX_ATTEMPTS = 3;
+export const CASE_READ_CONSISTENCY_ERROR =
+  "Case data changed while loading. Please retry.";
+
+/**
+ * Execute a bounded consistent single-case read across Firestore + outbox.
+ * Discards and retries if syncMutationEpoch or flush state changes mid-read.
+ */
+export async function readConsistentCaseWithRetry(args: {
+  caseId: string;
+  baseHearings?: readonly Hearing[];
+  conflicts?: readonly SyncConflict[];
+  expectedScopeKey: string;
+  getActiveScopeKey: () => string | null;
+  getEpoch: () => number;
+  isFlushing?: () => boolean;
+  readServerCase: () => Promise<{ serverCase: Case | null; fromCache: boolean }>;
+  readOutbox: () => Promise<OutboxMutation[]>;
+  assertScopeAndRole: () => { isSenior: boolean };
+  maxAttempts?: number;
+}): Promise<{ caseData: Case | null; fromCache: boolean; attempts: number }> {
+  const maxAttempts = args.maxAttempts ?? DEFAULT_CASE_READ_MAX_ATTEMPTS;
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    const epochBefore = args.getEpoch();
+    const flushingBefore = args.isFlushing ? args.isFlushing() : false;
+
+    const { serverCase, fromCache } = await args.readServerCase();
+    const freshOutbox = await args.readOutbox();
+    const { isSenior } = args.assertScopeAndRole();
+
+    const flushingAfter = args.isFlushing ? args.isFlushing() : false;
+    const epochAfter = args.getEpoch();
+
+    if (!flushingBefore && !flushingAfter && epochBefore === epochAfter) {
+      const reconciled = reconcileCaseWithOutbox({
+        caseId: args.caseId,
+        serverCase,
+        baseHearings: args.baseHearings,
+        outbox: freshOutbox,
+        conflicts: args.conflicts,
+        isSenior,
+        expectedScopeKey: args.expectedScopeKey,
+        activeScopeKey: args.getActiveScopeKey(),
+      });
+      return {
+        caseData: reconciled.caseData,
+        fromCache,
+        attempts: attempt,
+      };
+    }
+  }
+
+  throw new Error(CASE_READ_CONSISTENCY_ERROR);
+}
+
+export const PERMISSION_DENIED_SESSION_MESSAGE =
+  "Your sign-in session expired or lacks permission. Please sign out and sign in again.";
+
+export const LISTENER_SYNC_ERROR_MESSAGE =
+  "Could not sync data. Check your connection and reload.";
+
+export function isFirestorePermissionDeniedError(error: unknown): boolean {
+  if (!error || typeof error !== "object") {
+    return false;
+  }
+  const code =
+    "code" in error && typeof (error as { code?: unknown }).code === "string"
+      ? (error as { code: string }).code.toLowerCase()
+      : "";
+  if (code === "permission-denied" || code === "firestore/permission-denied") {
+    return true;
+  }
+  const message =
+    "message" in error && typeof (error as { message?: unknown }).message === "string"
+      ? (error as { message: string }).message.toLowerCase()
+      : "";
+  return (
+    message.includes("permission-denied") ||
+    message.includes("missing or insufficient permissions")
+  );
+}
+
+export function classifyFirestoreListenerError(error: unknown): {
+  isPermissionDenied: boolean;
+  message: string;
+} {
+  const isPermissionDenied = isFirestorePermissionDeniedError(error);
+  return {
+    isPermissionDenied,
+    message: isPermissionDenied
+      ? PERMISSION_DENIED_SESSION_MESSAGE
+      : LISTENER_SYNC_ERROR_MESSAGE,
+  };
+}
+
+export interface OneShotAuthRefreshGuard {
+  tryRefreshOnce: (
+    refreshFn: () => Promise<unknown>
+  ) => Promise<{ attemptedNow: boolean; refreshed: boolean }>;
+  hasAttempted: () => boolean;
+  reset: () => void;
+}
+
+/**
+ * Coordinates at most one forced ID-token refresh per auth generation/error cycle
+ * so permission-denied listeners can recover once without infinite retry loops.
+ */
+export function createOneShotAuthRefreshGuard(): OneShotAuthRefreshGuard {
+  let attempted = false;
+  let inFlight: Promise<boolean> | null = null;
+
+  return {
+    async tryRefreshOnce(refreshFn) {
+      if (inFlight) {
+        const refreshed = await inFlight;
+        return { attemptedNow: false, refreshed };
+      }
+      if (attempted) {
+        return { attemptedNow: false, refreshed: false };
+      }
+      attempted = true;
+      inFlight = (async () => {
+        try {
+          await refreshFn();
+          return true;
+        } catch {
+          return false;
+        } finally {
+          inFlight = null;
+        }
+      })();
+      const refreshed = await inFlight;
+      return { attemptedNow: true, refreshed };
+    },
+    hasAttempted() {
+      return attempted;
+    },
+    reset() {
+      attempted = false;
+      inFlight = null;
+    },
+  };
+}
+
+export interface ReadPermissionDeniedRecoveryDeps {
+  error: unknown;
+  guard: OneShotAuthRefreshGuard;
+  initiatingUid: string | null;
+  getCurrentUid: () => string | null;
+  refreshToken: () => Promise<unknown>;
+  isFinance?: boolean;
+  onAuthRecovery?: () => void;
+  onFinanceRetry?: () => void;
+  onSessionError: (message: string) => void;
+  onNonPermissionError?: () => void;
+}
+
+export type ReadPermissionDeniedOutcome =
+  | "non_permission_error"
+  | "stale_user"
+  | "refreshed_primary"
+  | "refreshed_concurrent"
+  | "session_error";
+
+/**
+ * Coordinates one-shot forced token refresh for read listeners, ensuring concurrent
+ * callers share a successful refresh without falling through to session-error state,
+ * and discarding callbacks if the signed-in user changed or signed out mid-flight.
+ */
+export async function runReadPermissionDeniedRecovery(
+  deps: ReadPermissionDeniedRecoveryDeps
+): Promise<ReadPermissionDeniedOutcome> {
+  if (!isFirestorePermissionDeniedError(deps.error)) {
+    deps.onNonPermissionError?.();
+    return "non_permission_error";
+  }
+
+  if (!deps.initiatingUid) {
+    if (deps.getCurrentUid() === deps.initiatingUid) {
+      deps.onSessionError(PERMISSION_DENIED_SESSION_MESSAGE);
+    }
+    return "session_error";
+  }
+
+  const { attemptedNow, refreshed } = await deps.guard.tryRefreshOnce(deps.refreshToken);
+
+  if (deps.getCurrentUid() !== deps.initiatingUid) {
+    return "stale_user";
+  }
+
+  if (refreshed) {
+    if (attemptedNow) {
+      deps.onAuthRecovery?.();
+    }
+    if (deps.isFinance) {
+      deps.onFinanceRetry?.();
+    }
+    return attemptedNow ? "refreshed_primary" : "refreshed_concurrent";
+  }
+
+  deps.onSessionError(PERMISSION_DENIED_SESSION_MESSAGE);
+  return "session_error";
+}
+
+export interface MutationWriteOutcome {
+  queuedOffline: boolean;
+}
+
+export function getWriteSuccessToastContent(
+  kind: "fees" | "case_delete",
+  outcome?: MutationWriteOutcome,
+  clientName?: string
+): {
+  type: "success" | "warning";
+  title: string;
+  description?: string;
+} {
+  const queuedOffline = Boolean(outcome?.queuedOffline);
+  if (kind === "fees") {
+    if (queuedOffline) {
+      return {
+        type: "warning",
+        title: "Fees saved locally (pending sync)",
+        description: clientName
+          ? `${clientName}'s fee changes are queued locally and will sync when online.`
+          : "Fee changes are queued locally and will sync when online.",
+      };
+    }
+    return {
+      type: "success",
+      title: "Fees saved",
+      description: clientName
+        ? `${clientName}'s fees were updated.`
+        : "Fees were updated.",
+    };
+  }
+
+  if (queuedOffline) {
+    return {
+      type: "warning",
+      title: "Case removed locally (pending sync)",
+      description: "Case deletion is queued locally and will sync when online.",
+    };
+  }
+  return {
+    type: "success",
+    title: "Case Deleted",
+  };
+}
