@@ -72,6 +72,57 @@ export function isFeeDraftDirty(
   return agreedDraft !== origAgreed || paidDraft !== origPaid;
 }
 
+export interface FeeDraftSnapshot {
+  caseId: string;
+  agreedDraft: string;
+  paidDraft: string;
+}
+
+/** Return only workspace fee drafts that belong to active cases and genuinely differ from saved values. */
+export function getActiveDirtyWorkspaceDrafts<T extends FeeDraftSnapshot>(
+  workspaceDrafts: ReadonlyArray<T>,
+  cases: ReadonlyArray<Pick<Case, "id" | "fee" | "feesPaid" | "deletedAt">>
+): T[] {
+  if (workspaceDrafts.length === 0 || cases.length === 0) return [];
+  const activeCaseById = new Map<string, Pick<Case, "id" | "fee" | "feesPaid" | "deletedAt">>();
+  for (const c of cases) {
+    if (!c.deletedAt) {
+      activeCaseById.set(c.id, c);
+    }
+  }
+  return workspaceDrafts.filter((draft) => {
+    const activeCase = activeCaseById.get(draft.caseId);
+    if (!activeCase) return false;
+    return isFeeDraftDirty(activeCase.fee, activeCase.feesPaid, draft.agreedDraft, draft.paidDraft);
+  });
+}
+
+/** Return true when at least one active case has a genuinely dirty retained workspace fee draft. */
+export function hasActiveDirtyWorkspaceDrafts(
+  workspaceDrafts: ReadonlyArray<FeeDraftSnapshot>,
+  cases: ReadonlyArray<Pick<Case, "id" | "fee" | "feesPaid" | "deletedAt">>
+): boolean {
+  return getActiveDirtyWorkspaceDrafts(workspaceDrafts, cases).length > 0;
+}
+
+/**
+ * Determine whether opening a desktop fee row (Add/Edit) should prompt to discard unsaved edits.
+ * Prompts only when the currently open desktop row, a mobile card, or another active case's draft is genuinely dirty.
+ */
+export function shouldWarnOnFeeRowOpen(params: {
+  isDesktopDirty: boolean;
+  mobileDirtyIds: Record<string, boolean>;
+  workspaceDrafts: ReadonlyArray<FeeDraftSnapshot>;
+  cases: ReadonlyArray<Pick<Case, "id" | "fee" | "feesPaid" | "deletedAt">>;
+  targetCaseId: string;
+}): boolean {
+  if (params.isDesktopDirty) return true;
+  if (Object.values(params.mobileDirtyIds).some(Boolean)) return true;
+  return getActiveDirtyWorkspaceDrafts(params.workspaceDrafts, params.cases).some(
+    (draft) => draft.caseId !== params.targetCaseId
+  );
+}
+
 /** Format user-facing fee-save errors, normalizing all permission-denied variants. */
 export function getFeeSaveErrorMessage(error: unknown): string {
   if (isFirestorePermissionDeniedError(error)) {
