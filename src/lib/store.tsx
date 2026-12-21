@@ -34,7 +34,9 @@ import {
   buildCasesPageResult,
   canExportOfflineCompleteBackup,
   canSafelyCompleteRestoredHearing,
-  commitOutboxRemovalAndEnqueueRecalcAsync,
+  acknowledgeOutboxMutationAsync,
+  prepareOutboxReplayAsync,
+  runWithOutboxLock,
   createOneShotAuthRefreshGuard,
   enqueueAndVerifyPendingRecalcAsync,
   enqueueOutboxMutation,
@@ -68,7 +70,6 @@ import {
   resolveScopedData,
   saveCloudCacheAsync,
   saveConflicts,
-  saveOutboxAsync,
   savePendingCompletionsAsync,
   shouldRestoreFinanceRecord,
   stripLegacyCaseFees,
@@ -507,6 +508,7 @@ export function DataProvider({ children }: { children: ReactNode }) {
   const [outboxState, setOutboxState] = useState<ScopedSlice<OutboxMutation[]>>({ scopeKey: '', data: EMPTY_OUTBOX });
   const outboxRef = useRef<OutboxMutation[]>([]);
   const [conflictsState, setConflictsState] = useState<ScopedSlice<SyncConflict[]>>({ scopeKey: '', data: EMPTY_CONFLICTS });
+  const [recovering, setRecovering] = useState(false);
   const [queueReady, setQueueReady] = useState<{ scope: string; generation: number } | null>(null);
   const [checked, setChecked] = useState<ScopedSlice<string>>({ scopeKey: '', data: '' });
   const [loaded, setLoaded] = useState(false);
@@ -652,9 +654,8 @@ export function DataProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const syncScopedOutboxState = useCallback((nextQueue: OutboxMutation[], scopeKey: string) => {
-    if (storageScopeRef.current === scopeKey) {
-      outboxRef.current = nextQueue;
-    }
+    if (storageScopeRef.current !== scopeKey) return;
+    outboxRef.current = nextQueue;
     setOutbox(nextQueue, scopeKey);
   }, [setOutbox]);
 
@@ -746,8 +747,19 @@ export function DataProvider({ children }: { children: ReactNode }) {
     const actor = actorRef.current;
     // Query authoritative workspace hearings for this case; propagate error so nextHearingDate is never overwritten to null.
     const nextDate = await resolveNextHearingDateFromServer(caseId, async () => {
-      const hSnap = await getDocs(query(workspaceHearingsCol(wsId), where('caseId', '==', caseId)));
-      return hSnap.docs.map(d => docToHearing(d.id, d.data() as Record<string, unknown>));
+      const hearingsQuery = query(workspaceHearingsCol(wsId), where('caseId', '==', caseId));
+      // A reopened browser can briefly lack an active Firestore connection.
+      // Never infer an empty schedule from the local cache during recovery.
+      for (let attempt = 0; ; attempt++) {
+        try {
+          const snap = await getDocsFromServer(hearingsQuery);
+          return snap.docs.map(d => docToHearing(d.id, d.data() as Record<string, unknown>));
+        } catch (error) {
+          if (getFirestoreErrorCode(error) !== 'unavailable' || isOfflineBrowser() || attempt >= 2) throw error;
+          await new Promise(resolve => window.setTimeout(resolve, attempt === 0 ? 1000 : 4500));
+          if (workspaceIdRef.current !== wsId || isOfflineBrowser()) throw error;
+        }
+      }
     });
     await runTransaction(db, async (tx) => {
       const cRef = caseDoc(wsId, caseId);
@@ -793,11 +805,10 @@ export function DataProvider({ children }: { children: ReactNode }) {
   const queueMutation = useCallback(async (scopeKey: string, mutation: OutboxMutation): Promise<void> => {
     try {
       const nextQueue = await enqueueOutboxMutationDurableAsync<OutboxMutation>(scopeKey, mutation, {
-        inMemoryQueue: outboxRef.current,
         merge: enqueueOutboxMutation,
       });
-      outboxRef.current = nextQueue;
-      setOutbox(nextQueue);
+      if (storageScopeRef.current !== scopeKey) return;
+      syncScopedOutboxState(nextQueue, scopeKey);
       updateSyncStatus(isOfflineBrowser() ? 'offline' : 'pending');
     } catch (err) {
       const msg = err instanceof Error && err.message
@@ -807,7 +818,7 @@ export function DataProvider({ children }: { children: ReactNode }) {
       updateSyncStatus('failed');
       throw err instanceof Error ? err : new Error(msg);
     }
-  }, [updateSyncStatus, setOutbox]);
+  }, [updateSyncStatus, syncScopedOutboxState]);
 
   const buildReceiptDoc = (
     workspaceOwnerId: string,
@@ -863,47 +874,38 @@ export function DataProvider({ children }: { children: ReactNode }) {
     }
   }, []);
 
-  const flushOutbox = useCallback(async (wsId: string, scopeKey: string) => {
-    if (flushingRef.current || isOfflineBrowser()) return;
-    const queue = await loadOutboxAsync<OutboxMutation>(scopeKey);
+  const replayOutbox = useCallback(async (wsId: string, scopeKey: string) => {
+    if (storageScopeRef.current !== scopeKey || isOfflineBrowser()) return;
+    const queue = await prepareOutboxReplayAsync<OutboxMutation>(scopeKey);
+    if (storageScopeRef.current !== scopeKey) return;
+    syncScopedOutboxState(queue, scopeKey);
     const actor = actorRef.current;
-    if (queue.length === 0) {
-      try {
-        await recoverPendingCompletions(wsId, actor);
-        await retryPendingRecalculations(wsId, scopeKey);
-        await Promise.race([
-          waitForPendingWrites(db),
-          new Promise<void>((resolve) => window.setTimeout(resolve, 4000)),
-        ]);
-        if (storageScopeRef.current === scopeKey && pendingWriteSourcesRef.current.size === 0 && hasServerSnapshotRef.current) {
-          setSyncError(null);
-          updateSyncStatus('synced');
-        }
-      } catch (error: unknown) {
-        if (storageScopeRef.current === scopeKey) {
-          setSyncError(formatSyncErrorMessage(error));
-          updateSyncStatus(isOfflineBrowser() ? 'offline' : 'failed');
-        }
-      }
-      return;
-    }
-
-    flushingRef.current = true;
-    syncMutationEpochRef.current += 1;
-    if (storageScopeRef.current === scopeKey) {
+    if (queue.length > 0) {
       updateSyncStatus('syncing');
       setSyncError(null);
     }
 
-    let remaining = [...queue];
+    const acknowledge = async (id: string, recalcCaseId?: string) => {
+      const next = await acknowledgeOutboxMutationAsync<OutboxMutation>(scopeKey, id, recalcCaseId);
+      syncScopedOutboxState(next, scopeKey);
+    };
     const detectedConflicts = loadConflicts(scopeKey);
+    const persistConflicts = () => {
+      if (!saveConflicts(scopeKey, detectedConflicts)) {
+        throw new Error('Could not save a conflict on this device. The edit is still queued.');
+      }
+      if (storageScopeRef.current === scopeKey) setConflicts([...detectedConflicts], scopeKey);
+    };
+    let heldForReview = false;
 
     try {
       for (const item of queue) {
+        if (storageScopeRef.current !== scopeKey) return;
         if (isOfflineBrowser()) {
           throw new Error('Lost internet connection while synchronizing.');
         }
         if (isOutboxMutationExpiredForAutoReplay(item.createdAtIso, Date.now())) {
+          heldForReview = true;
           setSyncError(
             `Offline mutation (${item.kind}) from ${item.createdAtIso.slice(0, 10)} exceeded the automatic replay window and requires manual review.`
           );
@@ -974,8 +976,7 @@ export function DataProvider({ children }: { children: ReactNode }) {
                   mutationId: item.mutationId,
                 };
                 detectedConflicts.push(conflict);
-                saveConflicts(scopeKey, detectedConflicts);
-                setConflicts([...detectedConflicts], scopeKey);
+                persistConflicts();
                 toast.add({
                   type: 'error',
                   title: 'Sync conflict detected',
@@ -1020,8 +1021,7 @@ export function DataProvider({ children }: { children: ReactNode }) {
                   mutationId: item.mutationId,
                 };
                 detectedConflicts.push(fConflict);
-                saveConflicts(scopeKey, detectedConflicts);
-                setConflicts([...detectedConflicts], scopeKey);
+                persistConflicts();
                 toast.add({
                   type: 'error',
                   title: 'Financial sync conflict detected',
@@ -1061,8 +1061,7 @@ export function DataProvider({ children }: { children: ReactNode }) {
                 localPatch: { deletedAt: item.deletedAtIso },
                 mutationId: item.mutationId,
               });
-              saveConflicts(scopeKey, detectedConflicts);
-              setConflicts([...detectedConflicts], scopeKey);
+              persistConflicts();
             } else {
               throw err;
             }
@@ -1130,10 +1129,7 @@ export function DataProvider({ children }: { children: ReactNode }) {
               tx.set(r2Ref, buildReceiptDoc(wsId, compMutationId, 'restoreComplete', item.caseId, hId, actor.uid));
             });
           }
-          const nextRemaining = remaining.filter(m => m.mutationId !== item.mutationId);
-          await commitOutboxRemovalAndEnqueueRecalcAsync(scopeKey, item.caseId, nextRemaining);
-          remaining = nextRemaining;
-          syncScopedOutboxState(remaining, scopeKey);
+          await acknowledge(item.mutationId, item.caseId);
           continue;
         } else if (item.kind === 'updateHearing') {
           const hId = normalizeOutboxHearingTargetId(item.caseId, item.targetId);
@@ -1192,8 +1188,7 @@ export function DataProvider({ children }: { children: ReactNode }) {
                 mutationId: item.mutationId,
               };
               detectedConflicts.push(conflict);
-              saveConflicts(scopeKey, detectedConflicts);
-              setConflicts([...detectedConflicts], scopeKey);
+              persistConflicts();
               toast.add({
                 type: 'error',
                 title: 'Hearing sync conflict detected',
@@ -1203,14 +1198,7 @@ export function DataProvider({ children }: { children: ReactNode }) {
               throw err;
             }
           }
-          const nextRemaining = remaining.filter(m => m.mutationId !== item.mutationId);
-          if (committed) {
-            await commitOutboxRemovalAndEnqueueRecalcAsync(scopeKey, item.caseId, nextRemaining);
-          } else {
-            await saveOutboxAsync(scopeKey, nextRemaining);
-          }
-          remaining = nextRemaining;
-          syncScopedOutboxState(remaining, scopeKey);
+          await acknowledge(item.mutationId, committed ? item.caseId : undefined);
           continue;
         } else if (item.kind === 'deleteHearing') {
           const hId = normalizeOutboxHearingTargetId(item.caseId, item.targetId);
@@ -1256,8 +1244,7 @@ export function DataProvider({ children }: { children: ReactNode }) {
                 mutationId: item.mutationId,
               };
               detectedConflicts.push(conflict);
-              saveConflicts(scopeKey, detectedConflicts);
-              setConflicts([...detectedConflicts], scopeKey);
+              persistConflicts();
               toast.add({
                 type: 'error',
                 title: 'Hearing deletion conflict',
@@ -1267,31 +1254,25 @@ export function DataProvider({ children }: { children: ReactNode }) {
               throw err;
             }
           }
-          const nextRemaining = remaining.filter(m => m.mutationId !== item.mutationId);
-          if (committed) {
-            await commitOutboxRemovalAndEnqueueRecalcAsync(scopeKey, item.caseId, nextRemaining);
-          } else {
-            await saveOutboxAsync(scopeKey, nextRemaining);
-          }
-          remaining = nextRemaining;
-          syncScopedOutboxState(remaining, scopeKey);
+          await acknowledge(item.mutationId, committed ? item.caseId : undefined);
           continue;
         }
 
-        remaining = remaining.filter(m => m.mutationId !== item.mutationId);
-        await saveOutboxAsync(scopeKey, remaining);
-        syncScopedOutboxState(remaining, scopeKey);
+        await acknowledge(item.mutationId);
       }
 
+      // Do not run a second recovery on mount. An early empty query could
+      // remove the next-date retry just as a queued hearing was committed.
+      if (storageScopeRef.current !== scopeKey) return;
       await recoverPendingCompletions(wsId, actor);
       await retryPendingRecalculations(wsId, scopeKey);
 
-      await waitForPendingWrites(db);
-      if (storageScopeRef.current === scopeKey) {
-        if (pendingWriteSourcesRef.current.size === 0 && hasServerSnapshotRef.current) {
-          updateSyncStatus('synced');
-        } else {
+      if (queue.length || pendingWriteSourcesRef.current.size) await waitForPendingWrites(db);
+      if (storageScopeRef.current === scopeKey && !heldForReview) {
+        if (outboxRef.current.length || pendingWriteSourcesRef.current.size) {
           updateSyncStatus('pending');
+        } else {
+          updateSyncStatus(hasServerSnapshotRef.current ? 'synced' : 'online');
         }
         setSyncError(null);
         setJustCameOnline(false);
@@ -1302,11 +1283,31 @@ export function DataProvider({ children }: { children: ReactNode }) {
         setSyncError(msg);
         updateSyncStatus(isOfflineBrowser() ? 'offline' : 'failed');
       }
-    } finally {
-      flushingRef.current = false;
-      syncMutationEpochRef.current += 1;
     }
   }, [recoverPendingCompletions, retryPendingRecalculations, updateSyncStatus, syncScopedOutboxState, setConflicts]);
+
+  const flushOutbox = useCallback(async (wsId: string, scopeKey: string) => {
+    if (isOfflineBrowser() || storageScopeRef.current !== scopeKey) return;
+    // A separate replay lock serializes reconnects across tabs without blocking
+    // durable offline edits while a network request is outstanding.
+    await runWithOutboxLock('replay:' + scopeKey, async () => {
+      if (isOfflineBrowser() || storageScopeRef.current !== scopeKey) return;
+      flushingRef.current = true;
+      setRecovering(true);
+      syncMutationEpochRef.current += 1;
+      try {
+        await replayOutbox(wsId, scopeKey);
+      } finally {
+        flushingRef.current = false;
+        setRecovering(false);
+        syncMutationEpochRef.current += 1;
+      }
+    }).catch((err: unknown) => {
+      if (storageScopeRef.current !== scopeKey) return;
+      setSyncError(formatSyncErrorMessage(err));
+      updateSyncStatus('failed');
+    });
+  }, [replayOutbox, updateSyncStatus]);
 
   const retrySync = useCallback(async () => {
     const wsId = workspaceIdRef.current;
@@ -1338,13 +1339,9 @@ export function DataProvider({ children }: { children: ReactNode }) {
       const wsId = workspaceIdRef.current;
       const scopeKey = storageScopeRef.current;
       if (wsId && scopeKey) {
-        if (outboxRef.current.length > 0 || sdkPendingWrites || pendingWriteSourcesRef.current.size > 0) {
-          updateSyncStatus('syncing');
-          void flushOutbox(wsId, scopeKey);
-        } else if (syncStatusRef.current !== 'failed') {
-          updateSyncStatus(hasServerSnapshotRef.current ? 'synced' : 'online');
-          window.setTimeout(() => setJustCameOnline(false), 3500);
-        }
+        // Recalculate interrupted hearing changes even when the outbox is empty.
+        updateSyncStatus('syncing');
+        void flushOutbox(wsId, scopeKey);
       } else {
         updateSyncStatus('online');
         window.setTimeout(() => setJustCameOnline(false), 3000);
@@ -1357,7 +1354,7 @@ export function DataProvider({ children }: { children: ReactNode }) {
       window.removeEventListener('offline', onOffline);
       window.removeEventListener('online', onOnline);
     };
-  }, [flushOutbox, sdkPendingWrites, updateSyncStatus]);
+  }, [flushOutbox, updateSyncStatus]);
 
   // Monitor Firestore snapshot sync state
   useEffect(() => {
@@ -1543,24 +1540,16 @@ export function DataProvider({ children }: { children: ReactNode }) {
       outboxRef.current = initialOutbox;
       setOutbox(initialOutbox, scopeKey);
       setConflicts(initialConflicts, scopeKey);
-      void loadOutboxAsync<OutboxMutation>(scopeKey).then((migratedOutbox) => {
+      void loadOutboxAsync<OutboxMutation>(scopeKey).then(async (migratedOutbox) => {
         if (!isScopeCallbackValid(scopeKey, storageScopeRef.current, effectDisposed)) return;
-        setOutboxState(prev => {
-          const base = prev.scopeKey === scopeKey ? prev.data : EMPTY_OUTBOX;
-          const seen = new Set<string>();
-          const merged: OutboxMutation[] = [];
-          for (const item of [...migratedOutbox, ...base]) {
-            if (seen.has(item.mutationId)) continue;
-            seen.add(item.mutationId);
-            merged.push(item);
-          }
-          outboxRef.current = merged;
-          return { scopeKey, data: merged };
-        });
+        syncScopedOutboxState(migratedOutbox, scopeKey);
+        if (!isOfflineBrowser()) await flushOutbox(wsId, scopeKey);
+        if (!isScopeCallbackValid(scopeKey, storageScopeRef.current, effectDisposed)) return;
         setQueueReady({ scope: scopeKey, generation: authRecoveryNonce });
-        if (!isOfflineBrowser() && migratedOutbox.length > 0) {
-          void flushOutbox(wsId, scopeKey);
-        }
+      }).catch((err: unknown) => {
+        if (!isScopeCallbackValid(scopeKey, storageScopeRef.current, effectDisposed)) return;
+        setSyncError(formatSyncErrorMessage(err));
+        updateSyncStatus('failed');
       });
       void loadCloudCacheAsync(scopeKey).then((res) => {
         if (!isScopeCallbackValid(scopeKey, storageScopeRef.current, effectDisposed)) return;
@@ -1590,8 +1579,6 @@ export function DataProvider({ children }: { children: ReactNode }) {
       });
       if (isOfflineBrowser()) {
         updateSyncStatus('offline');
-      } else if (initialOutbox.length > 0) {
-        void flushOutbox(wsId, scopeKey);
       }
     }, 0);
 
@@ -1809,14 +1796,6 @@ export function DataProvider({ children }: { children: ReactNode }) {
       handleReadPermissionDenied(err);
     });
 
-    // Recover any interrupted completed-hearing restores or decoupled recalc tasks when online
-    if (!isOfflineBrowser()) {
-      void recoverPendingCompletions(wsId, actorRef.current);
-      void retryPendingRecalculations(wsId, scopeKey).catch(() => {
-        // Retry will surface on flushOutbox / retrySync
-      });
-    }
-
     return () => {
       effectDisposed = true;
       window.clearTimeout(hydrateTimer);
@@ -1825,7 +1804,7 @@ export function DataProvider({ children }: { children: ReactNode }) {
       unsubHearings();
       unsubActivity();
     };
-  }, [userUid, workspaceId, workspaceRole, storageScope, authRecoveryNonce, flushOutbox, recoverPendingCompletions, retryPendingRecalculations, updateSyncStatus, setOutbox, setConflicts, handleReadPermissionDenied]);
+  }, [userUid, workspaceId, workspaceRole, storageScope, authRecoveryNonce, flushOutbox, updateSyncStatus, setOutbox, syncScopedOutboxState, setConflicts, handleReadPermissionDenied]);
 
   // Lazy Senior-only financial subscription (attached only when FeesPage or another Senior finance consumer acquires a lease)
   useEffect(() => {
@@ -3532,7 +3511,7 @@ export function DataProvider({ children }: { children: ReactNode }) {
       cases: activeCases,
       hearings: activeHearings,
       loaded,
-      diaryVerified: queueReady?.scope === storageScope && queueReady?.generation === authRecoveryNonce &&
+      diaryVerified: !recovering && queueReady?.scope === storageScope && queueReady?.generation === authRecoveryNonce &&
         diaryReady(isOnline, syncStatus, casesServerConfirmed, hearingsServerConfirmed,
           sdkPendingWrites || outbox.length > 0, conflicts.length),
       diaryCheckedAt: checked.scopeKey === storageScope ? checked.data : '',

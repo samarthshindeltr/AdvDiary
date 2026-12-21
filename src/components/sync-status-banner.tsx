@@ -123,7 +123,7 @@ export function SyncStatusBanner() {
               Resolve Conflict
             </button>
           )}
-          {syncStatus === "failed" && isOnline && (
+          {isOnline && (syncStatus === "failed" || (pendingCount > 0 && syncStatus !== "syncing")) && (
             <button
               type="button"
               onClick={() => void retrySync()}

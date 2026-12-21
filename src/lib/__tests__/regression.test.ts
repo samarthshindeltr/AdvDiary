@@ -49,6 +49,9 @@ import {
   CASE_READ_CONSISTENCY_ERROR,
   classifyFirestoreListenerError,
   commitOutboxRemovalAndEnqueueRecalcAsync,
+  acknowledgeOutboxMutationAsync,
+  prepareOutboxReplayAsync,
+  saveConflicts,
   createOneShotAuthRefreshGuard,
   enqueueAndVerifyPendingRecalcAsync,
   enqueueOutboxMutation,
@@ -2226,16 +2229,18 @@ test("phase1 remediation: navigation guard link filtering, workspace-scoped draf
 
 test("phase1 remediation: flushOutbox uses explicit scopeKey and guards outboxRef against workspace switches", () => {
   const storeSrc = fs.readFileSync(path.resolve(process.cwd(), "src/lib/store.tsx"), "utf8");
-  assert.match(storeSrc, /const syncScopedOutboxState = useCallback\(\(nextQueue: OutboxMutation\[\], scopeKey: string\) => \{\s*if \(storageScopeRef\.current === scopeKey\) \{\s*outboxRef\.current = nextQueue;\s*\}\s*setOutbox\(nextQueue, scopeKey\);/);
+  assert.match(storeSrc, /const syncScopedOutboxState = useCallback\(\(nextQueue: OutboxMutation\[\], scopeKey: string\) => \{\s*if \(storageScopeRef\.current !== scopeKey\) return;\s*outboxRef\.current = nextQueue;\s*setOutbox\(nextQueue, scopeKey\);/);
 
   // No bare setOutbox(remaining) or setConflicts([...detectedConflicts]) inside flushOutbox
-  const flushStart = storeSrc.indexOf("const flushOutbox = useCallback");
+  const flushStart = storeSrc.indexOf("const replayOutbox = useCallback");
   const retryStart = storeSrc.indexOf("const retrySync = useCallback");
   assert.ok(flushStart > 0 && retryStart > flushStart);
   const flushBody = storeSrc.slice(flushStart, retryStart);
   assert.equal(/setOutbox\([^,)]+\)/.test(flushBody), false);
   assert.equal(/setConflicts\([^,)]+\)/.test(flushBody), false);
-  assert.match(flushBody, /syncScopedOutboxState\(remaining, scopeKey\)/);
+  assert.match(flushBody, /acknowledgeOutboxMutationAsync<OutboxMutation>\(scopeKey, id, recalcCaseId\);\s*syncScopedOutboxState\(next, scopeKey\)/);
+  assert.match(flushBody, /if \(storageScopeRef\.current !== scopeKey\) return;\s*syncScopedOutboxState\(queue, scopeKey\)/);
+  assert.doesNotMatch(flushBody, /saveOutboxAsync\(/);
   assert.match(flushBody, /setConflicts\(\[\.\.\.detectedConflicts\], scopeKey\)/);
 });
 
@@ -4554,4 +4559,71 @@ test("legacy cases: unknown creation dates survive backup, docket and calendar l
   const docket = buildDocketSummary(backup.cases, backup.hearings, new Date(2027, 0, 1));
   assert.deepEqual(docket.today.map(item => item.c.id), ["case-1"]);
   assert.equal(getScheduledCasesForDate(backup.cases, backup.hearings, date).length, 1);
+});
+
+test("outbox: replay preserves a newer edit to the same hearing across a restart", async () => {
+  const previous = (globalThis as Record<string, unknown>).localStorage;
+  try {
+    for (const customIdb of [createMockIdbFactory(), null]) {
+      (globalThis as Record<string, unknown>).localStorage = createMemoryLocalStorage();
+      const scope = "synthetic:hearing";
+      const first: OutboxMutation = {
+        kind: "addHearing", mutationId: "add", targetId: "h1", caseId: "case-1",
+        payload: makeHearing({ id: "h1", date: "2027-01-01" }), createdAtIso: "2026-12-20T00:00:00Z",
+      };
+      const second: OutboxMutation = {
+        kind: "updateHearing", mutationId: "move", targetId: "h1", caseId: "case-1",
+        patch: { date: "2027-01-02" }, baseUpdatedAtIso: "", createdAtIso: "2026-12-20T00:01:00Z",
+      };
+      const options = { customIdb, merge: enqueueOutboxMutation };
+      await enqueueOutboxMutationDurableAsync<OutboxMutation>(scope, first, options);
+      await prepareOutboxReplayAsync<OutboxMutation>(scope, customIdb);
+      await enqueueOutboxMutationDurableAsync<OutboxMutation>(scope, second, options);
+      const reloaded = await loadOutboxAsync<OutboxMutation>(scope, customIdb);
+      assert.deepEqual(reloaded.map(m => m.mutationId), ["add", "move"]);
+      assert.ok(reloaded[0].kind === "addHearing");
+      assert.equal(reloaded[0].payload.date, "2027-01-01");
+      await acknowledgeOutboxMutationAsync(scope, "add", "case-1", customIdb);
+      assert.deepEqual(await loadOutboxAsync(scope, customIdb), [second]);
+      assert.deepEqual(await loadPendingRecalcAsync(scope, customIdb), ["case-1"]);
+      await assert.rejects(acknowledgeOutboxMutationAsync(scope, "move", undefined, customIdb));
+      assert.deepEqual(await loadOutboxAsync(scope, customIdb), [second]);
+      await prepareOutboxReplayAsync(scope, customIdb);
+      await acknowledgeOutboxMutationAsync(scope, "move", "case-1", customIdb);
+      assert.deepEqual(await loadOutboxAsync(scope, customIdb), []);
+    }
+  } finally {
+    (globalThis as Record<string, unknown>).localStorage = previous;
+  }
+});
+
+test("outbox: acknowledging a case does not erase concurrent changes or resurrect completed edits", async () => {
+  const scope = "synthetic:case";
+  const idb = createMockIdbFactory();
+  await enqueueOutboxMutationDurableAsync(scope, { mutationId: "old" }, { customIdb: idb });
+  await prepareOutboxReplayAsync(scope, idb);
+  const save = (mutationId: string) => enqueueOutboxMutationDurableAsync(scope, { mutationId }, { customIdb: idb });
+  await Promise.all([
+    save("before"),
+    acknowledgeOutboxMutationAsync(scope, "old", undefined, idb),
+    save("after"),
+  ]);
+  assert.deepEqual((await loadOutboxAsync(scope, idb)).map(m => m.mutationId).sort(), ["after", "before"]);
+});
+
+test("outbox: a full device retains the queued edit and reports failed conflict storage", async () => {
+  const previous = (globalThis as Record<string, unknown>).localStorage;
+  const storage = createMemoryLocalStorage();
+  (globalThis as Record<string, unknown>).localStorage = storage;
+  try {
+    const scope = "synthetic:quota";
+    await enqueueOutboxMutationDurableAsync(scope, { mutationId: "retain" }, { customIdb: null });
+    await prepareOutboxReplayAsync(scope, null);
+    storage.setItem = () => { throw new Error("QuotaExceededError"); };
+    await assert.rejects(acknowledgeOutboxMutationAsync(scope, "retain", undefined, null));
+    assert.equal(saveConflicts(scope, []), false);
+    assert.deepEqual((await loadOutboxAsync(scope, null)).map(m => m.mutationId), ["retain"]);
+  } finally {
+    (globalThis as Record<string, unknown>).localStorage = previous;
+  }
 });
