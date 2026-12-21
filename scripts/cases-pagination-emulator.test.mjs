@@ -68,6 +68,7 @@ function assertCursorValid(cursor, expectedScopeKey, expectedCollectionPath) {
 async function seedWorkspaceMembership(testEnv, seniorUid, juniorUid) {
   await testEnv.withSecurityRulesDisabled(async (ctx) => {
     const db = ctx.firestore();
+    await setDoc(doc(db, 'casePrivacyAudits', seniorUid), { feeFieldsRemoved: true });
     await setDoc(doc(db, `workspaces/${seniorUid}/members/${juniorUid}`), {
       uid: juniorUid,
       workspaceId: seniorUid,
@@ -353,4 +354,35 @@ test('live diary: keep parents without createdAt so their hearings remain visibl
     assert.equal(parent.data().createdAt, undefined);
     assert.equal(parent.data().status, 'Active');
   }
+});
+
+test('privacy: block legacy fee fields until trusted cleanup, including both list queries', async () => {
+  const ws = SENIOR_A;
+  const junior = testEnv.authenticatedContext(JUNIOR_A).firestore();
+  const senior = testEnv.authenticatedContext(ws).firestore();
+  const cases = db => collection(db, 'users', ws, 'cases');
+  const audit = db => doc(db, 'casePrivacyAudits', ws);
+  const clean = { ownerId: ws, status: 'Active', clientName: 'Synthetic', court: 'Court', caseNumber: '1' };
+  await testEnv.withSecurityRulesDisabled(async ctx => {
+    const db = ctx.firestore();
+    await setDoc(doc(db, 'workspaces', ws, 'members', JUNIOR_A), { role: 'junior', status: 'active' });
+    await setDoc(doc(cases(db), 'old'), { ...clean, fee: 100 });
+    await setDoc(doc(cases(db), 'dated'), { ...clean, createdAt: '2026-01-01', feesPaid: 0 });
+  });
+  for (const db of [junior, senior]) await assertFails(setDoc(audit(db), { feeFieldsRemoved: true }));
+  await assertFails(getDoc(doc(cases(junior), 'old')));
+  await assertFails(getDoc(doc(cases(junior), 'dated')));
+  await assertFails(getDocs(diaryCasesQuery(cases(junior))));
+  await assertFails(getDocs(query(cases(junior), orderBy('createdAt', 'desc'))));
+  assert.equal((await getDocs(cases(senior))).size, 2);
+  await testEnv.withSecurityRulesDisabled(async ctx => {
+    const db = ctx.firestore();
+    await setDoc(doc(cases(db), 'old'), clean);
+    await setDoc(doc(cases(db), 'dated'), { ...clean, createdAt: '2026-01-01' });
+    await setDoc(audit(db), { feeFieldsRemoved: true });
+  });
+  const rows = await getDocs(diaryCasesQuery(cases(junior)));
+  assert.equal(rows.size, 2);
+  for (const row of rows.docs) assert.ok(!('fee' in row.data()) && !('feesPaid' in row.data()));
+  await assertSucceeds(getDoc(doc(cases(junior), 'old')));
 });

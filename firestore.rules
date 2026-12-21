@@ -30,6 +30,21 @@ service cloud.firestore {
       return isWorkspaceOwner(workspaceId) || isActiveJunior(workspaceId);
     }
 
+    // A list query cannot redact individual fields. Only a trusted migration
+    // may certify a workspace, after every shared case has been checked.
+    match /casePrivacyAudits/{workspaceId} {
+      allow read, write: if false;
+    }
+
+    function canReadAuditedCases(workspaceId) {
+      return isActiveJunior(workspaceId)
+        && get(/databases/$(database)/documents/casePrivacyAudits/$(workspaceId)).data.feeFieldsRemoved == true;
+    }
+
+    function hasNoLegacyFees(data) {
+      return !data.keys().hasAny(['fee', 'feesPaid']);
+    }
+
     function hasVerifiedEmail() {
       return isSignedIn()
         && request.auth.token.email is string
@@ -317,7 +332,9 @@ service cloud.firestore {
 
       // ── SHARED CASES (NO FINANCIAL DATA ALLOWED) ──────────────────
       match /cases/{caseId} {
-        allow read: if isWorkspaceMember(workspaceId);
+        allow list: if isWorkspaceOwner(workspaceId) || canReadAuditedCases(workspaceId);
+        allow get: if isWorkspaceOwner(workspaceId)
+          || (canReadAuditedCases(workspaceId) && (resource == null || hasNoLegacyFees(resource.data)));
 
         allow create: if isWorkspaceMember(workspaceId)
           && hasOnlyFields(request.resource.data, [
@@ -354,7 +371,8 @@ service cloud.firestore {
           && (!('updatedByRole' in request.resource.data) || request.resource.data.updatedByRole in ['senior', 'junior'])
           && validDateOrNull(request.resource.data, 'nextHearingDate');
 
-        allow update: if isWorkspaceMember(workspaceId)
+        allow update: if (isWorkspaceOwner(workspaceId)
+            || (canReadAuditedCases(workspaceId) && hasNoLegacyFees(resource.data)))
           && hasOnlyFields(request.resource.data, [
             'clientName', 'caseName', 'caseNumber', 'court', 'status', 'nextHearingDate',
             'ownerId', 'members', 'memberIds', 'createdAt', 'updatedAt', 'deletedAt',

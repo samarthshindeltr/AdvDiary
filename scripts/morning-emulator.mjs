@@ -35,6 +35,7 @@ async function seed() {
       for (const ws of owners.slice(start, start + 5)) {
         const root = "users/" + ws;
         if (owners.indexOf(ws) < juniors) {
+          batch.set(doc(db, "casePrivacyAudits", ws), { feeFieldsRemoved: true });
           batch.set(doc(db, "workspaces", ws, "members", "junior-" + ws), {
             role: "junior", status: "active", workspaceId: ws, uid: "junior-" + ws,
           });

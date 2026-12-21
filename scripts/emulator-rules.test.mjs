@@ -148,6 +148,7 @@ async function main() {
   try {
     await testEnv.withSecurityRulesDisabled(async (ctx) => {
       const db = ctx.firestore();
+      await setDoc(doc(db, 'casePrivacyAudits', SENIOR_UID), { feeFieldsRemoved: true });
       await setDoc(doc(db, `workspaces/${SENIOR_UID}/members/${JUNIOR_ACTIVE_UID}`), {
         uid: JUNIOR_ACTIVE_UID,
         workspaceId: SENIOR_UID,
