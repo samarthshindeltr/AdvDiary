@@ -1,10 +1,11 @@
 "use client";
 import Link from 'next/link';
-import { useState, useMemo } from 'react';
+import { memo, useCallback, useEffect, useMemo, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import { format, parseISO } from 'date-fns';
 import { useStore } from '@/lib/store';
 import { CaseCard, getCardType } from '@/components/case-card';
+import type { Case } from '@/lib/types';
 import {
   Plus, Search, Phone, MessageCircle, ChevronLeft, ChevronRight,
 } from 'lucide-react';
@@ -16,12 +17,147 @@ function toWhatsAppDigits(phone: string): string {
   return digits.length === 10 ? `91${digits}` : digits;
 }
 
+const DesktopCaseRow = memo(function DesktopCaseRow({
+  c,
+  todayKey,
+  onOpen,
+}: {
+  c: Case;
+  todayKey: string;
+  onOpen: (id: string) => void;
+}) {
+  const cardType = getCardType(c, c.nextHearingDate, todayKey);
+  const nextDateLabel = c.nextHearingDate
+    ? (() => {
+        try {
+          return format(parseISO(c.nextHearingDate), 'd MMM yyyy');
+        } catch {
+          return c.nextHearingDate;
+        }
+      })()
+    : 'Not scheduled';
+
+  return (
+    <tr
+      onClick={() => onOpen(c.id)}
+      className="table-row-interactive cursor-pointer hover:bg-muted/45"
+    >
+      <td className="py-3.5 pl-4 pr-3 align-middle">
+        <div className="font-semibold text-foreground">{c.clientName}</div>
+        {c.caseName && (
+          <div className="text-xs font-medium text-foreground/80 truncate max-w-[200px]">{c.caseName}</div>
+        )}
+        {c.oppositeParty && (
+          <div className="text-xs text-muted-foreground truncate max-w-[200px]">vs. {c.oppositeParty}</div>
+        )}
+      </td>
+      <td className="px-3 py-3.5 align-middle">
+        <div className="font-medium text-foreground">{c.caseNumber}</div>
+        <div className="text-xs text-muted-foreground truncate max-w-[220px]">{c.court}</div>
+      </td>
+      <td className="hidden lg:table-cell px-3 py-3.5 align-middle">
+        <div className="flex flex-wrap gap-1">
+          {c.caseType && (
+            <span className="rounded-md bg-muted px-2 py-0.5 text-[11px] font-medium text-foreground">
+              {c.caseType}
+            </span>
+          )}
+          {c.stage && (
+            <span className="rounded-md border border-border px-2 py-0.5 text-[11px] text-muted-foreground">
+              {c.stage}
+            </span>
+          )}
+          {!c.caseType && !c.stage && (
+            <span className="text-xs text-muted-foreground">—</span>
+          )}
+        </div>
+      </td>
+      <td className="px-3 py-3.5 align-middle whitespace-nowrap">
+        <div className={`text-xs font-semibold ${
+          cardType === 'overdue'
+            ? 'text-red-status'
+            : cardType === 'today'
+              ? 'text-amber-600 dark:text-amber-400'
+              : 'text-foreground'
+        }`}>
+          {nextDateLabel}
+        </div>
+      </td>
+      <td className="px-3 py-3.5 align-middle">
+        <span className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[11px] font-semibold ${
+          c.status === 'Closed'
+            ? 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
+            : 'bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300'
+        }`}>
+          <span className="size-1.5 rounded-full bg-current" />
+          {c.status}
+        </span>
+      </td>
+      <td className="py-3.5 pl-3 pr-4 align-middle text-right">
+        <div className="inline-flex items-center gap-1" onClick={e => e.stopPropagation()}>
+          {c.clientPhone && (
+            <>
+              <a
+                href={`tel:${c.clientPhone}`}
+                title={`Call ${c.clientName}`}
+                className="inline-flex size-8 items-center justify-center rounded-lg border border-border text-muted-foreground transition-colors hover:border-green-status hover:text-green-status"
+              >
+                <Phone className="size-3.5" />
+              </a>
+              <a
+                href={`https://wa.me/${toWhatsAppDigits(c.clientPhone)}`}
+                target="_blank"
+                rel="noopener noreferrer"
+                title={`WhatsApp ${c.clientName}`}
+                className="inline-flex size-8 items-center justify-center rounded-lg border border-border text-muted-foreground transition-colors hover:border-[#25D366] hover:text-[#25D366]"
+              >
+                <MessageCircle className="size-3.5" />
+              </a>
+            </>
+          )}
+          <button
+            type="button"
+            onClick={() => onOpen(c.id)}
+            title="Open case"
+            className="inline-flex size-8 items-center justify-center rounded-lg border border-border text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+          >
+            <ChevronRight className="size-4" />
+          </button>
+        </div>
+      </td>
+    </tr>
+  );
+});
+
 export default function CasesPage() {
   const { cases } = useStore();
   const router = useRouter();
   const [search, setSearch] = useState('');
   const [filter, setFilter] = useState<'all' | 'active' | 'closed'>('all');
   const [page, setPage] = useState(1);
+  // Mount only the active responsive layout (desktop table >= 768px OR mobile cards < 768px)
+  // while keeping initial SSR/hydration output identical (null) to prevent hydration mismatch.
+  const [isDesktop, setIsDesktop] = useState<boolean | null>(null);
+
+  useEffect(() => {
+    const mq = window.matchMedia('(min-width: 768px)');
+    const sync = () => setIsDesktop(mq.matches);
+    sync();
+    mq.addEventListener('change', sync);
+    return () => mq.removeEventListener('change', sync);
+  }, []);
+
+  const todayKey = format(new Date(), 'yyyy-MM-dd');
+
+  const { activeCount, closedCount } = useMemo(() => {
+    let active = 0;
+    let closed = 0;
+    for (const c of cases) {
+      if (c.status === 'Active') active += 1;
+      else if (c.status === 'Closed') closed += 1;
+    }
+    return { activeCount: active, closedCount: closed };
+  }, [cases]);
 
   const filtered = useMemo(() => {
     let list = cases;
@@ -40,7 +176,6 @@ export default function CasesPage() {
       ].some(value => value?.toLocaleLowerCase().includes(q)) ||
         Boolean(phoneQuery && c.clientPhone?.replace(/\D/g, '').includes(phoneQuery)));
     }
-    const today = format(new Date(), 'yyyy-MM-dd');
     return [...list].sort((a, b) => {
       const aDate = a.nextHearingDate;
       const bDate = b.nextHearingDate;
@@ -48,12 +183,12 @@ export default function CasesPage() {
       if (!aDate) return 1;
       if (!bDate) return -1;
 
-      const aUpcoming = aDate >= today;
-      const bUpcoming = bDate >= today;
+      const aUpcoming = aDate >= todayKey;
+      const bUpcoming = bDate >= todayKey;
       if (aUpcoming !== bUpcoming) return aUpcoming ? -1 : 1;
       return aUpcoming ? aDate.localeCompare(bDate) : bDate.localeCompare(aDate);
     });
-  }, [cases, filter, search]);
+  }, [cases, filter, search, todayKey]);
 
   const totalPages = Math.max(1, Math.ceil(filtered.length / PAGE_SIZE));
   const currentPage = Math.min(page, totalPages);
@@ -64,10 +199,17 @@ export default function CasesPage() {
   );
   const hasPagination = filtered.length > PAGE_SIZE;
 
+  const handleOpenCase = useCallback(
+    (id: string) => {
+      router.push(`/case/?id=${encodeURIComponent(id)}`);
+    },
+    [router]
+  );
+
   const tabs: { key: typeof filter; label: string; count: number }[] = [
     { key: 'all', label: 'All', count: cases.length },
-    { key: 'active', label: 'Active', count: cases.filter(c => c.status === 'Active').length },
-    { key: 'closed', label: 'Closed', count: cases.filter(c => c.status === 'Closed').length },
+    { key: 'active', label: 'Active', count: activeCount },
+    { key: 'closed', label: 'Closed', count: closedCount },
   ];
 
   return (
@@ -119,149 +261,65 @@ export default function CasesPage() {
       </div>
 
       {/* Desktop Case Table */}
-      <div className="hidden md:block px-4 lg:px-0 pb-6">
-        {filtered.length > 0 ? (
-          <div className="surface-card overflow-hidden">
-            <div className="overflow-x-auto">
-              <table className="w-full border-collapse text-left">
-                <thead>
-                  <tr className="border-b border-border bg-muted/50 text-[11px] font-bold uppercase tracking-wider text-muted-foreground">
-                    <th className="py-3.5 pl-4 pr-3">Client</th>
-                    <th className="px-3 py-3.5">Case &amp; Court</th>
-                    <th className="hidden lg:table-cell px-3 py-3.5">Type / Stage</th>
-                    <th className="px-3 py-3.5">Next Hearing</th>
-                    <th className="px-3 py-3.5">Status</th>
-                    <th className="py-3.5 pl-3 pr-4 text-right">Actions</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-border text-sm">
-                  {visibleCases.map(c => {
-                    const cardType = getCardType(c);
-                    const nextDateLabel = c.nextHearingDate
-                      ? (() => {
-                          try {
-                            return format(parseISO(c.nextHearingDate), 'd MMM yyyy');
-                          } catch {
-                            return c.nextHearingDate;
-                          }
-                        })()
-                      : 'Not scheduled';
-
-                    return (
-                      <tr
+      {isDesktop === true && (
+        <div className="px-4 lg:px-0 pb-6">
+          {filtered.length > 0 ? (
+            <div className="surface-card overflow-hidden">
+              <div className="overflow-x-auto">
+                <table className="w-full border-collapse text-left">
+                  <thead>
+                    <tr className="border-b border-border bg-muted/50 text-[11px] font-bold uppercase tracking-wider text-muted-foreground">
+                      <th className="py-3.5 pl-4 pr-3">Client</th>
+                      <th className="px-3 py-3.5">Case &amp; Court</th>
+                      <th className="hidden lg:table-cell px-3 py-3.5">Type / Stage</th>
+                      <th className="px-3 py-3.5">Next Hearing</th>
+                      <th className="px-3 py-3.5">Status</th>
+                      <th className="py-3.5 pl-3 pr-4 text-right">Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-border text-sm">
+                    {visibleCases.map(c => (
+                      <DesktopCaseRow
                         key={c.id}
-                        onClick={() => router.push(`/case/?id=${encodeURIComponent(c.id)}`)}
-                        className="table-row-interactive cursor-pointer hover:bg-muted/45"
-                      >
-                        <td className="py-3.5 pl-4 pr-3 align-middle">
-                          <div className="font-semibold text-foreground">{c.clientName}</div>
-                          {c.caseName && (
-                            <div className="text-xs font-medium text-foreground/80 truncate max-w-[200px]">{c.caseName}</div>
-                          )}
-                          {c.oppositeParty && (
-                            <div className="text-xs text-muted-foreground truncate max-w-[200px]">vs. {c.oppositeParty}</div>
-                          )}
-                        </td>
-                        <td className="px-3 py-3.5 align-middle">
-                          <div className="font-medium text-foreground">{c.caseNumber}</div>
-                          <div className="text-xs text-muted-foreground truncate max-w-[220px]">{c.court}</div>
-                        </td>
-                        <td className="hidden lg:table-cell px-3 py-3.5 align-middle">
-                          <div className="flex flex-wrap gap-1">
-                            {c.caseType && (
-                              <span className="rounded-md bg-muted px-2 py-0.5 text-[11px] font-medium text-foreground">
-                                {c.caseType}
-                              </span>
-                            )}
-                            {c.stage && (
-                              <span className="rounded-md border border-border px-2 py-0.5 text-[11px] text-muted-foreground">
-                                {c.stage}
-                              </span>
-                            )}
-                            {!c.caseType && !c.stage && (
-                              <span className="text-xs text-muted-foreground">—</span>
-                            )}
-                          </div>
-                        </td>
-                        <td className="px-3 py-3.5 align-middle whitespace-nowrap">
-                          <div className={`text-xs font-semibold ${
-                            cardType === 'overdue'
-                              ? 'text-red-status'
-                              : cardType === 'today'
-                                ? 'text-amber-600 dark:text-amber-400'
-                                : 'text-foreground'
-                          }`}>
-                            {nextDateLabel}
-                          </div>
-                        </td>
-                        <td className="px-3 py-3.5 align-middle">
-                          <span className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[11px] font-semibold ${
-                            c.status === 'Closed'
-                              ? 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
-                              : 'bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300'
-                          }`}>
-                            <span className="size-1.5 rounded-full bg-current" />
-                            {c.status}
-                          </span>
-                        </td>
-                        <td className="py-3.5 pl-3 pr-4 align-middle text-right">
-                          <div className="inline-flex items-center gap-1" onClick={e => e.stopPropagation()}>
-                            {c.clientPhone && (
-                              <>
-                                <a
-                                  href={`tel:${c.clientPhone}`}
-                                  title={`Call ${c.clientName}`}
-                                  className="inline-flex size-8 items-center justify-center rounded-lg border border-border text-muted-foreground transition-colors hover:border-green-status hover:text-green-status"
-                                >
-                                  <Phone className="size-3.5" />
-                                </a>
-                                <a
-                                  href={`https://wa.me/${toWhatsAppDigits(c.clientPhone)}`}
-                                  target="_blank"
-                                  rel="noopener noreferrer"
-                                  title={`WhatsApp ${c.clientName}`}
-                                  className="inline-flex size-8 items-center justify-center rounded-lg border border-border text-muted-foreground transition-colors hover:border-[#25D366] hover:text-[#25D366]"
-                                >
-                                  <MessageCircle className="size-3.5" />
-                                </a>
-                              </>
-                            )}
-                            <button
-                              type="button"
-                              onClick={() => router.push(`/case/?id=${encodeURIComponent(c.id)}`)}
-                              title="Open case"
-                              className="inline-flex size-8 items-center justify-center rounded-lg border border-border text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
-                            >
-                              <ChevronRight className="size-4" />
-                            </button>
-                          </div>
-                        </td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
+                        c={c}
+                        todayKey={todayKey}
+                        onOpen={handleOpenCase}
+                      />
+                    ))}
+                  </tbody>
+                </table>
+              </div>
             </div>
-          </div>
-        ) : (
-          <div className="surface-card text-center py-16 text-muted-foreground">
-            <div className="text-4xl mb-3">🔍</div>
-            <div className="text-sm font-medium text-foreground">No cases found</div>
-            <div className="text-xs mt-1">{search ? 'Try a different search or filter' : 'Click "New Case" to add your first case'}</div>
-          </div>
-        )}
-      </div>
+          ) : (
+            <div className="surface-card text-center py-16 text-muted-foreground">
+              <div className="text-4xl mb-3">🔍</div>
+              <div className="text-sm font-medium text-foreground">No cases found</div>
+              <div className="text-xs mt-1">{search ? 'Try a different search or filter' : 'Click "New Case" to add your first case'}</div>
+            </div>
+          )}
+        </div>
+      )}
 
       {/* Mobile Case List */}
-      <div className="md:hidden motion-stagger space-y-2.5 px-4 pb-6">
-        {visibleCases.length > 0 ? visibleCases.map(c => <CaseCard key={c.id} caseData={c} showActions={false} />) : (
-          <div className="surface-card text-center py-16 text-muted-foreground">
-            <div className="text-4xl mb-3">🔍</div>
-            <div className="text-sm font-medium text-foreground">No cases found</div>
-            <div className="text-xs mt-1">{search ? 'Try a different search or filter' : 'Tap + to add your first case'}</div>
-          </div>
-        )}
-      </div>
+      {isDesktop === false && (
+        <div className="space-y-2.5 px-4 pb-6">
+          {visibleCases.length > 0 ? visibleCases.map(c => (
+            <CaseCard
+              key={c.id}
+              caseData={c}
+              showActions={false}
+              todayKey={todayKey}
+              onOpen={handleOpenCase}
+            />
+          )) : (
+            <div className="surface-card text-center py-16 text-muted-foreground">
+              <div className="text-4xl mb-3">🔍</div>
+              <div className="text-sm font-medium text-foreground">No cases found</div>
+              <div className="text-xs mt-1">{search ? 'Try a different search or filter' : 'Tap + to add your first case'}</div>
+            </div>
+          )}
+        </div>
+      )}
 
       {hasPagination && (
         <nav

@@ -1,17 +1,31 @@
 "use client";
+import { memo, useCallback } from 'react';
 import { useRouter } from 'next/navigation';
 import { Phone, MessageCircle, ChevronRight } from 'lucide-react';
 import type { Case } from '@/lib/types';
 import { format, parseISO, isToday, isBefore, startOfDay } from 'date-fns';
 
-type CardType = 'overdue' | 'today' | 'active' | 'closed';
+export type CardType = 'overdue' | 'today' | 'active' | 'closed';
 
-function getCardType(c: Case, hearingDate = c.nextHearingDate): CardType {
+export function getCardType(
+  c: Case,
+  hearingDate = c.nextHearingDate,
+  todayKey?: string
+): CardType {
   if (c.status === 'Closed') return 'closed';
   if (!hearingDate) return 'active';
-  const d = parseISO(hearingDate);
-  if (isToday(d)) return 'today';
-  if (isBefore(d, startOfDay(new Date()))) return 'overdue';
+  if (todayKey && /^\d{4}-\d{2}-\d{2}$/.test(hearingDate)) {
+    if (hearingDate === todayKey) return 'today';
+    if (hearingDate < todayKey) return 'overdue';
+    return 'active';
+  }
+  try {
+    const d = parseISO(hearingDate);
+    if (isToday(d)) return 'today';
+    if (isBefore(d, startOfDay(new Date()))) return 'overdue';
+  } catch {
+    return 'active';
+  }
   return 'active';
 }
 
@@ -40,18 +54,22 @@ const chipLabels: Record<CardType, string> = {
   closed: 'Closed',
 };
 
-export function CaseCard({
+function CaseCardInner({
   caseData,
   hearingDate,
   showActions = true,
+  todayKey,
+  onOpen,
 }: {
   caseData: Case;
   hearingDate?: string;
   showActions?: boolean;
+  todayKey?: string;
+  onOpen?: (id: string) => void;
 }) {
   const router = useRouter();
   const effectiveHearingDate = hearingDate ?? caseData.nextHearingDate;
-  const type = getCardType(caseData, effectiveHearingDate);
+  const type = getCardType(caseData, effectiveHearingDate, todayKey);
   const dateLabel = effectiveHearingDate
     ? (() => {
         try {
@@ -61,6 +79,14 @@ export function CaseCard({
         }
       })()
     : '';
+
+  const openCase = useCallback(() => {
+    if (onOpen) {
+      onOpen(caseData.id);
+    } else {
+      router.push(`/case/?id=${encodeURIComponent(caseData.id)}`);
+    }
+  }, [onOpen, router, caseData.id]);
 
   const handleCall = (e: React.MouseEvent) => {
     e.stopPropagation();
@@ -75,7 +101,7 @@ export function CaseCard({
 
   return (
     <div
-      onClick={() => router.push(`/case/?id=${encodeURIComponent(caseData.id)}`)}
+      onClick={openCase}
       className="surface-card case-card-hover flex overflow-hidden cursor-pointer"
     >
       <div className={`w-1.5 flex-shrink-0 ${borderColors[type]}`} />
@@ -113,7 +139,7 @@ export function CaseCard({
             <button onClick={handleWA} aria-label={`WhatsApp ${caseData.clientName}`} className="flex min-h-9 items-center gap-1.5 px-3 rounded-full border border-border bg-background text-xs font-medium text-muted-foreground hover:border-[#25D366] hover:text-[#25D366] transition-colors">
               <MessageCircle className="w-[11px] h-[11px]" />WhatsApp
             </button>
-            <button onClick={(e) => { e.stopPropagation(); router.push(`/case/?id=${encodeURIComponent(caseData.id)}`); }} className="ml-auto flex min-h-9 items-center gap-1 px-3 rounded-full border border-border bg-background text-xs font-medium text-muted-foreground hover:bg-muted hover:text-foreground transition-colors">
+            <button onClick={(e) => { e.stopPropagation(); openCase(); }} className="ml-auto flex min-h-9 items-center gap-1 px-3 rounded-full border border-border bg-background text-xs font-medium text-muted-foreground hover:bg-muted hover:text-foreground transition-colors">
               Open <ChevronRight className="w-3 h-3" />
             </button>
           </div>
@@ -123,4 +149,4 @@ export function CaseCard({
   );
 }
 
-export { getCardType };
+export const CaseCard = memo(CaseCardInner);
