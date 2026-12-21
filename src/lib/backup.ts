@@ -114,7 +114,7 @@ function normalizeCaseRecord(raw: Record<string, unknown>): Case {
     ownerId: typeof raw.ownerId === "string" ? raw.ownerId : "",
     members: {},
     memberIds: [],
-    createdAt: typeof raw.createdAt === "string" && raw.createdAt ? raw.createdAt : new Date().toISOString(),
+    createdAt: typeof raw.createdAt === "string" ? raw.createdAt : "",
     updatedAt: typeof raw.updatedAt === "string" && raw.updatedAt ? raw.updatedAt : new Date().toISOString(),
     deletedAt: null,
   };

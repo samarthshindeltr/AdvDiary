@@ -4541,3 +4541,17 @@ test("initial hearing creation skips deleted, missing, closed and rescheduled ca
   assert.equal(canCreateInitialHearing({ ...parent, deletedAt: "2026-12-31" }, date), false);
   assert.equal(canCreateInitialHearing({ ...parent, status: "Closed" }, date), false);
 });
+
+test("legacy cases: unknown creation dates survive backup, docket and calendar lookup", async () => {
+  const date = "2027-01-01";
+  const { json } = await buildBackupFile({
+    cases: [makeCase({ createdAt: "", nextHearingDate: null })],
+    hearings: [makeHearing({ date })],
+    accountLabel: "Synthetic test",
+  });
+  const backup = await parseAndVerifyBackupFile(json);
+  assert.equal(backup.cases[0].createdAt, "");
+  const docket = buildDocketSummary(backup.cases, backup.hearings, new Date(2027, 0, 1));
+  assert.deepEqual(docket.today.map(item => item.c.id), ["case-1"]);
+  assert.equal(getScheduledCasesForDate(backup.cases, backup.hearings, date).length, 1);
+});

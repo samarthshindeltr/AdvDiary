@@ -1,5 +1,6 @@
 "use client";
 import { canCreateInitialHearing, createDiaryTracker, diaryReady } from "./diary-status";
+import { diaryCasesQuery } from "./diary-queries.mjs";
 import { AppLogo } from '@/components/app-logo';
 import {
   createContext, useContext, useState, useEffect, useCallback, useMemo, useRef,
@@ -8,7 +9,7 @@ import {
 import {
   collection, doc, documentId, getDoc, getDocs, getDocsFromServer, limit, onSnapshot, onSnapshotsInSync, setDoc,
   query, orderBy, serverTimestamp, startAfter, Timestamp, where, writeBatch, runTransaction, deleteField,
-  waitForPendingWrites, type DocumentData, type QueryConstraint, type QueryDocumentSnapshot
+  waitForPendingWrites, type DocumentData, type QueryConstraint, type QueryDocumentSnapshot, type QuerySnapshot
 } from 'firebase/firestore';
 import { db } from '@/lib/firebase';
 import { useAuth } from '@/lib/auth';
@@ -212,10 +213,18 @@ function docToCase(id: string, data: Record<string, unknown>, hasPendingWrites =
     updatedByUid: data.updatedByUid as string | undefined,
     updatedByName: data.updatedByName as string | undefined,
     updatedByRole: data.updatedByRole as WorkspaceRole | undefined,
-    createdAt: toISO(data.createdAt),
+    createdAt: toConfirmedServerISO(data.createdAt),
     updatedAt: hasPendingWrites ? '' : toConfirmedServerISO(data.updatedAt),
     deletedAt: (data.deletedAt as string | null) ?? null,
   };
+}
+
+// Preserve the newest-first register order without filtering out undated
+// cases on the server. Unknown creation dates sort after known dates.
+function readDiaryCases(snapshot: QuerySnapshot): Case[] {
+  return snapshot.docs
+    .map(d => docToCase(d.id, d.data(), snapshot.metadata.hasPendingWrites || d.metadata.hasPendingWrites))
+    .sort((a, b) => b.createdAt.localeCompare(a.createdAt) || b.id.localeCompare(a.id));
 }
 
 /** Deserialise a raw Firestore doc into a typed Hearing */
@@ -1619,7 +1628,7 @@ export function DataProvider({ children }: { children: ReactNode }) {
       }, 150);
     };
 
-    const casesQ = query(casesCol(wsId), orderBy('createdAt', 'desc'));
+    const casesQ = diaryCasesQuery(casesCol(wsId));
     const unsubCases = onSnapshot(casesQ, { includeMetadataChanges: true }, (snap) => {
       if (!isScopeCallbackValid(scopeKey, storageScopeRef.current, effectDisposed)) return;
       const result = tracker.update('cases', snap.metadata);
@@ -1627,15 +1636,13 @@ export function DataProvider({ children }: { children: ReactNode }) {
       hasServerSnapshotRef.current = tracker.complete();
       if (!result.apply) {
         if (!saved.cases && !tracker.received.cases && snap.size) {
-          const cached = snap.docs.map(d => docToCase(d.id, d.data() as Record<string, unknown>, false));
+          const cached = readDiaryCases(snap);
           setBaseCasesState(prev => mergeScopedCacheArray(prev, scopeKey, cached));
         }
         setLoaded(true);
         return;
       }
-      const newCases = snap.docs.map(d =>
-        docToCase(d.id, d.data() as Record<string, unknown>, snap.metadata.hasPendingWrites || d.metadata.hasPendingWrites)
-      );
+      const newCases = readDiaryCases(snap);
       latestCasesSnapshot = newCases;
       latestCasesRef.current = newCases;
 

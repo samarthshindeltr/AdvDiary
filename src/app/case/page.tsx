@@ -17,7 +17,7 @@ import {
   ArrowLeft, Phone, MessageCircle, Check, Plus, Edit3,
   Trash2, RotateCcw, CheckCircle, Pencil,
 } from 'lucide-react';
-import { format, parseISO, isSameDay, isBefore } from 'date-fns';
+import { format, parseISO, isSameDay, isBefore, isValid } from 'date-fns';
 import type { Hearing } from '@/lib/types';
 
 type Tab = 'hearings' | 'notes' | 'info';
@@ -77,6 +77,8 @@ export default function CaseDetailPage() {
     [id, activeScopeKey, retryNonce, storeCase, fallbackState, workspaceRole]
   );
   const caseData = detailState.caseData;
+  const created = parseISO(caseData?.createdAt || '');
+  const createdLabel = isValid(created) ? format(created, 'd MMM yyyy') : 'Unknown';
   const caseHearings = useMemo(() => getCaseHearings(id), [id, getCaseHearings]);
   const caseActivity = useMemo(() => getCaseActivity(id), [id, getCaseActivity]);
 
@@ -573,7 +575,7 @@ export default function CaseDetailPage() {
                     value={`${caseData.updatedByName} (${caseData.updatedByRole === 'junior' ? 'Junior' : 'Senior'})`}
                   />
                 )}
-                <InfoRow label="Created" value={format(parseISO(caseData.createdAt), 'd MMM yyyy')} />
+                <InfoRow label="Created" value={createdLabel} />
                 {caseActivity.length > 0 && (
                   <div className="surface-card p-4 space-y-2">
                     <div className="text-xs font-bold uppercase tracking-wider text-muted-foreground">
@@ -612,7 +614,7 @@ export default function CaseDetailPage() {
             </div>
             <div className="flex justify-between text-xs py-1">
               <span className="text-muted-foreground">Created</span>
-              <span className="font-semibold text-foreground">{format(parseISO(caseData.createdAt), 'd MMM yyyy')}</span>
+              <span className="font-semibold text-foreground">{createdLabel}</span>
             </div>
           </div>
         </aside>

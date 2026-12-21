@@ -6,6 +6,7 @@
  *   npx firebase emulators:exec --only firestore --project adv-diary-rules-test "node --test scripts/cases-pagination-emulator.test.mjs"
  */
 
+import { diaryCasesQuery } from '../src/lib/diary-queries.mjs';
 import test, { after, before, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -331,4 +332,25 @@ test('security: Senior & Active Junior read permitted workspace cases, outsider 
     getDocs(query(collection(outsiderDb, 'users', SENIOR_A, 'cases'), orderBy(documentId(), 'asc'), limit(PAGE_SIZE)))
   );
   await assertFails(getDoc(doc(outsiderDb, 'users', SENIOR_A, 'cases', 'case-0001')));
+});
+
+test('live diary: keep parents without createdAt so their hearings remain visible', async () => {
+  const expected = await seedSyntheticCases(testEnv, SENIOR_A, 9);
+  await seedWorkspaceMembership(testEnv, SENIOR_A, JUNIOR_A);
+  const parentId = expected[4]; // active and missing createdAt
+  await testEnv.withSecurityRulesDisabled(async ctx => {
+    await setDoc(doc(ctx.firestore(), 'users', SENIOR_A, 'hearings', 'today'), {
+      ownerId: SENIOR_A, caseId: parentId, date: '2027-01-01', completed: false,
+    });
+  });
+  for (const uid of [SENIOR_A, JUNIOR_A]) {
+    const db = testEnv.authenticatedContext(uid, { email_verified: true }).firestore();
+    const cases = await getDocs(diaryCasesQuery(collection(db, 'users', SENIOR_A, 'cases')));
+    const hearing = await getDoc(doc(db, 'users', SENIOR_A, 'hearings', 'today'));
+    assert.deepEqual(cases.docs.map(d => d.id), expected);
+    const parent = cases.docs.find(d => d.id === hearing.data().caseId);
+    assert.ok(parent);
+    assert.equal(parent.data().createdAt, undefined);
+    assert.equal(parent.data().status, 'Active');
+  }
 });
