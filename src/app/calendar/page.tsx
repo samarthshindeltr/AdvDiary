@@ -1,6 +1,7 @@
 "use client";
 
 import { useState, useMemo } from "react";
+import { useDiaryDay } from "@/lib/use-diary-day";
 import { useStore } from "@/lib/store";
 import { useAuth } from "@/lib/auth";
 import { useRouter } from "next/navigation";
@@ -36,7 +37,8 @@ function toWhatsAppDigits(phone: string): string {
 }
 
 export default function CalendarPage() {
-  const { hearings, cases } = useStore();
+  const diaryDay = useDiaryDay();
+  const { diaryVerified, hearings, cases } = useStore();
   const { displayName, user } = useAuth();
   const router = useRouter();
 
@@ -51,14 +53,15 @@ export default function CalendarPage() {
 
   const selectedDateKey = format(selectedDate, "yyyy-MM-dd");
 
-  const { caseIdsByDate, overdueDates } = useMemo(
-    () => buildScheduledDateIndex(cases, hearings),
-    [cases, hearings]
+  const dateIndex = useMemo(
+    () => buildScheduledDateIndex(cases, hearings, diaryDay),
+    [cases, hearings, diaryDay]
   );
 
+  const { caseIdsByDate, overdueDates } = dateIndex;
   const selectedCases = useMemo(
-    () => getScheduledCasesForDate(cases, hearings, selectedDateKey),
-    [cases, hearings, selectedDateKey]
+    () => getScheduledCasesForDate(cases, hearings, selectedDateKey, dateIndex),
+    [cases, hearings, selectedDateKey, dateIndex]
   );
 
   const selectDateAndSyncMonth = (nextDate: Date) => {
@@ -89,7 +92,7 @@ export default function CalendarPage() {
       toast.add({
         type: "error",
         title: "No hearings to export",
-        description: "No hearings scheduled for this date.",
+        description: diaryVerified ? "No hearings scheduled for this date." : "Schedule incomplete. Verify this date before exporting.",
       });
       return;
     }
@@ -99,6 +102,7 @@ export default function CalendarPage() {
       const { filename, pageCount } = await downloadDailyHearingsPdf({
         dateKey: selectedDateKey,
         entries: selectedCases,
+        unverified: !diaryVerified,
         advocateName: displayName || user?.displayName || undefined,
       });
       toast.add({
@@ -246,7 +250,7 @@ export default function CalendarPage() {
               const key = format(day, "yyyy-MM-dd");
               const count = caseIdsByDate.get(key)?.size ?? 0;
               const isSelected = isSameDay(day, selectedDate);
-              const isTodayDate = isSameDay(day, new Date());
+              const isTodayDate = isSameDay(day, diaryDay);
               const hasOverdue = overdueDates.has(key);
 
               return (
@@ -313,7 +317,7 @@ export default function CalendarPage() {
                 {selectedDateFormatted}
               </div>
               <div className="mt-1 inline-flex items-center gap-1.5 rounded-full bg-muted px-2.5 py-0.5 text-[11px] font-semibold text-foreground">
-                Total Hearings: {selectedCases.length}
+                {diaryVerified ? "Total Hearings" : "Unverified records"}: {selectedCases.length}
               </div>
             </div>
 
@@ -331,7 +335,7 @@ export default function CalendarPage() {
             <div className="text-center py-10 px-4 text-muted-foreground space-y-2">
               <div className="text-3xl">📅</div>
               <div className="text-sm font-semibold text-foreground">
-                No hearings scheduled for this date.
+                {diaryVerified ? "No hearings scheduled for this date." : "Unable to confirm this date. Check your saved list."}
               </div>
               <p className="text-xs">
                 Use the arrows or date picker above to inspect another date.

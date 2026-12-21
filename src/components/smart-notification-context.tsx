@@ -58,6 +58,7 @@ export function SmartNotificationProvider({ children }: { children: ReactNode })
   const {
     cases,
     hearings,
+    diaryVerified,
     loaded,
     casesServerConfirmed,
     hearingsServerConfirmed,
@@ -216,6 +217,7 @@ export function SmartNotificationProvider({ children }: { children: ReactNode })
         existingNotifications: existing,
         now: new Date(),
         scheduleReady,
+        unverified: !diaryVerified,
       });
 
       if (candidates.length === 0) {
@@ -238,7 +240,7 @@ export function SmartNotificationProvider({ children }: { children: ReactNode })
         broadcastSync(currentScope);
         if (getBrowserNotificationPermission() === "granted") {
           for (const item of created) {
-            const formatted = formatSmartNotificationContent(item.type, item.count);
+            const formatted = formatSmartNotificationContent(item.type, item.count, !diaryVerified);
             await showAppNotification({
               title: formatted.title,
               body: formatted.browserBody,
@@ -253,6 +255,7 @@ export function SmartNotificationProvider({ children }: { children: ReactNode })
     }
   }, [
     scopeHydrated,
+    diaryVerified,
     scheduleReady,
     workspaceId,
     userId,

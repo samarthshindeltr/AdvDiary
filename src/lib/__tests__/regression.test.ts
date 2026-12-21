@@ -159,6 +159,9 @@ import {
   resolveLocalTimeZone,
   saveSmartNotificationPreferences,
 } from "../smart-notifications";
+import { canCreateInitialHearing, createDiaryTracker, diaryReady } from "../diary-status";
+import { buildScheduledDateIndex, getScheduledCasesForDate } from "../docket";
+import { buildDailyHearingsPdfBlob } from "../pdf";
 import { buildDocketSummary, countScheduledCasesForDateKey } from "../docket";
 import type { Case, Hearing } from "../types";
 
@@ -4460,4 +4463,81 @@ test("smart court notifications: scheduling windows, exact docket count parity, 
       (globalThis as { localStorage: Storage }).localStorage = prevStorage;
     }
   }
+});
+
+test("diary confirmation requires both listeners in either order and expires before a delayed save", () => {
+  const server = { fromCache: false, hasPendingWrites: false };
+  for (const first of ["cases", "hearings"] as const) {
+    const last = first === "cases" ? "hearings" : "cases";
+    const tracker = createDiaryTracker();
+    tracker.update(first, server);
+    assert.equal(tracker.complete(), false);
+    assert.equal(tracker.update(last, { ...server, fromCache: true }).apply, false);
+    assert.equal(tracker.received[last], false);
+    assert.equal(tracker.complete(), false);
+    assert.equal(tracker.update(last, server).apply, true);
+    assert.equal(tracker.complete(), true);
+    assert.equal(tracker.received[last], true, "late hydration cannot replace a confirmed empty result");
+    tracker.update(first, { ...server, hasPendingWrites: true });
+    assert.equal(tracker.complete(), false);
+    tracker.update(first, server);
+    assert.equal(tracker.complete(), true);
+    tracker.fail(last);
+    assert.equal(tracker.complete(), false);
+    tracker.update(last, server);
+    assert.equal(tracker.complete(), true);
+    assert.equal(tracker.update(first, { ...server, fromCache: true }).apply, false);
+    assert.equal(tracker.complete(), false);
+    assert.equal(createDiaryTracker().complete(), false, "new workspace starts unconfirmed");
+  }
+});
+
+test("unconfirmed diaries cannot claim a clear day, including in reminders", () => {
+  for (const status of ["failed", "offline", "pending", "syncing"] as const) {
+    assert.equal(diaryReady(true, status, true, true, false, 0), false);
+  }
+  assert.equal(diaryReady(false, "synced", true, true, false, 0), false);
+  assert.equal(diaryReady(true, "online", true, false, false, 0), false);
+  assert.equal(diaryReady(true, "online", false, true, false, 0), false);
+  assert.equal(diaryReady(true, "online", true, true, true, 0), false);
+  assert.equal(diaryReady(true, "online", true, true, false, 1), false);
+  assert.equal(diaryReady(true, "synced", true, true, false, 0), true);
+  for (const type of ["today_cases", "tomorrow_cases"] as const) {
+    const reminder = formatSmartNotificationContent(type, 0, true);
+    assert.match(reminder.browserBody, /unconfirmed/);
+    assert.doesNotMatch(reminder.heading, /no cases/i);
+  }
+});
+
+test("1,000 cases and 5,000 hearings retain all 35 matters across midnight, calendar and PDF", async () => {
+  const date = "2027-01-01";
+  const cases = Array.from({ length: 1000 }, (_, i) =>
+    makeCase({ id: String(i), clientName: "Test " + i, nextHearingDate: i < 35 ? date : null }));
+  const hearings = Array.from({ length: 5000 }, (_, i) =>
+    makeHearing({ id: String(i), caseId: String(i % 1000), date: i < 35 ? date : "2026-12-01", completed: i >= 35 }));
+  const before = new Date(2026, 11, 31, 23, 59);
+  const after = new Date(2027, 0, 1, 0, 1);
+  const tomorrow = buildDocketSummary(cases, hearings, before).tomorrow;
+  const today = buildDocketSummary(cases, hearings, after).today;
+  assert.equal(today.length, 35);
+  assert.deepEqual(today, tomorrow);
+  const index = buildScheduledDateIndex(cases, hearings, after);
+  const entries = getScheduledCasesForDate(cases, hearings, date, index);
+  assert.deepEqual(new Set(entries.map(e => e.caseData.id)), new Set(today.map(t => t.c.id)));
+  assert.ok(entries.every(e => e.hearings.length === 1 && e.hearings[0].caseId === e.caseData.id));
+  const pdf = await buildDailyHearingsPdfBlob({ dateKey: date, entries, unverified: true });
+  assert.ok(pdf.pageCount > 1);
+  const content = await pdf.blob.text();
+  assert.equal(content.split("UNVERIFIED").length - 1, pdf.pageCount);
+  for (const entry of entries) assert.ok(content.includes(entry.caseData.clientName + ")"));
+});
+
+test("initial hearing creation skips deleted, missing, closed and rescheduled cases", () => {
+  const date = "2027-01-01";
+  const parent = { nextHearingDate: date, status: "Active" };
+  assert.equal(canCreateInitialHearing(parent, date), true);
+  assert.equal(canCreateInitialHearing(undefined, date), false);
+  assert.equal(canCreateInitialHearing(parent, "2027-02-01"), false);
+  assert.equal(canCreateInitialHearing({ ...parent, deletedAt: "2026-12-31" }, date), false);
+  assert.equal(canCreateInitialHearing({ ...parent, status: "Closed" }, date), false);
 });

@@ -1,6 +1,7 @@
 "use client";
 import { useState, useMemo, useEffect, useRef, useSyncExternalStore } from 'react';
 import { useRouter } from 'next/navigation';
+import { useDiaryDay } from '@/lib/use-diary-day';
 import { useStore } from '@/lib/store';
 import { useAuth } from '@/lib/auth';
 import {
@@ -16,7 +17,7 @@ import {
   ArrowLeft, Phone, MessageCircle, Check, Plus, Edit3,
   Trash2, RotateCcw, CheckCircle, Pencil,
 } from 'lucide-react';
-import { format, parseISO, isToday, isBefore, startOfDay } from 'date-fns';
+import { format, parseISO, isSameDay, isBefore } from 'date-fns';
 import type { Hearing } from '@/lib/types';
 
 type Tab = 'hearings' | 'notes' | 'info';
@@ -42,7 +43,8 @@ function toWhatsAppDigits(phone: string): string {
 export default function CaseDetailPage() {
   const id = useSyncExternalStore(subscribeToLocation, getCaseIdFromLocation, getServerCaseId);
   const router = useRouter();
-  const { getCase, getCaseById, getCaseHearings, getCaseActivity, ensureInitialHearing, updateHearing, updateCase, deleteCase, deleteHearing, workspaceId, workspaceRole } = useStore();
+  const day = useDiaryDay();
+  const { diaryVerified, getCase, getCaseById, getCaseHearings, getCaseActivity, ensureInitialHearing, updateHearing, updateCase, deleteCase, deleteHearing, workspaceId, workspaceRole } = useStore();
   const { user, displayName } = useAuth();
 
   const [tab, setTab] = useState<Tab>('hearings');
@@ -120,8 +122,8 @@ export default function CaseDetailPage() {
 
   useEffect(() => {
     const nextDate = caseData?.nextHearingDate;
-    if (!nextDate || caseHearings.some(hearing => hearing.date === nextDate)) return;
-    const attemptKey = `${id}-${nextDate}`;
+    if (!diaryVerified || caseData?.status === "Closed" || !nextDate || caseHearings.some(hearing => hearing.date === nextDate)) return;
+    const attemptKey = JSON.stringify([activeScopeKey, id, nextDate]);
     if (initialHearingAttempts.current.has(attemptKey)) return;
     initialHearingAttempts.current.add(attemptKey);
     void ensureInitialHearing(id, nextDate).catch((error: unknown) => {
@@ -134,7 +136,7 @@ export default function CaseDetailPage() {
         description: code ? `Please check your connection and try again (${code}).` : 'Please check your connection and try again.',
       });
     });
-  }, [id, caseData?.nextHearingDate, caseHearings, ensureInitialHearing]);
+  }, [activeScopeKey, diaryVerified, id, caseData?.status, caseData?.nextHearingDate, caseHearings, ensureInitialHearing]);
 
   if (!id || detailState.phase === 'loading') {
     return (
@@ -177,7 +179,7 @@ export default function CaseDetailPage() {
       <div className="flex items-center justify-center min-h-screen text-muted-foreground">
         <div className="text-center">
           <div className="text-4xl mb-3">📁</div>
-          <div className="text-sm font-medium">Case not found</div>
+          <div className="text-sm font-medium">{diaryVerified ? 'Case not found' : 'Unable to verify this case'}</div>
             <button
               onClick={() => router.back()}
               className="mt-3 text-navy-700 dark:text-sky-400 text-sm font-medium underline"
@@ -386,13 +388,13 @@ export default function CaseDetailPage() {
                 {caseHearings.length === 0 ? (
                   <div className="text-center py-12 text-muted-foreground">
                     <div className="text-3xl mb-2">📅</div>
-                    <div className="text-sm font-medium text-foreground">No hearings yet</div>
-                    <div className="text-xs mt-1">Tap &quot;Add Hearing&quot; to schedule one</div>
+                    <div className="text-sm font-medium text-foreground">{diaryVerified ? 'No hearings yet' : 'Hearing list unconfirmed'}</div>
+                    <div className="text-xs mt-1">{diaryVerified ? 'Tap Add Hearing to schedule one' : 'Verify existing dates before adding a hearing.'}</div>
                   </div>
                 ) : <div className="motion-stagger space-y-2.5">{caseHearings.map(h => {
                   const hDate = parseISO(h.date);
-                  const isOverdue = !h.completed && isBefore(hDate, startOfDay(new Date()));
-                  const isTodayH = isToday(hDate);
+                  const isOverdue = !h.completed && isBefore(hDate, day);
+                  const isTodayH = isSameDay(hDate, day);
                   const chipColor = h.completed
                     ? 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
                     : isTodayH
@@ -600,12 +602,12 @@ export default function CaseDetailPage() {
             <h3 className="text-xs font-bold uppercase tracking-wider text-muted-foreground">Quick Summary</h3>
             <div className="flex justify-between text-xs py-1 border-b border-border/60">
               <span className="text-muted-foreground">Hearings</span>
-              <span className="font-semibold text-foreground">{caseHearings.length}</span>
+              <span className="font-semibold text-foreground">{diaryVerified ? caseHearings.length : '?'}</span>
             </div>
             <div className="flex justify-between text-xs py-1 border-b border-border/60">
               <span className="text-muted-foreground">Next Date</span>
               <span className="font-semibold text-foreground">
-                {caseData.nextHearingDate ? format(parseISO(caseData.nextHearingDate), 'd MMM yyyy') : 'Not scheduled'}
+                {caseData.nextHearingDate ? format(parseISO(caseData.nextHearingDate), 'd MMM yyyy') : diaryVerified ? 'Not scheduled' : 'Unconfirmed'}
               </span>
             </div>
             <div className="flex justify-between text-xs py-1">

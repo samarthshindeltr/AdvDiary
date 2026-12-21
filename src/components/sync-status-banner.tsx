@@ -9,6 +9,7 @@ import { ConflictDialog } from "@/components/conflict-dialog";
 
 export function SyncStatusBanner() {
   const {
+    diaryVerified, diaryCheckedAt, retryDiary,
     workspaceRole,
     workspaceName,
     incomingInvitations,
@@ -56,7 +57,7 @@ export function SyncStatusBanner() {
         cls: "border-amber-500/40 bg-amber-500/15 text-amber-800 dark:text-amber-200",
       };
     }
-    if (syncStatus === "synced" || justCameOnline) {
+    if (diaryVerified && (syncStatus === "synced" || justCameOnline)) {
       return {
         label: justCameOnline ? "Back Online · All changes synced" : "All changes synced",
         icon: CheckCircle2,
@@ -74,7 +75,17 @@ export function SyncStatusBanner() {
 
   return (
     <div className="px-4 pt-2 lg:px-0 lg:pt-0 lg:mb-4 space-y-2">
-      {/* Compact minimal status bar */}
+      {!diaryVerified && (
+        <div role="status" className="rounded-lg border border-amber-500/50 bg-amber-500/10 p-3 text-sm">
+          <strong>Schedule unconfirmed.</strong> Some hearings may be missing. Check your saved list.
+          {diaryCheckedAt && Number.isFinite(Date.parse(diaryCheckedAt)) && (
+            <span className="block text-xs">Last snapshot · {new Date(diaryCheckedAt).toLocaleString()}</span>
+          )}
+          {isOnline && !pendingCount && !conflicts.length && syncStatus !== "pending" && syncStatus !== "syncing" && (
+            <button type="button" onClick={retryDiary} className="mt-1 block font-semibold underline">Recheck schedule</button>
+          )}
+        </div>
+      )}
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap items-center gap-2">
           <div

@@ -1,4 +1,5 @@
 "use client";
+import { canCreateInitialHearing, createDiaryTracker, diaryReady } from "./diary-status";
 import { AppLogo } from '@/components/app-logo';
 import {
   createContext, useContext, useState, useEffect, useCallback, useMemo, useRef,
@@ -281,6 +282,9 @@ interface StoreCtx {
   cases: Case[];
   hearings: Hearing[];
   loaded: boolean;
+  diaryVerified: boolean;
+  diaryCheckedAt: string;
+  retryDiary: () => void;
   casesServerConfirmed: boolean;
   hearingsServerConfirmed: boolean;
   workspaceId: string;
@@ -494,6 +498,8 @@ export function DataProvider({ children }: { children: ReactNode }) {
   const [outboxState, setOutboxState] = useState<ScopedSlice<OutboxMutation[]>>({ scopeKey: '', data: EMPTY_OUTBOX });
   const outboxRef = useRef<OutboxMutation[]>([]);
   const [conflictsState, setConflictsState] = useState<ScopedSlice<SyncConflict[]>>({ scopeKey: '', data: EMPTY_CONFLICTS });
+  const [queueReady, setQueueReady] = useState<{ scope: string; generation: number } | null>(null);
+  const [checked, setChecked] = useState<ScopedSlice<string>>({ scopeKey: '', data: '' });
   const [loaded, setLoaded] = useState(false);
 
   const [workspaceLink, setWorkspaceLink] = useState<UserWorkspaceLink | null>(null);
@@ -1512,10 +1518,16 @@ export function DataProvider({ children }: { children: ReactNode }) {
 
     // Immediately hydrate cached cloud data (IndexedDB + idempotent localStorage migration) + outbox + conflicts.
     let effectDisposed = false;
+    const tracker = createDiaryTracker();
+    // Cached SDK queries can be partial after eviction. Prefer the last full
+    // app snapshot until a listener supplies live data or a local write.
+    const saved = { cases: false, hearings: false };
     const initialOutbox = loadOutbox(scopeKey);
     const initialConflicts = loadConflicts(scopeKey);
     const hydrateTimer = window.setTimeout(() => {
       if (!isScopeCallbackValid(scopeKey, storageScopeRef.current, effectDisposed)) return;
+      if (!tracker.received.cases) setCasesServerConfirmedState({ scopeKey, data: false });
+      if (!tracker.received.hearings) setHearingsServerConfirmedState({ scopeKey, data: false });
       if (!isSenior) {
         setBaseFinancesState({ scopeKey, data: EMPTY_FINANCES });
       }
@@ -1536,6 +1548,7 @@ export function DataProvider({ children }: { children: ReactNode }) {
           outboxRef.current = merged;
           return { scopeKey, data: merged };
         });
+        setQueueReady({ scope: scopeKey, generation: authRecoveryNonce });
         if (!isOfflineBrowser() && migratedOutbox.length > 0) {
           void flushOutbox(wsId, scopeKey);
         }
@@ -1550,15 +1563,19 @@ export function DataProvider({ children }: { children: ReactNode }) {
           });
         }
         if (res.cache.cases.length > 0 || res.cache.hearings.length > 0) {
+          saved.cases = res.cache.cases.length > 0;
+          saved.hearings = res.cache.hearings.length > 0;
           const cachedCases = isSenior
             ? res.cache.cases
             : res.cache.cases.map(c => ({ ...c, fee: undefined, feesPaid: undefined }));
-          setBaseCasesState(prev => {
-            const next = mergeScopedCacheArray(prev, scopeKey, cachedCases);
-            latestCasesRef.current = next.data;
-            return next;
-          });
-          setBaseHearingsState(prev => mergeScopedCacheArray(prev, scopeKey, res.cache.hearings));
+          if (!tracker.complete() && res.cache.savedAtIso) setChecked({ scopeKey, data: res.cache.savedAtIso });
+          if (!tracker.received.cases && cachedCases.length) {
+            latestCasesRef.current = cachedCases;
+            setBaseCasesState({ scopeKey, data: cachedCases });
+          }
+          if (!tracker.received.hearings && res.cache.hearings.length) {
+            setBaseHearingsState({ scopeKey, data: res.cache.hearings });
+          }
           setLoaded(true);
         }
       });
@@ -1574,11 +1591,14 @@ export function DataProvider({ children }: { children: ReactNode }) {
     let latestCasesSnapshot: Case[] = [];
     let latestHearingsSnapshot: Hearing[] = [];
     const scheduleCloudCacheSave = () => {
+      if (!tracker.complete()) return;
+      setChecked({ scopeKey, data: new Date().toISOString() });
       if (!isScopeCallbackValid(scopeKey, storageScopeRef.current, effectDisposed)) return;
       if (cacheSaveTimer !== null) window.clearTimeout(cacheSaveTimer);
       cacheSaveTimer = window.setTimeout(() => {
         cacheSaveTimer = null;
         if (!isScopeCallbackValid(scopeKey, storageScopeRef.current, effectDisposed)) return;
+        if (!tracker.complete()) return;
         void saveCloudCacheAsync(
           scopeKey,
           isSenior
@@ -1602,6 +1622,17 @@ export function DataProvider({ children }: { children: ReactNode }) {
     const casesQ = query(casesCol(wsId), orderBy('createdAt', 'desc'));
     const unsubCases = onSnapshot(casesQ, { includeMetadataChanges: true }, (snap) => {
       if (!isScopeCallbackValid(scopeKey, storageScopeRef.current, effectDisposed)) return;
+      const result = tracker.update('cases', snap.metadata);
+      setCasesServerConfirmedState({ scopeKey, data: result.confirmed });
+      hasServerSnapshotRef.current = tracker.complete();
+      if (!result.apply) {
+        if (!saved.cases && !tracker.received.cases && snap.size) {
+          const cached = snap.docs.map(d => docToCase(d.id, d.data() as Record<string, unknown>, false));
+          setBaseCasesState(prev => mergeScopedCacheArray(prev, scopeKey, cached));
+        }
+        setLoaded(true);
+        return;
+      }
       const newCases = snap.docs.map(d =>
         docToCase(d.id, d.data() as Record<string, unknown>, snap.metadata.hasPendingWrites || d.metadata.hasPendingWrites)
       );
@@ -1652,14 +1683,7 @@ export function DataProvider({ children }: { children: ReactNode }) {
         }
       }
 
-      // Never wipe cached data on an empty cache response while offline if we already had records.
-      if (newCases.length === 0 && isOfflineBrowser() && latestCasesSnapshot.length > 0) {
-        setLoaded(true);
-        return;
-      }
-
       setBaseCasesState({ scopeKey, data: newCases });
-      setCasesServerConfirmedState({ scopeKey, data: !snap.metadata.fromCache });
       setLoaded(true);
 
       if (snap.metadata.hasPendingWrites) {
@@ -1668,7 +1692,6 @@ export function DataProvider({ children }: { children: ReactNode }) {
         pendingWriteSourcesRef.current.delete('cases');
       }
       if (!snap.metadata.fromCache) {
-        hasServerSnapshotRef.current = true;
         scheduleCloudCacheSave();
       }
 
@@ -1692,6 +1715,10 @@ export function DataProvider({ children }: { children: ReactNode }) {
         );
       }
     }, (err) => {
+      if (!isScopeCallbackValid(scopeKey, storageScopeRef.current, effectDisposed)) return;
+      tracker.fail('cases');
+      hasServerSnapshotRef.current = false;
+      setCasesServerConfirmedState({ scopeKey, data: false });
       setLoaded(true);
       handleReadPermissionDenied(err, {
         onNonPermissionError: () => {
@@ -1710,6 +1737,17 @@ export function DataProvider({ children }: { children: ReactNode }) {
     const hearingsQ = query(workspaceHearingsCol(wsId), orderBy('date', 'asc'));
     const unsubHearings = onSnapshot(hearingsQ, { includeMetadataChanges: true }, (hSnap) => {
       if (!isScopeCallbackValid(scopeKey, storageScopeRef.current, effectDisposed)) return;
+      const result = tracker.update('hearings', hSnap.metadata);
+      setHearingsServerConfirmedState({ scopeKey, data: result.confirmed });
+      hasServerSnapshotRef.current = tracker.complete();
+      if (!result.apply) {
+        if (!saved.hearings && !tracker.received.hearings && hSnap.size) {
+          const cached = hSnap.docs.map(d => docToHearing(d.id, d.data() as Record<string, unknown>, false));
+          setBaseHearingsState(prev => mergeScopedCacheArray(prev, scopeKey, cached));
+        }
+        setLoaded(true);
+        return;
+      }
       if (hSnap.metadata.hasPendingWrites) {
         pendingWriteSourcesRef.current.add('hearings');
       } else {
@@ -1728,16 +1766,16 @@ export function DataProvider({ children }: { children: ReactNode }) {
           hSnap.metadata.hasPendingWrites || d.metadata.hasPendingWrites
         )
       );
-      if (allWorkspaceHearings.length === 0 && isOfflineBrowser() && latestHearingsSnapshot.length > 0) {
-        return;
-      }
       latestHearingsSnapshot = allWorkspaceHearings;
       setBaseHearingsState({ scopeKey, data: allWorkspaceHearings });
-      setHearingsServerConfirmedState({ scopeKey, data: !hSnap.metadata.fromCache });
       if (!hSnap.metadata.fromCache) {
         scheduleCloudCacheSave();
       }
     }, (err) => {
+      if (!isScopeCallbackValid(scopeKey, storageScopeRef.current, effectDisposed)) return;
+      tracker.fail('hearings');
+      hasServerSnapshotRef.current = false;
+      setHearingsServerConfirmedState({ scopeKey, data: false });
       handleReadPermissionDenied(err, {
         onNonPermissionError: () => {
           if (navigator.onLine) {
@@ -1949,6 +1987,8 @@ export function DataProvider({ children }: { children: ReactNode }) {
     const actor = actorRef.current;
     const initialHearingRef = workspaceHearingDoc(wsId, initialId);
     await runTransaction(db, async (transaction) => {
+      const parent = await transaction.get(caseDoc(wsId, caseId));
+      if (!canCreateInitialHearing(parent.data(), date)) return;
       const existing = await transaction.get(initialHearingRef);
       if (existing.exists()) return;
       transaction.set(initialHearingRef, {
@@ -3485,6 +3525,16 @@ export function DataProvider({ children }: { children: ReactNode }) {
       cases: activeCases,
       hearings: activeHearings,
       loaded,
+      diaryVerified: queueReady?.scope === storageScope && queueReady?.generation === authRecoveryNonce &&
+        diaryReady(isOnline, syncStatus, casesServerConfirmed, hearingsServerConfirmed,
+          sdkPendingWrites || outbox.length > 0, conflicts.length),
+      diaryCheckedAt: checked.scopeKey === storageScope ? checked.data : '',
+      retryDiary: () => {
+        if (flushingRef.current || outboxRef.current.length || pendingWriteSourcesRef.current.size) return;
+        setCasesServerConfirmedState({ scopeKey: '', data: false });
+        setHearingsServerConfirmedState({ scopeKey: '', data: false });
+        setAuthRecoveryNonce(n => n + 1);
+      },
       casesServerConfirmed,
       hearingsServerConfirmed,
       workspaceId,

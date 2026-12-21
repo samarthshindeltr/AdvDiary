@@ -2,10 +2,12 @@
 import { Calendar, CalendarClock, CalendarDays } from 'lucide-react';
 
 export function SummaryCard({
+  verified,
   todayCount,
   tomorrowCount,
   next7DaysCount,
 }: {
+  verified: boolean;
   todayCount: number;
   tomorrowCount: number;
   next7DaysCount: number;
@@ -42,7 +44,7 @@ export function SummaryCard({
               Today&apos;s Docket
             </div>
             <span className="text-[11px] font-medium text-white/75">
-              Live case schedule
+              {verified ? "Live case schedule" : "Unconfirmed"}
             </span>
           </div>
 
@@ -57,7 +59,7 @@ export function SummaryCard({
                   <span className="break-words">{stat.label}</span>
                 </div>
                 <div className="mt-2 text-2xl sm:text-3xl font-bold leading-none tracking-tight text-white">
-                  {stat.value}
+                  {verified ? stat.value : "—"}
                 </div>
               </div>
             ))}
