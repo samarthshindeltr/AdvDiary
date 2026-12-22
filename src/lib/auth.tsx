@@ -4,10 +4,8 @@ import {
   type ReactNode
 } from "react";
 import {
-  browserLocalPersistence,
   getRedirectResult,
   onAuthStateChanged,
-  setPersistence,
   signInWithPopup,
   signInWithRedirect,
   signOut,
@@ -218,7 +216,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const signInWithGoogle = useCallback(async () => {
     setAuthError(null);
     try {
-      await setPersistence(auth, browserLocalPersistence);
+      // Keep startup persistence consistent across tabs. Changing it here can
+      // leave another tab listening to the previous account after sign-out.
       if (shouldUseGoogleRedirect()) {
         await signInWithRedirect(auth, googleProvider);
         return;

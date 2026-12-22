@@ -6,7 +6,10 @@ import {
   persistentMultipleTabManager,
   type Firestore,
 } from "firebase/firestore";
-import { getAuth, GoogleAuthProvider } from "firebase/auth";
+import {
+  browserLocalPersistence, browserPopupRedirectResolver, browserSessionPersistence,
+  getAuth, GoogleAuthProvider, indexedDBLocalPersistence, initializeAuth,
+} from "firebase/auth";
 
 const firebaseConfig = {
   apiKey: process.env.NEXT_PUBLIC_FIREBASE_API_KEY,
@@ -101,7 +104,12 @@ function createFirestore(): Firestore {
 }
 
 const db = createFirestore();
-const auth = getAuth(app);
+// Choose one storage order before any tab starts reading the account.
+// Keep IndexedDB in the list so existing sign-ins can migrate via Firebase.
+const auth = typeof window === "undefined" ? getAuth(app) : initializeAuth(app, {
+  persistence: [browserLocalPersistence, indexedDBLocalPersistence, browserSessionPersistence],
+  popupRedirectResolver: browserPopupRedirectResolver,
+});
 const googleProvider = new GoogleAuthProvider();
 
 export { app, db, auth, googleProvider };

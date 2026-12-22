@@ -4652,3 +4652,13 @@ test("workspace resolution waits for the matching account and active Junior memb
   assert.equal(resolveDiaryWorkspace("j", senior, null), "");
   assert.equal(resolveDiaryWorkspace("owner", senior, null), "owner");
 });
+
+test("sign-in keeps the persistence selected by Firebase Auth at startup across tabs", () => {
+  const auth = fs.readFileSync(path.resolve(process.cwd(), "src/lib/auth.tsx"), "utf8");
+  const init = fs.readFileSync(path.resolve(process.cwd(), "src/lib/firebase.ts"), "utf8");
+  assert.match(init, /initializeAuth\(app,\s*\{\s*persistence: \[browserLocalPersistence, indexedDBLocalPersistence, browserSessionPersistence\]/);
+  assert.match(init, /popupRedirectResolver: browserPopupRedirectResolver/);
+  assert.doesNotMatch(auth, /\bsetPersistence\s*\(/);
+  assert.match(auth, /signInWithPopup\(auth, googleProvider\)/);
+  assert.match(auth, /signInWithRedirect\(auth, googleProvider\)/);
+});
