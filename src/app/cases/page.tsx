@@ -1,4 +1,5 @@
 "use client";
+import { useDiaryDisplay } from "@/lib/use-diary-display";
 import Link from 'next/link';
 import { memo, useEffect, useMemo, useState } from 'react';
 import { useOpenCase } from "@/components/case-navigation";
@@ -132,6 +133,7 @@ const DesktopCaseRow = memo(function DesktopCaseRow({
 
 export default function CasesPage() {
   const day = useDiaryDay();
+  const { offline } = useDiaryDisplay();
   const { diaryVerified, cases } = useStore();
   const openCaseDetail = useOpenCase();
   const [search, setSearch] = useState('');
@@ -288,7 +290,7 @@ export default function CasesPage() {
           ) : (
             <div className="surface-card text-center py-16 text-muted-foreground">
               <div className="text-4xl mb-3">🔍</div>
-              <div className="text-sm font-medium text-foreground">{diaryVerified ? "No cases found" : "Case list unverified"}</div>
+              <div className="text-sm font-medium text-foreground">{diaryVerified ? "No cases found" : offline ? "No saved cases found" : "Case list unverified"}</div>
               <div className="text-xs mt-1">{search ? 'Try a different search or filter' : 'Click "New Case" to add your first case'}</div>
             </div>
           )}
@@ -309,7 +311,7 @@ export default function CasesPage() {
           )) : (
             <div className="surface-card text-center py-16 text-muted-foreground">
               <div className="text-4xl mb-3">🔍</div>
-              <div className="text-sm font-medium text-foreground">{diaryVerified ? "No cases found" : "Case list unverified"}</div>
+              <div className="text-sm font-medium text-foreground">{diaryVerified ? "No cases found" : offline ? "No saved cases found" : "Case list unverified"}</div>
               <div className="text-xs mt-1">{search ? 'Try a different search or filter' : 'Tap + to add your first case'}</div>
             </div>
           )}

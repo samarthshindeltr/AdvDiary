@@ -510,8 +510,8 @@ export default function FeesPage() {
       )}
 
       {financesStatus === 'ready' && financesFromCache && !isOnline && (
-        <div className="mx-4 mb-4 rounded-xl border border-amber-500/35 bg-amber-500/10 px-4 py-2.5 text-xs font-medium text-amber-800 dark:text-amber-200 lg:mx-0">
-          Showing cached fee records while offline. Totals reflect the last synced device snapshot plus pending offline edits.
+        <div className="mx-4 mb-4 px-4 text-xs text-muted-foreground lg:mx-0">
+          Saved fees on this device
         </div>
       )}
 

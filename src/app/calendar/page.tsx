@@ -1,4 +1,5 @@
 "use client";
+import { useDiaryDisplay } from "@/lib/use-diary-display";
 
 import { useState, useMemo } from "react";
 import { useDiaryDay } from "@/lib/use-diary-day";
@@ -38,6 +39,7 @@ function toWhatsAppDigits(phone: string): string {
 
 export default function CalendarPage() {
   const diaryDay = useDiaryDay();
+  const { offline, count: displayCount } = useDiaryDisplay();
   const { diaryVerified, hearings, cases } = useStore();
   const { displayName, user } = useAuth();
   const openCaseDetail = useOpenCase();
@@ -92,7 +94,7 @@ export default function CalendarPage() {
       toast.add({
         type: "error",
         title: "No hearings to export",
-        description: diaryVerified ? "No hearings scheduled for this date." : "Schedule incomplete. Verify this date before exporting.",
+        description: diaryVerified ? "No hearings scheduled for this date." : offline ? "No saved hearings for this date." : "Schedule incomplete. Verify this date before exporting.",
       });
       return;
     }
@@ -317,7 +319,7 @@ export default function CalendarPage() {
                 {selectedDateFormatted}
               </div>
               <div className="mt-1 inline-flex items-center gap-1.5 rounded-full bg-muted px-2.5 py-0.5 text-[11px] font-semibold text-foreground">
-                {diaryVerified ? "Total Hearings" : "Hearings shown (schedule unconfirmed)"}: {selectedCases.length}
+                {diaryVerified ? "Total Hearings" : offline ? "Saved hearings" : "Hearings shown (schedule unconfirmed)"}: {displayCount(selectedCases.length)}
               </div>
             </div>
 
@@ -335,7 +337,7 @@ export default function CalendarPage() {
             <div className="text-center py-10 px-4 text-muted-foreground space-y-2">
               <div className="text-3xl">📅</div>
               <div className="text-sm font-semibold text-foreground">
-                {diaryVerified ? "No hearings scheduled for this date." : "Unable to confirm this date. Check your saved list."}
+                {diaryVerified ? "No hearings scheduled for this date." : offline ? "No hearings saved for this date." : "Unable to confirm this date. Check your saved list."}
               </div>
               <p className="text-xs">
                 Use the arrows or date picker above to inspect another date.

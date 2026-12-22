@@ -162,7 +162,7 @@ import {
   resolveLocalTimeZone,
   saveSmartNotificationPreferences,
 } from "../smart-notifications";
-import { canCreateInitialHearing, createDiaryTracker, diaryReady, resolveDiaryWorkspace, scheduleWarning } from "../diary-status";
+import { canCreateInitialHearing, createDiaryTracker, diaryReady, displayDiaryCount, resolveDiaryWorkspace, scheduleWarning } from "../diary-status";
 import { buildScheduledDateIndex, getScheduledCasesForDate } from "../docket";
 import { buildDailyHearingsPdfBlob } from "../pdf";
 import { buildDocketSummary, countScheduledCasesForDateKey } from "../docket";
@@ -4509,7 +4509,7 @@ test("unconfirmed diaries cannot claim a clear day, including in reminders", () 
   assert.equal(diaryReady(true, "synced", true, true, false, 0), true);
   for (const type of ["today_cases", "tomorrow_cases"] as const) {
     const reminder = formatSmartNotificationContent(type, 0, true);
-    assert.match(reminder.browserBody, /unconfirmed/);
+    assert.match(reminder.browserBody, /review saved hearings/i);
     assert.doesNotMatch(reminder.heading, /no cases/i);
   }
 });
@@ -4661,4 +4661,14 @@ test("sign-in keeps the persistence selected by Firebase Auth at startup across 
   assert.doesNotMatch(auth, /\bsetPersistence\s*\(/);
   assert.match(auth, /signInWithPopup\(auth, googleProvider\)/);
   assert.match(auth, /signInWithRedirect\(auth, googleProvider\)/);
+});
+
+test("offline counts show saved totals without certifying an empty or unsynced diary", () => {
+  assert.equal(displayDiaryCount(3, false, true, true), 3);
+  assert.equal(displayDiaryCount(1, false, true, false), 1);
+  assert.equal(displayDiaryCount(0, false, true, true), 0);
+  assert.equal(displayDiaryCount(0, false, true, false), "—");
+  assert.equal(displayDiaryCount(2, false, false, true), "—");
+  assert.equal(displayDiaryCount(0, true, false, true), 0);
+  assert.equal(diaryReady(false, "offline", true, true, false, 0), false);
 });

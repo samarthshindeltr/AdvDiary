@@ -1,4 +1,5 @@
 "use client";
+import { useDiaryDisplay } from "@/lib/use-diary-display";
 import { Calendar, CalendarClock, CalendarDays } from 'lucide-react';
 
 export function SummaryCard({
@@ -12,6 +13,7 @@ export function SummaryCard({
   tomorrowCount: number;
   next7DaysCount: number;
 }) {
+  const { offline, count } = useDiaryDisplay();
   const stats = [
     {
       label: "Today's Hearings",
@@ -44,7 +46,7 @@ export function SummaryCard({
               Today&apos;s Docket
             </div>
             <span className="text-[11px] font-medium text-white/75">
-              {verified ? "Live case schedule" : "Unconfirmed"}
+              {verified ? "Live case schedule" : offline ? "Saved schedule" : "Unconfirmed"}
             </span>
           </div>
 
@@ -59,7 +61,7 @@ export function SummaryCard({
                   <span className="break-words">{stat.label}</span>
                 </div>
                 <div className="mt-2 text-2xl sm:text-3xl font-bold leading-none tracking-tight text-white">
-                  {verified ? stat.value : "—"}
+                  {count(stat.value)}
                 </div>
               </div>
             ))}

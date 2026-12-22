@@ -58,3 +58,8 @@ export function resolveDiaryWorkspace(uid: string,
       member.status !== "active" || member.workspaceId !== link.workspaceId) return "";
   return link.workspaceId;
 }
+
+// Counts describe the saved view only. Never infer an empty day from a missing cache.
+export function displayDiaryCount(count: number, verified: boolean, offline: boolean, saved: boolean) {
+  return verified || (offline && (saved || count > 0)) ? count : "—";
+}
