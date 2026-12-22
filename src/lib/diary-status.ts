@@ -47,3 +47,14 @@ export function createDiaryTracker() {
 export function canCreateInitialHearing(parent: Record<string, unknown> | undefined, date: string) {
   return Boolean(parent && !parent.deletedAt && parent.status !== "Closed" && parent.nextHearingDate === date);
 }
+
+// Never start personal listeners or replay writes while a Junior link is resolving.
+export function resolveDiaryWorkspace(uid: string,
+  link: { role: string; workspaceId: string } | null,
+  member: { uid: string; workspaceId: string; status: string } | null) {
+  if (!uid || !link) return "";
+  if (link.role === "senior") return link.workspaceId === uid ? uid : "";
+  if (link.role !== "junior" || link.workspaceId === uid || member?.uid !== uid ||
+      member.status !== "active" || member.workspaceId !== link.workspaceId) return "";
+  return link.workspaceId;
+}

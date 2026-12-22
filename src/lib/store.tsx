@@ -1,5 +1,5 @@
 "use client";
-import { canCreateInitialHearing, createDiaryTracker, scheduleWarning } from "./diary-status";
+import { canCreateInitialHearing, createDiaryTracker, resolveDiaryWorkspace, scheduleWarning } from "./diary-status";
 import { diaryCasesQuery } from "./diary-queries.mjs";
 import { AppLogo } from '@/components/app-logo';
 import {
@@ -491,6 +491,13 @@ const EMPTY_CONFLICTS: SyncConflict[] = [];
 
 // ── Provider ──────────────────────────────────────────────────────────────────
 export function DataProvider({ children }: { children: ReactNode }) {
+  const { user } = useAuth();
+  return <SessionData key={user?.uid}>{children}</SessionData>;
+}
+
+type ReadSource = 'Workspace' | 'Membership' | 'Invitations' | 'Cases' | 'Hearings' | 'Activity' | 'Fees';
+
+function SessionData({ children }: { children: ReactNode }) {
   const { user, displayName } = useAuth();
   const [baseCasesState, setBaseCasesState] = useState<ScopedSlice<Case[]>>({ scopeKey: '', data: EMPTY_CASES });
   const [casesServerConfirmedState, setCasesServerConfirmedState] = useState<ScopedSlice<boolean>>({ scopeKey: '', data: false });
@@ -526,12 +533,9 @@ export function DataProvider({ children }: { children: ReactNode }) {
       : null;
   const effectiveInvitations = user ? incomingInvitations : [];
 
-  const isActiveJunior = Boolean(
-    effectiveMembership && effectiveMembership.status === 'active'
-  );
-  const workspaceId = isActiveJunior && effectiveLink ? effectiveLink.workspaceId : (user?.uid || '');
-  const workspaceRole: WorkspaceRole = isActiveJunior ? 'junior' : 'senior';
-  const workspaceName = isActiveJunior
+  const workspaceId = resolveDiaryWorkspace(user?.uid || '', effectiveLink, effectiveMembership);
+  const workspaceRole: WorkspaceRole = effectiveLink?.role === 'senior' && workspaceId ? 'senior' : 'junior';
+  const workspaceName = !workspaceId ? 'Checking workspace' : workspaceRole === 'junior'
     ? (effectiveLink?.seniorName || 'Senior Workspace')
     : (displayName || user?.displayName || 'My Workspace');
   const storageScope = user && workspaceId ? `${user.uid}:${workspaceId}` : '';
@@ -548,6 +552,23 @@ export function DataProvider({ children }: { children: ReactNode }) {
     typeof navigator !== 'undefined' && !navigator.onLine ? 'offline' : 'online'
   );
   const [syncError, setSyncError] = useState<string | null>(null);
+  // A successful outbox replay cannot clear a denied listener. Only a fresh
+  // server acknowledgement from that source can do so.
+  const [denials, setDenials] = useState<Partial<Record<ReadSource, string>>>({});
+  const confirmRead = useCallback((source: ReadSource, confirmed: boolean) => {
+    if (!confirmed) return;
+    setDenials(prev => {
+      if (!(source in prev)) return prev;
+      const next = { ...prev };
+      delete next[source];
+      return next;
+    });
+  }, []);
+  const denied = (Object.keys(denials) as ReadSource[]).find(source => {
+    if (source === 'Membership') return workspaceLinkRole === 'junior' && denials[source] === workspaceLinkId;
+    if (source === 'Fees' && !financesRequested) return false;
+    return denials[source] === userUid || denials[source] === storageScope;
+  });
   const [sdkPendingWrites, setSdkPendingWrites] = useState(false);
 
   const flushingRef = useRef(false);
@@ -1314,7 +1335,6 @@ export function DataProvider({ children }: { children: ReactNode }) {
   const retrySync = useCallback(async () => {
     const wsId = workspaceIdRef.current;
     const scopeKey = storageScopeRef.current;
-    if (!wsId || !scopeKey) return;
     if (isOfflineBrowser()) {
       updateSyncStatus('offline');
       toast.add({
@@ -1324,8 +1344,16 @@ export function DataProvider({ children }: { children: ReactNode }) {
       });
       return;
     }
+    if (denied || !wsId || !scopeKey) {
+      // Firestore stops a denied listener permanently. Reattach all reads.
+      authRefreshGuardRef.current.reset();
+      setCasesServerConfirmedState({ scopeKey: '', data: false });
+      setHearingsServerConfirmedState({ scopeKey: '', data: false });
+      setAuthRecoveryNonce(n => n + 1);
+      return;
+    }
     await flushOutbox(wsId, scopeKey);
-  }, [flushOutbox, updateSyncStatus]);
+  }, [denied, flushOutbox, updateSyncStatus]);
 
   // Network online/offline listeners + automatic reconnection sync
   useEffect(() => {
@@ -1386,14 +1414,15 @@ export function DataProvider({ children }: { children: ReactNode }) {
   const handleReadPermissionDenied = useCallback(
     (
       error: unknown,
-      options?: { scopeKey?: string; isFinance?: boolean; onNonPermissionError?: () => void }
+      options: { source: ReadSource; current: () => boolean; scopeKey?: string; isFinance?: boolean; onNonPermissionError?: () => void }
     ) => {
+      if (!options.current()) return;
       const initiatingUid = userRef.current?.uid ?? null;
       void runReadPermissionDeniedRecovery({
         error,
         guard: authRefreshGuardRef.current,
         initiatingUid,
-        getCurrentUid: () => userRef.current?.uid ?? null,
+        getCurrentUid: () => options.current() ? userRef.current?.uid ?? null : null,
         refreshToken: async () => {
           const activeUser = userRef.current;
           if (!activeUser || activeUser.uid !== initiatingUid) {
@@ -1409,8 +1438,7 @@ export function DataProvider({ children }: { children: ReactNode }) {
           setFinancesRetryNonce((n) => n + 1);
         },
         onSessionError: (message) => {
-          setSyncError(message);
-          updateSyncStatus('failed');
+          setDenials(prev => ({ ...prev, [options.source]: options.scopeKey ?? initiatingUid ?? '' }));
           if (options?.isFinance && options.scopeKey) {
             setFinancesServerConfirmedState({ scopeKey: options.scopeKey, data: false });
             setFinancesErrorState({
@@ -1421,14 +1449,14 @@ export function DataProvider({ children }: { children: ReactNode }) {
           }
           toast.add({
             type: 'error',
-            title: 'Session authorization error',
+            title: options.source + ' · Session authorization error',
             description: message,
           });
         },
         onNonPermissionError: options?.onNonPermissionError,
       });
     },
-    [updateSyncStatus]
+    []
   );
 
   // Subscribe to workspace link, membership, and incoming invitations
@@ -1442,53 +1470,63 @@ export function DataProvider({ children }: { children: ReactNode }) {
       // Offline or transient init errors are handled safely by fallback to user.uid
     });
 
+    let disposed = false;
     const unsubLink = subscribeToUserWorkspaceLink(
       userUid,
-      (link) => {
+      (link, confirmed) => {
+        if (disposed) return;
+        confirmRead('Workspace', confirmed);
         setWorkspaceLink(link);
       },
       (err) => {
-        handleReadPermissionDenied(err);
+        handleReadPermissionDenied(err, { source: 'Workspace', current: () => !disposed });
       }
     );
     const unsubInvites = userEmail
       ? subscribeToIncomingInvitations(
           userEmail,
-          (invites) => {
+          (invites, confirmed) => {
+            if (disposed) return;
+            confirmRead('Invitations', confirmed);
             setIncomingInvitations(invites);
           },
           (err) => {
-            handleReadPermissionDenied(err);
+            handleReadPermissionDenied(err, { source: 'Invitations', current: () => !disposed });
           }
         )
       : () => {};
 
     return () => {
+      disposed = true;
       unsubLink();
       unsubInvites();
     };
-  }, [userUid, userEmail, authRecoveryNonce, handleReadPermissionDenied]);
+  }, [userUid, userEmail, authRecoveryNonce, handleReadPermissionDenied, confirmRead]);
 
   useEffect(() => {
     if (!userUid || workspaceLinkRole !== 'junior' || !workspaceLinkId || workspaceLinkId === userUid) {
       return;
     }
+    let disposed = false;
     const unsubMember = subscribeToOwnMembership(
       workspaceLinkId,
       userUid,
-      (member) => {
+      (member, confirmed) => {
+        if (disposed) return;
+        confirmRead('Membership', confirmed);
         setActiveMembership(member);
       },
       (err) => {
         handleReadPermissionDenied(err, {
+          source: 'Membership', scopeKey: workspaceLinkId, current: () => !disposed,
           onNonPermissionError: () => {
             setActiveMembership(null);
           },
         });
       }
     );
-    return () => unsubMember();
-  }, [userUid, workspaceLinkRole, workspaceLinkId, authRecoveryNonce, handleReadPermissionDenied]);
+    return () => { disposed = true; unsubMember(); };
+  }, [userUid, workspaceLinkRole, workspaceLinkId, authRecoveryNonce, handleReadPermissionDenied, confirmRead]);
 
   // Subscribe to Firestore workspace cases, hearings, finances (senior-only), and activity
   useEffect(() => {
@@ -1634,6 +1672,7 @@ export function DataProvider({ children }: { children: ReactNode }) {
     const casesQ = diaryCasesQuery(casesCol(wsId));
     const unsubCases = onSnapshot(casesQ, { includeMetadataChanges: true }, (snap) => {
       if (!isScopeCallbackValid(scopeKey, storageScopeRef.current, effectDisposed)) return;
+      confirmRead('Cases', !snap.metadata.fromCache && !snap.metadata.hasPendingWrites);
       const result = tracker.update('cases', snap.metadata);
       setCasesServerConfirmedState({ scopeKey, data: result.confirmed });
       hasServerSnapshotRef.current = tracker.complete();
@@ -1708,6 +1747,7 @@ export function DataProvider({ children }: { children: ReactNode }) {
       setCasesServerConfirmedState({ scopeKey, data: false });
       setLoaded(true);
       handleReadPermissionDenied(err, {
+        source: 'Cases', scopeKey, current: () => !effectDisposed,
         onNonPermissionError: () => {
           if (navigator.onLine) {
             toast.add({
@@ -1724,6 +1764,7 @@ export function DataProvider({ children }: { children: ReactNode }) {
     const hearingsQ = query(workspaceHearingsCol(wsId), orderBy('date', 'asc'));
     const unsubHearings = onSnapshot(hearingsQ, { includeMetadataChanges: true }, (hSnap) => {
       if (!isScopeCallbackValid(scopeKey, storageScopeRef.current, effectDisposed)) return;
+      confirmRead('Hearings', !hSnap.metadata.fromCache && !hSnap.metadata.hasPendingWrites);
       const result = tracker.update('hearings', hSnap.metadata);
       setHearingsServerConfirmedState({ scopeKey, data: result.confirmed });
       hasServerSnapshotRef.current = tracker.complete();
@@ -1754,6 +1795,7 @@ export function DataProvider({ children }: { children: ReactNode }) {
       hasServerSnapshotRef.current = false;
       setHearingsServerConfirmedState({ scopeKey, data: false });
       handleReadPermissionDenied(err, {
+        source: 'Hearings', scopeKey, current: () => !effectDisposed,
         onNonPermissionError: () => {
           if (navigator.onLine) {
             toast.add({
@@ -1768,15 +1810,16 @@ export function DataProvider({ children }: { children: ReactNode }) {
 
     // Activity feed subscription (bounded to latest 50 entries for fast loads)
     const actQ = query(caseActivityCol(wsId), orderBy('createdAt', 'desc'), limit(50));
-    const unsubActivity = onSnapshot(actQ, (aSnap) => {
+    const unsubActivity = onSnapshot(actQ, { includeMetadataChanges: true }, (aSnap) => {
       if (!isScopeCallbackValid(scopeKey, storageScopeRef.current, effectDisposed)) return;
+      confirmRead('Activity', !aSnap.metadata.fromCache && !aSnap.metadata.hasPendingWrites);
       setBaseActivitiesState({
         scopeKey,
         data: aSnap.docs.map(d => docToCaseActivity(d.id, d.data() as Record<string, unknown>)),
       });
     }, (err) => {
       if (!isScopeCallbackValid(scopeKey, storageScopeRef.current, effectDisposed)) return;
-      handleReadPermissionDenied(err);
+      handleReadPermissionDenied(err, { source: 'Activity', scopeKey, current: () => !effectDisposed });
     });
 
     return () => {
@@ -1787,11 +1830,12 @@ export function DataProvider({ children }: { children: ReactNode }) {
       unsubHearings();
       unsubActivity();
     };
-  }, [userUid, workspaceId, workspaceRole, storageScope, authRecoveryNonce, flushOutbox, updateSyncStatus, setOutbox, syncScopedOutboxState, setConflicts, handleReadPermissionDenied]);
+  }, [userUid, workspaceId, workspaceRole, storageScope, authRecoveryNonce, flushOutbox, updateSyncStatus, setOutbox, syncScopedOutboxState, setConflicts, handleReadPermissionDenied, confirmRead]);
 
   // Lazy Senior-only financial subscription (attached only when FeesPage or another Senior finance consumer acquires a lease)
   useEffect(() => {
-    if (!userUid || !workspaceId || !storageScope || workspaceRole !== 'senior' || !financesRequested) {
+    if (!userUid || !workspaceId || !storageScope || workspaceRole !== 'senior' || !financesRequested ||
+        workspaceLinkRole !== 'senior' || workspaceLinkId !== userUid || workspaceId !== userUid) {
       return;
     }
 
@@ -1816,6 +1860,7 @@ export function DataProvider({ children }: { children: ReactNode }) {
       (fSnap) => {
         if (!isScopeCallbackValid(scopeKey, storageScopeRef.current, effectDisposed)) return;
         snapshotArrived = true;
+        confirmRead('Fees', !fSnap.metadata.fromCache && !fSnap.metadata.hasPendingWrites);
         const nextMap: Record<string, CaseFinanceRecord> = {};
         for (const d of fSnap.docs) {
           nextMap[d.id] = docToCaseFinance(
@@ -1835,7 +1880,7 @@ export function DataProvider({ children }: { children: ReactNode }) {
         snapshotArrived = true;
         handleReadPermissionDenied(err, {
           scopeKey,
-          isFinance: true,
+          source: 'Fees', current: () => !effectDisposed, isFinance: true,
           onNonPermissionError: () => {
             setFinancesServerConfirmedState({ scopeKey, data: false });
             setFinancesErrorState({ scopeKey, data: formatSyncErrorMessage(err) });
@@ -1850,7 +1895,7 @@ export function DataProvider({ children }: { children: ReactNode }) {
       window.clearTimeout(loadingTimer);
       unsubFinances();
     };
-  }, [userUid, workspaceId, workspaceRole, storageScope, financesRequested, financesRetryNonce, handleReadPermissionDenied]);
+  }, [userUid, workspaceId, workspaceRole, storageScope, financesRequested, financesRetryNonce, workspaceLinkId, workspaceLinkRole, authRecoveryNonce, handleReadPermissionDenied, confirmRead]);
 
   // ── CASE CRUD ─────────────────────────────────────────────────────────────
   const addCase = useCallback(async (d: Partial<Case>): Promise<Case> => {
@@ -3489,7 +3534,10 @@ export function DataProvider({ children }: { children: ReactNode }) {
     </div>
   );
 
-  const diaryWarning = scheduleWarning(isOnline, syncStatus, casesServerConfirmed, hearingsServerConfirmed,
+  const visibleStatus = denied && isOnline ? 'failed' : syncStatus;
+  const diaryWarning = !workspaceId && !denied
+    ? 'Workspace unconfirmed. Check your connection and workspace membership.'
+    : scheduleWarning(isOnline, visibleStatus, casesServerConfirmed, hearingsServerConfirmed,
     sdkPendingWrites || outbox.length > 0, conflicts.length, recovering,
     queueReady?.scope === storageScope && queueReady?.generation === authRecoveryNonce);
 
@@ -3520,8 +3568,8 @@ export function DataProvider({ children }: { children: ReactNode }) {
       getCaseActivity,
       isOnline,
       justCameOnline,
-      syncStatus,
-      syncError,
+      syncStatus: visibleStatus,
+      syncError: denied ? denied + ' · Access denied. Retry sync or sign in again.' : syncError,
       pendingCount: outbox.length,
       conflicts,
       retrySync,

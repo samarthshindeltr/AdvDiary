@@ -162,7 +162,7 @@ import {
   resolveLocalTimeZone,
   saveSmartNotificationPreferences,
 } from "../smart-notifications";
-import { canCreateInitialHearing, createDiaryTracker, diaryReady, scheduleWarning } from "../diary-status";
+import { canCreateInitialHearing, createDiaryTracker, diaryReady, resolveDiaryWorkspace, scheduleWarning } from "../diary-status";
 import { buildScheduledDateIndex, getScheduledCasesForDate } from "../docket";
 import { buildDailyHearingsPdfBlob } from "../pdf";
 import { buildDocketSummary, countScheduledCasesForDateKey } from "../docket";
@@ -3636,8 +3636,8 @@ test("auth recovery & listener safety: one-shot token refresh, no infinite loops
   assert.match(authSrc, /u\.getIdToken\(true\)/);
 
   const storeSrc = fs.readFileSync(path.resolve(process.cwd(), "src/lib/store.tsx"), "utf8");
-  assert.match(storeSrc, /subscribeToUserWorkspaceLink\([\s\S]*?\(err\) => \{\s*handleReadPermissionDenied\(err\);/);
-  assert.match(storeSrc, /subscribeToIncomingInvitations\([\s\S]*?\(err\) => \{\s*handleReadPermissionDenied\(err\);/);
+  assert.match(storeSrc, /subscribeToUserWorkspaceLink\([\s\S]*?\(err\) => \{\s*handleReadPermissionDenied\(err, \{ source: 'Workspace', current: \(\) => !disposed \}\);/);
+  assert.match(storeSrc, /subscribeToIncomingInvitations\([\s\S]*?\(err\) => \{\s*handleReadPermissionDenied\(err, \{ source: 'Invitations', current: \(\) => !disposed \}\);/);
   assert.match(storeSrc, /onSnapshot\(actQ,[\s\S]*?\(err\) => \{\s*if \(!isScopeCallbackValid/);
   assert.match(storeSrc, /handleReadPermissionDenied\(err,\s*\{/);
 });
@@ -3875,7 +3875,7 @@ test("follow-up remediation: concurrent recovery, stale user switch, retry-after
   const storeSrc = fs.readFileSync(path.resolve(process.cwd(), "src/lib/store.tsx"), "utf8");
   assert.match(
     storeSrc,
-    /subscribeToOwnMembership\([\s\S]*?handleReadPermissionDenied\(err,\s*\{[\s\S]*?onNonPermissionError:\s*\(\)\s*=>\s*\{\s*setActiveMembership\(null\);\s*\},?\s*\}\);[\s\S]*?\[userUid,\s*workspaceLinkRole,\s*workspaceLinkId,\s*authRecoveryNonce,\s*handleReadPermissionDenied\]/
+    /subscribeToOwnMembership\([\s\S]*?handleReadPermissionDenied\(err,\s*\{[\s\S]*?onNonPermissionError:\s*\(\)\s*=>\s*\{\s*setActiveMembership\(null\);\s*\},?\s*\}\);[\s\S]*?\[userUid,\s*workspaceLinkRole,\s*workspaceLinkId,\s*authRecoveryNonce,\s*handleReadPermissionDenied,\s*confirmRead\]/
   );
 
   // 6. Fee error classification handles both permission-denied and firestore/permission-denied
@@ -4637,4 +4637,18 @@ test("schedule warnings retain all verification gates and distinguish cache from
   assert.match(scheduleWarning(true, "online", true, true, true, 0, false, true)!, /saved changes/);
   assert.match(scheduleWarning(true, "online", true, true, false, 1, false, true)!, /conflict/);
   assert.match(scheduleWarning(false, "synced", true, true, false, 0, false, true)!, /Reconnect/);
+});
+
+test("workspace resolution waits for the matching account and active Junior membership", () => {
+  const link = { role: "junior", workspaceId: "owner" };
+  const member = { uid: "j", status: "active", workspaceId: "owner" };
+  assert.equal(resolveDiaryWorkspace("j", null, null), "");
+  assert.equal(resolveDiaryWorkspace("j", link, null), "");
+  assert.equal(resolveDiaryWorkspace("j", link, { ...member, status: "inactive" }), "");
+  assert.equal(resolveDiaryWorkspace("j", link, { ...member, workspaceId: "other" }), "");
+  assert.equal(resolveDiaryWorkspace("other", link, member), "");
+  assert.equal(resolveDiaryWorkspace("j", link, member), "owner");
+  const senior = { ...link, role: "senior" };
+  assert.equal(resolveDiaryWorkspace("j", senior, null), "");
+  assert.equal(resolveDiaryWorkspace("owner", senior, null), "owner");
 });
