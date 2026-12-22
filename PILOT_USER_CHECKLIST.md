@@ -22,3 +22,9 @@
 3. Verify the client, case number, hearing date and notes against the online copy. Expect an offline warning. Check Back, reopen the case, and reload while offline.
 4. Reconnect. Confirm the warning clears after sync and the hearing appears exactly once. Repeat as the linked Junior and confirm fees remain hidden.
 5. Still offline in a separate run, switch from Tomorrow to Cases, Calendar, then Cases again. Verify the saved list remains available with no loading screen between tabs. Record tap-to-display time and device model. With remote debugging, confirm performance.timeOrigin stays the same across tab changes. Reload offline, reconnect, and verify Cloud Synced.
+
+### Junior sign-in and denied reads
+
+- In a fresh browser profile start on /fees as a linked Junior. Verify restricted fees, the correct workspace, and a known hearing under Tomorrow after the server confirms the schedule. Reload and repeat. Check a Senior sign-in in the same browser after signing out.
+- In the Firestore emulator only, use a synthetic active Junior with a missing case privacy clearance. Confirm that Cases reports denied access and the schedule remains unconfirmed through Retry Sync. Restore the synthetic clearance, retry, and verify the known case and hearing return with no pending errors. Never remove live clearances to run this test.
+- If access fails, record the source label, route, role and build, without client data or session tokens.

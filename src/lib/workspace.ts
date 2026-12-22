@@ -101,14 +101,16 @@ export async function ensureOwnWorkspaceInitialized(
 
 export function subscribeToUserWorkspaceLink(
   uid: string,
-  onData: (link: UserWorkspaceLink | null) => void,
+  onData: (link: UserWorkspaceLink | null, confirmed: boolean) => void,
   onError?: (err: unknown) => void
 ): Unsubscribe {
   return onSnapshot(
     userWorkspaceDoc(uid),
+    { includeMetadataChanges: true },
     (snap) => {
+      const confirmed = !snap.metadata.fromCache && !snap.metadata.hasPendingWrites;
       if (!snap.exists()) {
-        onData(null);
+        onData(null, confirmed);
         return;
       }
       const d = snap.data() as Record<string, unknown>;
@@ -118,7 +120,7 @@ export function subscribeToUserWorkspaceLink(
         seniorName: typeof d.seniorName === "string" ? d.seniorName : undefined,
         seniorEmail: typeof d.seniorEmail === "string" ? d.seniorEmail : undefined,
         updatedAt: toIso(d.updatedAt),
-      });
+      }, confirmed);
     },
     (err) => {
       onError?.(err);
@@ -129,17 +131,19 @@ export function subscribeToUserWorkspaceLink(
 export function subscribeToOwnMembership(
   workspaceId: string,
   memberUid: string,
-  onData: (member: WorkspaceMember | null) => void,
+  onData: (member: WorkspaceMember | null, confirmed: boolean) => void,
   onError?: (err: unknown) => void
 ): Unsubscribe {
   return onSnapshot(
     workspaceMemberDoc(workspaceId, memberUid),
+    { includeMetadataChanges: true },
     (snap) => {
+      const confirmed = !snap.metadata.fromCache && !snap.metadata.hasPendingWrites;
       if (!snap.exists()) {
-        onData(null);
+        onData(null, confirmed);
         return;
       }
-      onData(docToMember(snap.id, snap.data() as Record<string, unknown>));
+      onData(docToMember(snap.id, snap.data() as Record<string, unknown>), confirmed);
     },
     (err) => {
       onError?.(err);
@@ -222,12 +226,12 @@ export function subscribeToSentInvitations(
 
 export function subscribeToIncomingInvitations(
   email: string,
-  onData: (invites: WorkspaceInvitation[]) => void,
+  onData: (invites: WorkspaceInvitation[], confirmed: boolean) => void,
   onError?: (err: unknown) => void
 ): Unsubscribe {
   const normalized = normalizeEmail(email);
   if (!normalized) {
-    onData([]);
+    onData([], false);
     return () => {};
   }
   const q = query(
@@ -237,11 +241,13 @@ export function subscribeToIncomingInvitations(
   );
   return onSnapshot(
     q,
+    { includeMetadataChanges: true },
     (snap) => {
+      const confirmed = !snap.metadata.fromCache && !snap.metadata.hasPendingWrites;
       const list = snap.docs
         .map((d) => docToInvitation(d.id, d.data() as Record<string, unknown>))
         .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
-      onData(list);
+      onData(list, confirmed);
     },
     (err) => {
       onError?.(err);
