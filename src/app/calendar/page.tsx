@@ -317,7 +317,7 @@ export default function CalendarPage() {
                 {selectedDateFormatted}
               </div>
               <div className="mt-1 inline-flex items-center gap-1.5 rounded-full bg-muted px-2.5 py-0.5 text-[11px] font-semibold text-foreground">
-                {diaryVerified ? "Total Hearings" : "Unverified records"}: {selectedCases.length}
+                {diaryVerified ? "Total Hearings" : "Hearings shown (schedule unconfirmed)"}: {selectedCases.length}
               </div>
             </div>
 

@@ -6,6 +6,21 @@ export function diaryReady(online: boolean, status: SyncStatusKind, cases: boole
     && cases && hearings && !pending && conflicts === 0;
 }
 
+export function scheduleWarning(online: boolean, status: SyncStatusKind, cases: boolean,
+  hearings: boolean, pending: boolean, conflicts: number, recovering: boolean, queueReady: boolean) {
+  if (!online || status === "offline") return "Reconnect to verify your schedule.";
+  if (conflicts) return "Resolve the sync conflict to verify your schedule.";
+  if (status === "failed") return "Sync failed. Check the sync error and retry.";
+  if (pending) return "Waiting for saved changes to sync.";
+  if (recovering) return "Recovering saved changes. Keep this tab open.";
+  if (!queueReady) return "Checking this device for unsent edits.";
+  if (!cases && !hearings) return "Waiting for cases and hearings from the server.";
+  if (!cases) return "Waiting for cases from the server.";
+  if (!hearings) return "Waiting for hearings from the server.";
+  if (!diaryReady(online, status, cases, hearings, pending, conflicts)) return "Waiting for sync to finish.";
+  return null;
+}
+
 // One instance per subscription lifetime. A server-confirmed empty result is
 // authoritative. An empty SDK cache cannot erase the last known diary.
 export function createDiaryTracker() {

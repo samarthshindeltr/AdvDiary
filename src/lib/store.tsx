@@ -1,5 +1,5 @@
 "use client";
-import { canCreateInitialHearing, createDiaryTracker, diaryReady } from "./diary-status";
+import { canCreateInitialHearing, createDiaryTracker, scheduleWarning } from "./diary-status";
 import { diaryCasesQuery } from "./diary-queries.mjs";
 import { AppLogo } from '@/components/app-logo';
 import {
@@ -293,6 +293,8 @@ interface StoreCtx {
   hearings: Hearing[];
   loaded: boolean;
   diaryVerified: boolean;
+  diaryWarning: string | null;
+  canRetryDiary: boolean;
   diaryCheckedAt: string;
   retryDiary: () => void;
   casesServerConfirmed: boolean;
@@ -1615,12 +1617,27 @@ export function DataProvider({ children }: { children: ReactNode }) {
       }, 150);
     };
 
+    // A cache-only acknowledgement can clear pending writes even when the
+    // snapshot is too incomplete to replace the diary. Handle it before returning.
+    const trackWrites = (source: 'cases' | 'hearings', pending: boolean) => {
+      const sources = pendingWriteSourcesRef.current;
+      if (pending) sources.add(source);
+      else sources.delete(source);
+      setSdkPendingWrites(sources.size > 0);
+      if (sources.size) {
+        updateSyncStatus(isOfflineBrowser() ? 'offline' : 'pending');
+      } else if (tracker.complete() && !outboxRef.current.length && navigator.onLine && !flushingRef.current) {
+        updateSyncStatus(prev => prev === 'pending' || prev === 'syncing' ? 'synced' : prev);
+      }
+    };
+
     const casesQ = diaryCasesQuery(casesCol(wsId));
     const unsubCases = onSnapshot(casesQ, { includeMetadataChanges: true }, (snap) => {
       if (!isScopeCallbackValid(scopeKey, storageScopeRef.current, effectDisposed)) return;
       const result = tracker.update('cases', snap.metadata);
       setCasesServerConfirmedState({ scopeKey, data: result.confirmed });
       hasServerSnapshotRef.current = tracker.complete();
+      trackWrites('cases', snap.metadata.hasPendingWrites);
       if (!result.apply) {
         if (!saved.cases && !tracker.received.cases && snap.size) {
           const cached = readDiaryCases(snap);
@@ -1680,34 +1697,10 @@ export function DataProvider({ children }: { children: ReactNode }) {
       setBaseCasesState({ scopeKey, data: newCases });
       setLoaded(true);
 
-      if (snap.metadata.hasPendingWrites) {
-        pendingWriteSourcesRef.current.add('cases');
-      } else {
-        pendingWriteSourcesRef.current.delete('cases');
-      }
       if (!snap.metadata.fromCache) {
         scheduleCloudCacheSave();
       }
 
-      const hasSdkPending = pendingWriteSourcesRef.current.size > 0;
-      setSdkPendingWrites(hasSdkPending);
-
-      if (hasSdkPending) {
-        updateSyncStatus(isOfflineBrowser() ? 'offline' : 'pending');
-      } else if (
-        outboxRef.current.length === 0 &&
-        navigator.onLine &&
-        !flushingRef.current &&
-        syncStatusRef.current !== 'failed'
-      ) {
-        updateSyncStatus(prev =>
-          hasServerSnapshotRef.current && (prev === 'syncing' || prev === 'pending')
-            ? 'synced'
-            : prev === 'failed'
-              ? 'failed'
-              : 'online'
-        );
-      }
     }, (err) => {
       if (!isScopeCallbackValid(scopeKey, storageScopeRef.current, effectDisposed)) return;
       tracker.fail('cases');
@@ -1734,6 +1727,7 @@ export function DataProvider({ children }: { children: ReactNode }) {
       const result = tracker.update('hearings', hSnap.metadata);
       setHearingsServerConfirmedState({ scopeKey, data: result.confirmed });
       hasServerSnapshotRef.current = tracker.complete();
+      trackWrites('hearings', hSnap.metadata.hasPendingWrites);
       if (!result.apply) {
         if (!saved.hearings && !tracker.received.hearings && hSnap.size) {
           const cached = hSnap.docs.map(d => docToHearing(d.id, d.data() as Record<string, unknown>, false));
@@ -1742,17 +1736,6 @@ export function DataProvider({ children }: { children: ReactNode }) {
         setLoaded(true);
         return;
       }
-      if (hSnap.metadata.hasPendingWrites) {
-        pendingWriteSourcesRef.current.add('hearings');
-      } else {
-        pendingWriteSourcesRef.current.delete('hearings');
-      }
-      const anyPending = pendingWriteSourcesRef.current.size > 0;
-      setSdkPendingWrites(anyPending);
-      if (anyPending) {
-        updateSyncStatus(isOfflineBrowser() ? 'offline' : 'pending');
-      }
-
       const allWorkspaceHearings = hSnap.docs.map(d =>
         docToHearing(
           d.id,
@@ -3506,14 +3489,19 @@ export function DataProvider({ children }: { children: ReactNode }) {
     </div>
   );
 
+  const diaryWarning = scheduleWarning(isOnline, syncStatus, casesServerConfirmed, hearingsServerConfirmed,
+    sdkPendingWrites || outbox.length > 0, conflicts.length, recovering,
+    queueReady?.scope === storageScope && queueReady?.generation === authRecoveryNonce);
+
   return (
     <Ctx.Provider value={{
       cases: activeCases,
       hearings: activeHearings,
       loaded,
-      diaryVerified: !recovering && queueReady?.scope === storageScope && queueReady?.generation === authRecoveryNonce &&
-        diaryReady(isOnline, syncStatus, casesServerConfirmed, hearingsServerConfirmed,
-          sdkPendingWrites || outbox.length > 0, conflicts.length),
+      diaryVerified: diaryWarning === null,
+      diaryWarning,
+      canRetryDiary: isOnline && !recovering && !sdkPendingWrites && !outbox.length && !conflicts.length &&
+        syncStatus !== 'pending' && syncStatus !== 'syncing',
       diaryCheckedAt: checked.scopeKey === storageScope ? checked.data : '',
       retryDiary: () => {
         if (flushingRef.current || outboxRef.current.length || pendingWriteSourcesRef.current.size) return;
