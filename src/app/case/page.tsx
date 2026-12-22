@@ -44,7 +44,7 @@ export default function CaseDetailPage() {
   const id = useSyncExternalStore(subscribeToLocation, getCaseIdFromLocation, getServerCaseId);
   const router = useRouter();
   const day = useDiaryDay();
-  const { diaryVerified, getCase, getCaseById, getCaseHearings, getCaseActivity, ensureInitialHearing, updateHearing, updateCase, deleteCase, deleteHearing, workspaceId, workspaceRole } = useStore();
+  const { isOnline, diaryCheckedAt, diaryVerified, getCase, getCaseById, getCaseHearings, getCaseActivity, ensureInitialHearing, updateHearing, updateCase, deleteCase, deleteHearing, workspaceId, workspaceRole } = useStore();
   const { user, displayName } = useAuth();
 
   const [tab, setTab] = useState<Tab>('hearings');
@@ -71,10 +71,10 @@ export default function CaseDetailPage() {
         activeScopeKey,
         retryNonce,
         storeCase,
-        fallbackState,
+        fallbackState: isOnline ? fallbackState : null,
         isSenior: workspaceRole === 'senior',
       }),
-    [id, activeScopeKey, retryNonce, storeCase, fallbackState, workspaceRole]
+    [id, activeScopeKey, retryNonce, storeCase, fallbackState, workspaceRole, isOnline]
   );
   const caseData = detailState.caseData;
   const created = parseISO(caseData?.createdAt || '');
@@ -83,7 +83,7 @@ export default function CaseDetailPage() {
   const caseActivity = useMemo(() => getCaseActivity(id), [id, getCaseActivity]);
 
   useEffect(() => {
-    if (!detailState.shouldFetchFallback || !id || !activeScopeKey) return;
+    if (!isOnline || !detailState.shouldFetchFallback || !id || !activeScopeKey) return;
 
     let cancelled = false;
     const requestCaseId = id;
@@ -120,7 +120,7 @@ export default function CaseDetailPage() {
     return () => {
       cancelled = true;
     };
-  }, [detailState.shouldFetchFallback, id, activeScopeKey, retryNonce, getCaseById]);
+  }, [isOnline, detailState.shouldFetchFallback, id, activeScopeKey, retryNonce, getCaseById]);
 
   useEffect(() => {
     const nextDate = caseData?.nextHearingDate;
@@ -139,6 +139,18 @@ export default function CaseDetailPage() {
       });
     });
   }, [activeScopeKey, diaryVerified, id, caseData?.status, caseData?.nextHearingDate, caseHearings, ensureInitialHearing]);
+
+  // The store hydrates the signed-in workspace and overlays pending offline edits.
+  // Never query the server or claim a missing case while that copy is unavailable.
+  if (id && !isOnline && !caseData) {
+    return (
+      <div role="status" className="mx-auto max-w-sm px-4 py-12 text-center text-sm">
+        <p className="font-medium">Case details unavailable offline</p>
+        <p className="mt-2 text-muted-foreground">Waiting for a saved copy on this device. Reconnect to check the latest details automatically.</p>
+        <button type="button" onClick={() => router.back()} className="mt-4 underline">Go back</button>
+      </div>
+    );
+  }
 
   if (!id || detailState.phase === 'loading') {
     return (
@@ -279,6 +291,14 @@ export default function CaseDetailPage() {
 
   return (
     <div className="page-enter pb-8">
+      {!isOnline && (
+        <div role="status" className="mb-3 rounded-lg bg-amber-50 p-3 text-sm text-amber-900 dark:bg-amber-950 dark:text-amber-100">
+          Offline · Showing saved details. Verify hearing dates when you reconnect.
+          {diaryCheckedAt && Number.isFinite(Date.parse(diaryCheckedAt)) && (
+            <span className="block text-xs">Last snapshot · {new Date(diaryCheckedAt).toLocaleString()}</span>
+          )}
+        </div>
+      )}
       {/* Header */}
       <div className="bg-gradient-to-br from-[#0B2A5B] via-[#0F3573] to-[#1649A0] px-4 pt-5 pb-6 text-white lg:rounded-2xl lg:px-6 lg:shadow-[0_12px_30px_rgba(11,42,91,0.25)]">
         <div className="flex items-center justify-between mb-4">

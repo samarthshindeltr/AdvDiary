@@ -1,6 +1,6 @@
 "use client";
 import { memo, useCallback } from 'react';
-import { useRouter } from 'next/navigation';
+import { useOpenCase } from "@/components/case-navigation";
 import { Phone, MessageCircle, ChevronRight } from 'lucide-react';
 import type { Case } from '@/lib/types';
 import { format, parseISO, isToday, isBefore, startOfDay } from 'date-fns';
@@ -67,7 +67,7 @@ function CaseCardInner({
   todayKey?: string;
   onOpen?: (id: string) => void;
 }) {
-  const router = useRouter();
+  const openCaseDetail = useOpenCase();
   const effectiveHearingDate = hearingDate ?? caseData.nextHearingDate;
   const type = getCardType(caseData, effectiveHearingDate, todayKey);
   const dateLabel = effectiveHearingDate
@@ -84,9 +84,9 @@ function CaseCardInner({
     if (onOpen) {
       onOpen(caseData.id);
     } else {
-      router.push(`/case/?id=${encodeURIComponent(caseData.id)}`);
+      openCaseDetail(caseData.id);
     }
-  }, [onOpen, router, caseData.id]);
+  }, [onOpen, openCaseDetail, caseData.id]);
 
   const handleCall = (e: React.MouseEvent) => {
     e.stopPropagation();

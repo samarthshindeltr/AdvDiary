@@ -4,7 +4,7 @@ import { useState, useMemo } from "react";
 import { useDiaryDay } from "@/lib/use-diary-day";
 import { useStore } from "@/lib/store";
 import { useAuth } from "@/lib/auth";
-import { useRouter } from "next/navigation";
+import { useOpenCase } from "@/components/case-navigation";
 import { buildScheduledDateIndex, getScheduledCasesForDate } from "@/lib/docket";
 import { downloadDailyHearingsPdf } from "@/lib/pdf";
 import { toast } from "@/components/ui/toast";
@@ -40,7 +40,7 @@ export default function CalendarPage() {
   const diaryDay = useDiaryDay();
   const { diaryVerified, hearings, cases } = useStore();
   const { displayName, user } = useAuth();
-  const router = useRouter();
+  const openCaseDetail = useOpenCase();
 
   const [currentMonth, setCurrentMonth] = useState(() => new Date());
   const [selectedDate, setSelectedDate] = useState<Date>(() => new Date());
@@ -352,13 +352,13 @@ export default function CalendarPage() {
                 return (
                   <div
                     key={c.id}
-                    onClick={() => router.push(`/case/?id=${encodeURIComponent(c.id)}`)}
+                    onClick={() => openCaseDetail(c.id)}
                     role="button"
                     tabIndex={0}
                     onKeyDown={(e) => {
                       if (e.key === "Enter" || e.key === " ") {
                         e.preventDefault();
-                        router.push(`/case/?id=${encodeURIComponent(c.id)}`);
+                        openCaseDetail(c.id);
                       }
                     }}
                     className="surface-card case-card-hover p-3.5 cursor-pointer space-y-2"
@@ -434,7 +434,7 @@ export default function CalendarPage() {
                       )}
                       <button
                         type="button"
-                        onClick={() => router.push(`/case/?id=${encodeURIComponent(c.id)}`)}
+                        onClick={() => openCaseDetail(c.id)}
                         className="ml-auto inline-flex min-h-8 items-center gap-1 rounded-full border border-border bg-background px-2.5 text-[11px] font-medium text-muted-foreground hover:bg-muted hover:text-foreground transition-colors"
                       >
                         Details <ExternalLink className="size-3" />

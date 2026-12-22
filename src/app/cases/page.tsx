@@ -1,7 +1,7 @@
 "use client";
 import Link from 'next/link';
-import { memo, useCallback, useEffect, useMemo, useState } from 'react';
-import { useRouter } from 'next/navigation';
+import { memo, useEffect, useMemo, useState } from 'react';
+import { useOpenCase } from "@/components/case-navigation";
 import { format, parseISO } from 'date-fns';
 import { useDiaryDay } from "@/lib/use-diary-day";
 import { useStore } from '@/lib/store';
@@ -133,7 +133,7 @@ const DesktopCaseRow = memo(function DesktopCaseRow({
 export default function CasesPage() {
   const day = useDiaryDay();
   const { diaryVerified, cases } = useStore();
-  const router = useRouter();
+  const openCaseDetail = useOpenCase();
   const [search, setSearch] = useState('');
   const [filter, setFilter] = useState<'all' | 'active' | 'closed'>('all');
   const [page, setPage] = useState(1);
@@ -200,13 +200,6 @@ export default function CasesPage() {
     [filtered, startIndex]
   );
   const hasPagination = filtered.length > PAGE_SIZE;
-
-  const handleOpenCase = useCallback(
-    (id: string) => {
-      router.push(`/case/?id=${encodeURIComponent(id)}`);
-    },
-    [router]
-  );
 
   const tabs: { key: typeof filter; label: string; count: number }[] = [
     { key: 'all', label: 'All', count: cases.length },
@@ -285,7 +278,7 @@ export default function CasesPage() {
                         key={c.id}
                         c={c}
                         todayKey={todayKey}
-                        onOpen={handleOpenCase}
+                        onOpen={openCaseDetail}
                       />
                     ))}
                   </tbody>
@@ -311,7 +304,7 @@ export default function CasesPage() {
               caseData={c}
               showActions={false}
               todayKey={todayKey}
-              onOpen={handleOpenCase}
+              onOpen={openCaseDetail}
             />
           )) : (
             <div className="surface-card text-center py-16 text-muted-foreground">
