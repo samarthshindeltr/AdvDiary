@@ -1,6 +1,7 @@
 import type { Metadata, Viewport } from "next";
 import { Inter, Noto_Sans_Devanagari } from "next/font/google";
 import "./globals.css";
+import { CaseNavigation } from "@/components/case-navigation";
 import { DataProvider } from "@/lib/store";
 import { AuthProvider } from "@/lib/auth";
 import { BottomNav } from "@/components/bottom-nav";
@@ -72,7 +73,7 @@ export default function RootLayout({ children }: Readonly<{ children: React.Reac
                       <main className="w-full min-w-0 flex-1 app-main lg:ml-64 lg:px-8 lg:py-8 lg:pb-8">
                         <div className="mx-auto w-full max-w-[1280px]">
                           <SyncStatusBanner />
-                          {children}
+                          <CaseNavigation>{children}</CaseNavigation>
                         </div>
                       </main>
                     </div>

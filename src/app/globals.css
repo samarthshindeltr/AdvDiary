@@ -213,3 +213,8 @@
   .login-panel, .fab-enter, .nav-indicator, .status-dot-pulse, .float-slow { animation: none !important; }
   .case-card-hover, .kpi-card, .table-row-interactive, .nav-link, .fab-enter, .bar-fill { transition: none !important; }
 }
+
+/* Keep saved lists immediately tappable on disconnected devices. */
+main:has([data-diary-offline]) :is(.page-enter, .motion-stagger > *, .summary-enter, .nav-indicator) {
+  animation: none;
+}

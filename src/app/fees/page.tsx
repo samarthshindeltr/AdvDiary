@@ -1,7 +1,7 @@
 "use client";
 
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { useRouter } from 'next/navigation';
+import { useOpenCase } from "@/components/case-navigation";
 import { useStore } from '@/lib/store';
 import {
   formatINR,
@@ -230,7 +230,7 @@ export default function FeesPage() {
     clearAllWorkspaceDrafts,
     workspaceDrafts,
   } = useUnsavedNavigation();
-  const router = useRouter();
+  const openCaseDetail = useOpenCase();
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState<'all' | 'due' | 'paid' | 'unset'>('all');
   const [page, setPage] = useState(1);
@@ -582,7 +582,7 @@ export default function FeesPage() {
                           <td className="py-3.5 pl-4 pr-3 align-middle">
                             <button
                               type="button"
-                              onClick={() => guardTransition(() => router.push(`/case/?id=${encodeURIComponent(c.id)}`))}
+                              onClick={() => guardTransition(() => openCaseDetail(c.id))}
                               className="text-left font-semibold text-foreground hover:underline"
                             >
                               {c.clientName}
@@ -724,7 +724,7 @@ export default function FeesPage() {
           <FeeCaseCard
             key={`${caseData.id}-${discardSignal}`}
             caseData={caseData}
-            onOpen={() => guardTransition(() => router.push(`/case/?id=${encodeURIComponent(caseData.id)}`))}
+            onOpen={() => guardTransition(() => openCaseDetail(caseData.id))}
             onDirtyChange={handleMobileDirtyChange}
           />
         )) : (

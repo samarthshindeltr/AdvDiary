@@ -74,7 +74,7 @@ export function SyncStatusBanner() {
   const Icon = badgeConfig.icon;
 
   return (
-    <div className="px-4 pt-2 lg:px-0 lg:pt-0 lg:mb-4 space-y-2">
+    <div data-diary-offline={!isOnline || undefined} className="px-4 pt-2 lg:px-0 lg:pt-0 lg:mb-4 space-y-2">
       {!diaryVerified && (
         <div role="status" className="rounded-lg border border-amber-500/50 bg-amber-500/10 p-3 text-sm">
           <strong>Schedule unconfirmed.</strong> {diaryWarning} Check your saved list.
