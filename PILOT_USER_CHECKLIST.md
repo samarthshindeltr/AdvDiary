@@ -28,3 +28,16 @@
 - In a fresh browser profile start on /fees as a linked Junior. Verify restricted fees, the correct workspace, and a known hearing under Tomorrow after the server confirms the schedule. Reload and repeat. Check a Senior sign-in in the same browser after signing out.
 - In the Firestore emulator only, use a synthetic active Junior with a missing case privacy clearance. Confirm that Cases reports denied access and the schedule remains unconfirmed through Retry Sync. Restore the synthetic clearance, retry, and verify the known case and hearing return with no pending errors. Never remove live clearances to run this test.
 - If access fails, record the source label, route, role and build, without client data or session tokens.
+
+### Switching accounts in two tabs
+
+Use a test profile with synthetic cases and no pending edits. Both tabs share one
+Firebase login. Use separate browser profiles for simultaneous different accounts.
+
+1. Sign in as Senior on /fees in tab A. Open tab B on /fees in the same profile.
+2. Sign out in B. Both tabs must return to login and hide all case and fee data.
+3. In B sign in as the linked Junior. Both tabs must restrict fees, confirm the
+   same known hearing, and stay synced through reload. Check for access errors.
+4. Repeat for Senior, then Junior. Repeat with both tabs open before first login.
+5. For an upgrade, finish syncing edits and close every old tab and installed
+   app window before reopening online. Keep site storage intact.
