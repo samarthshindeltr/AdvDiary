@@ -1,6 +1,7 @@
 "use client";
 import Link from 'next/link';
 import { useMemo } from 'react';
+import { useDiaryDay } from "@/lib/use-diary-day";
 import { useStore } from '@/lib/store';
 import { useAuth } from '@/lib/auth';
 import { buildDocketSummary } from '@/lib/docket';
@@ -13,13 +14,14 @@ import {
 import { format } from 'date-fns';
 
 export default function HomePage() {
-  const { cases, hearings, workspaceRole, workspaceName, syncStatus, pendingCount } = useStore();
+  const day = useDiaryDay();
+  const { diaryVerified, cases, hearings, workspaceRole, workspaceName, syncStatus, pendingCount } = useStore();
   const { user, displayName, logout } = useAuth();
   const { isDark, toggleTheme } = useTheme();
 
   const docket = useMemo(
-    () => buildDocketSummary(cases, hearings),
-    [cases, hearings]
+    () => buildDocketSummary(cases, hearings, day),
+    [cases, hearings, day]
   );
 
   const greeting = (() => {
@@ -56,7 +58,7 @@ export default function HomePage() {
           <div className="text-xs font-medium text-muted-foreground">{greeting}</div>
           <div className="flex items-center gap-2.5">
             <h1 className="text-xl font-bold text-foreground tracking-tight">{userName}</h1>
-            <span className="text-xs text-muted-foreground">· {format(new Date(), 'EEEE, d MMMM yyyy')}</span>
+            <span className="text-xs text-muted-foreground">· {format(day, 'EEEE, d MMMM yyyy')}</span>
           </div>
         </div>
         <div className="flex items-center gap-3">
@@ -76,13 +78,14 @@ export default function HomePage() {
         <div>
           <div className="text-xs font-medium text-muted-foreground">{greeting}</div>
           <h1 className="text-xl font-bold text-foreground tracking-tight">{userName}</h1>
-          <div className="text-[13px] text-muted-foreground mt-0.5">{format(new Date(), 'EEEE, d MMMM yyyy')}</div>
+          <div className="text-[13px] text-muted-foreground mt-0.5">{format(day, 'EEEE, d MMMM yyyy')}</div>
         </div>
         {themeToggleBtn}
       </div>
 
       {/* Today's Docket — 3 Statistics */}
       <SummaryCard
+        verified={diaryVerified}
         todayCount={docket.today.length}
         tomorrowCount={docket.tomorrow.length}
         next7DaysCount={docket.next7Days.length}
@@ -118,7 +121,7 @@ export default function HomePage() {
               <div className="min-w-0">
                 <div className="text-sm font-semibold text-card-foreground truncate">Tomorrow</div>
                 <div className="text-[11px] text-muted-foreground truncate">
-                  {docket.tomorrow.length} {docket.tomorrow.length === 1 ? 'hearing' : 'hearings'}
+                  {diaryVerified ? `${docket.tomorrow.length} ${docket.tomorrow.length === 1 ? 'hearing' : 'hearings'}` : 'Schedule unconfirmed'}
                 </div>
               </div>
             </Link>
@@ -158,7 +161,7 @@ export default function HomePage() {
                       ? 'Offline'
                       : pendingCount > 0 || syncStatus === 'pending' || syncStatus === 'syncing'
                         ? 'Syncing…'
-                        : 'Cloud Synced'}
+                        : diaryVerified ? 'Cloud Synced' : 'Schedule unconfirmed'}
                 </span>
               </div>
               <p className="text-xs text-muted-foreground mt-0.5">

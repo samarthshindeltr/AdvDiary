@@ -51,6 +51,7 @@ const REGISTERED_TESTS = [
   'Legacy hearing subcollection rejects missing and soft-deleted parent cases',
   'Active Junior atomic updateHearing + receipt + caseActivity transaction and idempotent replay',
   'Senior atomic lazy fee migration transaction preserves newer caseFinances and clears legacy fields (Junior denied)',
+  'Privacy clearance gates Junior case reads, blocks client audit forgery, and denies legacy fee reads',
 ];
 
 function writeRawResults(rawPath, payload) {
@@ -148,6 +149,7 @@ async function main() {
   try {
     await testEnv.withSecurityRulesDisabled(async (ctx) => {
       const db = ctx.firestore();
+      await setDoc(doc(db, 'casePrivacyAudits', SENIOR_UID), { feeFieldsRemoved: true });
       await setDoc(doc(db, `workspaces/${SENIOR_UID}/members/${JUNIOR_ACTIVE_UID}`), {
         uid: JUNIOR_ACTIVE_UID,
         workspaceId: SENIOR_UID,
@@ -964,6 +966,67 @@ async function main() {
       assert.equal('fee' in (cAfter.data() || {}), false);
       assert.equal('feesPaid' in (cAfter.data() || {}), false);
     }, 'functional');
+
+    await runCase('Privacy clearance gates Junior case reads, blocks client audit forgery, and denies legacy fee reads', async () => {
+      const wsUnclear = 'senior-ws-unclear';
+      const jUnclearUid = 'junior-unclear-1';
+      await testEnv.withSecurityRulesDisabled(async (ctx) => {
+        const db = ctx.firestore();
+        await setDoc(doc(db, `workspaces/${wsUnclear}/members/${jUnclearUid}`), {
+          uid: jUnclearUid,
+          workspaceId: wsUnclear,
+          role: 'junior',
+          status: 'active',
+        });
+        await setDoc(doc(db, `users/${wsUnclear}/cases/c-clean`), {
+          ownerId: wsUnclear,
+          clientName: 'Clean Case',
+          caseNumber: 'CN/1/2026',
+          court: 'HC',
+          status: 'Active',
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+          deletedAt: null,
+        });
+        await setDoc(doc(db, `users/${wsUnclear}/cases/c-legacy`), {
+          ownerId: wsUnclear,
+          clientName: 'Legacy Fee Case',
+          caseNumber: 'CN/2/2026',
+          court: 'HC',
+          status: 'Active',
+          fee: 5000,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+          deletedAt: null,
+        });
+      });
+
+      const jUnclearDb = testEnv.authenticatedContext(jUnclearUid, { email: 'junc@example.com', email_verified: true }).firestore();
+      const sUnclearDb = testEnv.authenticatedContext(wsUnclear, { email: 'sunc@example.com', email_verified: true }).firestore();
+
+      // Before clearance: Senior succeeds, Junior denied
+      await assertSucceeds(getDocs(collection(sUnclearDb, `users/${wsUnclear}/cases`)));
+      await assertFails(getDocs(collection(jUnclearDb, `users/${wsUnclear}/cases`)));
+      await assertFails(getDoc(doc(jUnclearDb, `users/${wsUnclear}/cases/c-clean`)));
+
+      // Clients cannot forge or read casePrivacyAudits
+      await assertFails(setDoc(doc(sUnclearDb, `casePrivacyAudits/${wsUnclear}`), { feeFieldsRemoved: true }));
+      await assertFails(setDoc(doc(jUnclearDb, `casePrivacyAudits/${wsUnclear}`), { feeFieldsRemoved: true }));
+      await assertFails(getDoc(doc(sUnclearDb, `casePrivacyAudits/${SENIOR_UID}`)));
+
+      // Even after clearance is granted by trusted admin, get on legacy fee doc is denied
+      await testEnv.withSecurityRulesDisabled(async (ctx) => {
+        await setDoc(doc(ctx.firestore(), `casePrivacyAudits/${wsUnclear}`), { feeFieldsRemoved: true });
+      });
+      await assertSucceeds(getDoc(doc(jUnclearDb, `users/${wsUnclear}/cases/c-clean`)));
+      await assertFails(getDoc(doc(jUnclearDb, `users/${wsUnclear}/cases/c-legacy`)));
+
+      // Revoking clearance immediately denies Junior again
+      await testEnv.withSecurityRulesDisabled(async (ctx) => {
+        await deleteDoc(doc(ctx.firestore(), `casePrivacyAudits/${wsUnclear}`));
+      });
+      await assertFails(getDocs(collection(jUnclearDb, `users/${wsUnclear}/cases`)));
+    }, 'security');
 
     console.log(`EMULATOR SUMMARY -> Passed: ${passedCount}, Failed: ${failedCount}, Registered: ${REGISTERED_TESTS.length}`);
     if (failedCount > 0) {

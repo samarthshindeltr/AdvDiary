@@ -2,6 +2,8 @@ import type { Case, CaseFinanceRecord, Hearing, WorkspaceRole } from "./types";
 import type { CloudSnapshotCache, PendingCompletionRecord } from "./cloud-cache";
 import { makeInitialHearingId } from "./hearing-id";
 export {
+  acknowledgeOutboxMutationAsync,
+  prepareOutboxReplayAsync,
   commitOutboxRemovalAndEnqueueRecalcAsync,
   enqueueAndVerifyPendingRecalcAsync,
   enqueueOutboxMutationDurableAsync,
@@ -600,12 +602,15 @@ export function loadConflicts(uid: string): SyncConflict[] {
   }
 }
 
-export function saveConflicts(uid: string, list: SyncConflict[]): void {
-  if (!uid) return;
+export function saveConflicts(uid: string, list: SyncConflict[]): boolean {
+  if (!uid) return false;
   try {
-    localStorage.setItem(`${CONFLICTS_PREFIX}:${uid}`, JSON.stringify(list));
+    const key = `${CONFLICTS_PREFIX}:${uid}`;
+    const encoded = JSON.stringify(list);
+    localStorage.setItem(key, encoded);
+    return localStorage.getItem(key) === encoded;
   } catch {
-    // Ignore quota errors
+    return false;
   }
 }
 

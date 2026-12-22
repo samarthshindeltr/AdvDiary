@@ -5,6 +5,7 @@ export interface DailyPdfOptions {
   dateKey: string;
   entries: ScheduledDateCase[];
   advocateName?: string;
+  unverified?: boolean;
 }
 
 /** Format a YYYY-MM-DD date string cleanly without any hearing time. */
@@ -37,6 +38,7 @@ export async function buildDailyHearingsPdfBlob({
   dateKey,
   entries,
   advocateName,
+  unverified,
 }: DailyPdfOptions): Promise<{ blob: Blob; filename: string; pageCount: number }> {
   if (entries.length === 0) {
     throw new Error("No hearings scheduled for this date.");
@@ -52,7 +54,7 @@ export async function buildDailyHearingsPdfBlob({
   const bottomLimit = pageHeight - 16;
 
   const formattedDate = formatPdfDate(dateKey);
-  const generatedOn = format(new Date(), "dd MMM yyyy");
+  const generatedOn = format(new Date(), "dd MMM yyyy HH:mm");
   const hearingDateShort = formatPdfDate(dateKey, "dd MMM yyyy");
 
   const drawTopHeader = (isContinuation: boolean) => {
@@ -192,7 +194,12 @@ export async function buildDailyHearingsPdfBlob({
     doc.setFont("helvetica", "normal");
     doc.setFontSize(8);
     doc.setTextColor(100, 116, 139);
-    doc.text(`ADV-Diary · Generated on ${generatedOn}`, margin, pageHeight - 7);
+    if (unverified) {
+      doc.setTextColor(170, 30, 20);
+      doc.setFont("helvetica", "bold");
+    }
+    const label = unverified ? "UNVERIFIED - May be incomplete. Check court list." : "ADV-Diary";
+    doc.text(`${label} - Generated ${generatedOn}`, margin, pageHeight - 7);
     doc.text(`Page ${p} of ${pageCount}`, pageWidth - margin, pageHeight - 7, { align: "right" });
   }
 

@@ -177,8 +177,19 @@ export interface FormattedSmartNotification {
 
 export function formatSmartNotificationContent(
   type: SmartNotificationType,
-  rawCount: number
+  rawCount: number,
+  unverified = false
 ): FormattedSmartNotification {
+  if (unverified) {
+    const today = type === "today_cases";
+    const heading = today ? "Check today’s hearings" : "Check tomorrow’s hearings";
+    const message = "Schedule unconfirmed. Verify against your saved list.";
+    return {
+      title: "Court reminder", heading, message,
+      destination: today ? "/today" : "/tomorrow",
+      browserBody: heading + ". " + message,
+    };
+  }
   const count = Number.isFinite(rawCount) ? Math.max(0, Math.floor(rawCount)) : 0;
 
   if (type === "today_cases") {
@@ -233,6 +244,7 @@ export interface EvaluateSmartNotificationsInput {
   now?: Date;
   timeZone?: string;
   scheduleReady: boolean;
+  unverified?: boolean;
 }
 
 export function evaluateDueSmartNotifications(
@@ -263,7 +275,7 @@ export function evaluateDueSmartNotifications(
     const id = buildSmartNotificationId(workspaceId, userId, "today_cases", parts.localDate);
     if (!existingIds.has(id)) {
       const count = countScheduledCasesForDateKey(cases, hearings, parts.localDate);
-      const formatted = formatSmartNotificationContent("today_cases", count);
+      const formatted = formatSmartNotificationContent("today_cases", count, input.unverified);
       candidates.push({
         id,
         scopeKey,
@@ -290,7 +302,7 @@ export function evaluateDueSmartNotifications(
     if (!existingIds.has(id)) {
       const tomorrowDate = addDaysToDateKey(parts.localDate, 1);
       const count = countScheduledCasesForDateKey(cases, hearings, tomorrowDate);
-      const formatted = formatSmartNotificationContent("tomorrow_cases", count);
+      const formatted = formatSmartNotificationContent("tomorrow_cases", count, input.unverified);
       candidates.push({
         id,
         scopeKey,

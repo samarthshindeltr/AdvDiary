@@ -49,6 +49,9 @@ import {
   CASE_READ_CONSISTENCY_ERROR,
   classifyFirestoreListenerError,
   commitOutboxRemovalAndEnqueueRecalcAsync,
+  acknowledgeOutboxMutationAsync,
+  prepareOutboxReplayAsync,
+  saveConflicts,
   createOneShotAuthRefreshGuard,
   enqueueAndVerifyPendingRecalcAsync,
   enqueueOutboxMutation,
@@ -159,6 +162,9 @@ import {
   resolveLocalTimeZone,
   saveSmartNotificationPreferences,
 } from "../smart-notifications";
+import { canCreateInitialHearing, createDiaryTracker, diaryReady } from "../diary-status";
+import { buildScheduledDateIndex, getScheduledCasesForDate } from "../docket";
+import { buildDailyHearingsPdfBlob } from "../pdf";
 import { buildDocketSummary, countScheduledCasesForDateKey } from "../docket";
 import type { Case, Hearing } from "../types";
 
@@ -2223,16 +2229,18 @@ test("phase1 remediation: navigation guard link filtering, workspace-scoped draf
 
 test("phase1 remediation: flushOutbox uses explicit scopeKey and guards outboxRef against workspace switches", () => {
   const storeSrc = fs.readFileSync(path.resolve(process.cwd(), "src/lib/store.tsx"), "utf8");
-  assert.match(storeSrc, /const syncScopedOutboxState = useCallback\(\(nextQueue: OutboxMutation\[\], scopeKey: string\) => \{\s*if \(storageScopeRef\.current === scopeKey\) \{\s*outboxRef\.current = nextQueue;\s*\}\s*setOutbox\(nextQueue, scopeKey\);/);
+  assert.match(storeSrc, /const syncScopedOutboxState = useCallback\(\(nextQueue: OutboxMutation\[\], scopeKey: string\) => \{\s*if \(storageScopeRef\.current !== scopeKey\) return;\s*outboxRef\.current = nextQueue;\s*setOutbox\(nextQueue, scopeKey\);/);
 
   // No bare setOutbox(remaining) or setConflicts([...detectedConflicts]) inside flushOutbox
-  const flushStart = storeSrc.indexOf("const flushOutbox = useCallback");
+  const flushStart = storeSrc.indexOf("const replayOutbox = useCallback");
   const retryStart = storeSrc.indexOf("const retrySync = useCallback");
   assert.ok(flushStart > 0 && retryStart > flushStart);
   const flushBody = storeSrc.slice(flushStart, retryStart);
   assert.equal(/setOutbox\([^,)]+\)/.test(flushBody), false);
   assert.equal(/setConflicts\([^,)]+\)/.test(flushBody), false);
-  assert.match(flushBody, /syncScopedOutboxState\(remaining, scopeKey\)/);
+  assert.match(flushBody, /acknowledgeOutboxMutationAsync<OutboxMutation>\(scopeKey, id, recalcCaseId\);\s*syncScopedOutboxState\(next, scopeKey\)/);
+  assert.match(flushBody, /if \(storageScopeRef\.current !== scopeKey\) return;\s*syncScopedOutboxState\(queue, scopeKey\)/);
+  assert.doesNotMatch(flushBody, /saveOutboxAsync\(/);
   assert.match(flushBody, /setConflicts\(\[\.\.\.detectedConflicts\], scopeKey\)/);
 });
 
@@ -4459,5 +4467,163 @@ test("smart court notifications: scheduling windows, exact docket count parity, 
     } else {
       (globalThis as { localStorage: Storage }).localStorage = prevStorage;
     }
+  }
+});
+
+test("diary confirmation requires both listeners in either order and expires before a delayed save", () => {
+  const server = { fromCache: false, hasPendingWrites: false };
+  for (const first of ["cases", "hearings"] as const) {
+    const last = first === "cases" ? "hearings" : "cases";
+    const tracker = createDiaryTracker();
+    tracker.update(first, server);
+    assert.equal(tracker.complete(), false);
+    assert.equal(tracker.update(last, { ...server, fromCache: true }).apply, false);
+    assert.equal(tracker.received[last], false);
+    assert.equal(tracker.complete(), false);
+    assert.equal(tracker.update(last, server).apply, true);
+    assert.equal(tracker.complete(), true);
+    assert.equal(tracker.received[last], true, "late hydration cannot replace a confirmed empty result");
+    tracker.update(first, { ...server, hasPendingWrites: true });
+    assert.equal(tracker.complete(), false);
+    tracker.update(first, server);
+    assert.equal(tracker.complete(), true);
+    tracker.fail(last);
+    assert.equal(tracker.complete(), false);
+    tracker.update(last, server);
+    assert.equal(tracker.complete(), true);
+    assert.equal(tracker.update(first, { ...server, fromCache: true }).apply, false);
+    assert.equal(tracker.complete(), false);
+    assert.equal(createDiaryTracker().complete(), false, "new workspace starts unconfirmed");
+  }
+});
+
+test("unconfirmed diaries cannot claim a clear day, including in reminders", () => {
+  for (const status of ["failed", "offline", "pending", "syncing"] as const) {
+    assert.equal(diaryReady(true, status, true, true, false, 0), false);
+  }
+  assert.equal(diaryReady(false, "synced", true, true, false, 0), false);
+  assert.equal(diaryReady(true, "online", true, false, false, 0), false);
+  assert.equal(diaryReady(true, "online", false, true, false, 0), false);
+  assert.equal(diaryReady(true, "online", true, true, true, 0), false);
+  assert.equal(diaryReady(true, "online", true, true, false, 1), false);
+  assert.equal(diaryReady(true, "synced", true, true, false, 0), true);
+  for (const type of ["today_cases", "tomorrow_cases"] as const) {
+    const reminder = formatSmartNotificationContent(type, 0, true);
+    assert.match(reminder.browserBody, /unconfirmed/);
+    assert.doesNotMatch(reminder.heading, /no cases/i);
+  }
+});
+
+test("1,000 cases and 5,000 hearings retain all 35 matters across midnight, calendar and PDF", async () => {
+  const date = "2027-01-01";
+  const cases = Array.from({ length: 1000 }, (_, i) =>
+    makeCase({ id: String(i), clientName: "Test " + i, nextHearingDate: i < 35 ? date : null }));
+  const hearings = Array.from({ length: 5000 }, (_, i) =>
+    makeHearing({ id: String(i), caseId: String(i % 1000), date: i < 35 ? date : "2026-12-01", completed: i >= 35 }));
+  const before = new Date(2026, 11, 31, 23, 59);
+  const after = new Date(2027, 0, 1, 0, 1);
+  const tomorrow = buildDocketSummary(cases, hearings, before).tomorrow;
+  const today = buildDocketSummary(cases, hearings, after).today;
+  assert.equal(today.length, 35);
+  assert.deepEqual(today, tomorrow);
+  const index = buildScheduledDateIndex(cases, hearings, after);
+  const entries = getScheduledCasesForDate(cases, hearings, date, index);
+  assert.deepEqual(new Set(entries.map(e => e.caseData.id)), new Set(today.map(t => t.c.id)));
+  assert.ok(entries.every(e => e.hearings.length === 1 && e.hearings[0].caseId === e.caseData.id));
+  const pdf = await buildDailyHearingsPdfBlob({ dateKey: date, entries, unverified: true });
+  assert.ok(pdf.pageCount > 1);
+  const content = await pdf.blob.text();
+  assert.equal(content.split("UNVERIFIED").length - 1, pdf.pageCount);
+  for (const entry of entries) assert.ok(content.includes(entry.caseData.clientName + ")"));
+});
+
+test("initial hearing creation skips deleted, missing, closed and rescheduled cases", () => {
+  const date = "2027-01-01";
+  const parent = { nextHearingDate: date, status: "Active" };
+  assert.equal(canCreateInitialHearing(parent, date), true);
+  assert.equal(canCreateInitialHearing(undefined, date), false);
+  assert.equal(canCreateInitialHearing(parent, "2027-02-01"), false);
+  assert.equal(canCreateInitialHearing({ ...parent, deletedAt: "2026-12-31" }, date), false);
+  assert.equal(canCreateInitialHearing({ ...parent, status: "Closed" }, date), false);
+});
+
+test("legacy cases: unknown creation dates survive backup, docket and calendar lookup", async () => {
+  const date = "2027-01-01";
+  const { json } = await buildBackupFile({
+    cases: [makeCase({ createdAt: "", nextHearingDate: null })],
+    hearings: [makeHearing({ date })],
+    accountLabel: "Synthetic test",
+  });
+  const backup = await parseAndVerifyBackupFile(json);
+  assert.equal(backup.cases[0].createdAt, "");
+  const docket = buildDocketSummary(backup.cases, backup.hearings, new Date(2027, 0, 1));
+  assert.deepEqual(docket.today.map(item => item.c.id), ["case-1"]);
+  assert.equal(getScheduledCasesForDate(backup.cases, backup.hearings, date).length, 1);
+});
+
+test("outbox: replay preserves a newer edit to the same hearing across a restart", async () => {
+  const previous = (globalThis as Record<string, unknown>).localStorage;
+  try {
+    for (const customIdb of [createMockIdbFactory(), null]) {
+      (globalThis as Record<string, unknown>).localStorage = createMemoryLocalStorage();
+      const scope = "synthetic:hearing";
+      const first: OutboxMutation = {
+        kind: "addHearing", mutationId: "add", targetId: "h1", caseId: "case-1",
+        payload: makeHearing({ id: "h1", date: "2027-01-01" }), createdAtIso: "2026-12-20T00:00:00Z",
+      };
+      const second: OutboxMutation = {
+        kind: "updateHearing", mutationId: "move", targetId: "h1", caseId: "case-1",
+        patch: { date: "2027-01-02" }, baseUpdatedAtIso: "", createdAtIso: "2026-12-20T00:01:00Z",
+      };
+      const options = { customIdb, merge: enqueueOutboxMutation };
+      await enqueueOutboxMutationDurableAsync<OutboxMutation>(scope, first, options);
+      await prepareOutboxReplayAsync<OutboxMutation>(scope, customIdb);
+      await enqueueOutboxMutationDurableAsync<OutboxMutation>(scope, second, options);
+      const reloaded = await loadOutboxAsync<OutboxMutation>(scope, customIdb);
+      assert.deepEqual(reloaded.map(m => m.mutationId), ["add", "move"]);
+      assert.ok(reloaded[0].kind === "addHearing");
+      assert.equal(reloaded[0].payload.date, "2027-01-01");
+      await acknowledgeOutboxMutationAsync(scope, "add", "case-1", customIdb);
+      assert.deepEqual(await loadOutboxAsync(scope, customIdb), [second]);
+      assert.deepEqual(await loadPendingRecalcAsync(scope, customIdb), ["case-1"]);
+      await assert.rejects(acknowledgeOutboxMutationAsync(scope, "move", undefined, customIdb));
+      assert.deepEqual(await loadOutboxAsync(scope, customIdb), [second]);
+      await prepareOutboxReplayAsync(scope, customIdb);
+      await acknowledgeOutboxMutationAsync(scope, "move", "case-1", customIdb);
+      assert.deepEqual(await loadOutboxAsync(scope, customIdb), []);
+    }
+  } finally {
+    (globalThis as Record<string, unknown>).localStorage = previous;
+  }
+});
+
+test("outbox: acknowledging a case does not erase concurrent changes or resurrect completed edits", async () => {
+  const scope = "synthetic:case";
+  const idb = createMockIdbFactory();
+  await enqueueOutboxMutationDurableAsync(scope, { mutationId: "old" }, { customIdb: idb });
+  await prepareOutboxReplayAsync(scope, idb);
+  const save = (mutationId: string) => enqueueOutboxMutationDurableAsync(scope, { mutationId }, { customIdb: idb });
+  await Promise.all([
+    save("before"),
+    acknowledgeOutboxMutationAsync(scope, "old", undefined, idb),
+    save("after"),
+  ]);
+  assert.deepEqual((await loadOutboxAsync(scope, idb)).map(m => m.mutationId).sort(), ["after", "before"]);
+});
+
+test("outbox: a full device retains the queued edit and reports failed conflict storage", async () => {
+  const previous = (globalThis as Record<string, unknown>).localStorage;
+  const storage = createMemoryLocalStorage();
+  (globalThis as Record<string, unknown>).localStorage = storage;
+  try {
+    const scope = "synthetic:quota";
+    await enqueueOutboxMutationDurableAsync(scope, { mutationId: "retain" }, { customIdb: null });
+    await prepareOutboxReplayAsync(scope, null);
+    storage.setItem = () => { throw new Error("QuotaExceededError"); };
+    await assert.rejects(acknowledgeOutboxMutationAsync(scope, "retain", undefined, null));
+    assert.equal(saveConflicts(scope, []), false);
+    assert.deepEqual((await loadOutboxAsync(scope, null)).map(m => m.mutationId), ["retain"]);
+  } finally {
+    (globalThis as Record<string, unknown>).localStorage = previous;
   }
 });

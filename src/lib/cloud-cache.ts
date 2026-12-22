@@ -605,6 +605,14 @@ export async function loadOutboxAsync<T extends { mutationId: string }>(
   customIdb?: IDBFactory | null
 ): Promise<T[]> {
   if (!scopeKey) return [];
+  // The read may migrate a legacy queue, so serialize it with edits and acknowledgements.
+  return runWithOutboxLock(scopeKey, () => readOutboxUnlocked<T>(scopeKey, customIdb));
+}
+
+async function readOutboxUnlocked<T extends { mutationId: string }>(
+  scopeKey: string,
+  customIdb?: IDBFactory | null
+): Promise<T[]> {
   const legacyItems = readLegacyOutboxFromLs<T>(scopeKey);
   const idb = resolveIdb(customIdb);
 
@@ -717,8 +725,10 @@ export async function saveOutboxAsync<T extends { mutationId: string }>(
 
   if (typeof localStorage !== "undefined") {
     try {
-      localStorage.setItem(getLegacyOutboxLsKey(scopeKey), JSON.stringify(deduped));
-      return true;
+      const key = getLegacyOutboxLsKey(scopeKey);
+      const encoded = JSON.stringify(deduped);
+      localStorage.setItem(key, encoded);
+      return localStorage.getItem(key) === encoded;
     } catch {
       return false;
     }
@@ -732,7 +742,10 @@ const outboxLockChains = new Map<string, Promise<void>>();
  * Serialize outbox read-modify-write operations per workspace scopeKey so
  * rapid concurrent offline actions never overwrite each other's mutations.
  */
-export function runWithOutboxLock<R>(scopeKey: string, task: () => Promise<R>): Promise<R> {
+export async function runWithOutboxLock<R>(scopeKey: string, task: () => Promise<R>): Promise<R> {
+  if (typeof navigator !== "undefined" && navigator.locks?.request) {
+    return await navigator.locks.request("advdiary-outbox:" + scopeKey, task);
+  }
   const prev = outboxLockChains.get(scopeKey) ?? Promise.resolve();
   const next = prev.then(task, task);
   const settled = next.then(
@@ -755,7 +768,6 @@ export async function enqueueOutboxMutationDurableAsync<T extends { mutationId: 
   scopeKey: string,
   mutation: T,
   options?: {
-    inMemoryQueue?: T[];
     merge?: (current: T[], incoming: T) => T[];
     customIdb?: IDBFactory | null;
   }
@@ -765,11 +777,15 @@ export async function enqueueOutboxMutationDurableAsync<T extends { mutationId: 
   }
   const customIdb = options?.customIdb;
   return runWithOutboxLock(scopeKey, async () => {
-    const persisted = await loadOutboxAsync<T>(scopeKey, customIdb);
-    const base = deduplicateByMutationId(persisted, options?.inMemoryQueue ?? []);
-    const nextQueue = options?.merge
-      ? options.merge(base, mutation)
-      : deduplicateByMutationId(base, [mutation]);
+    const persisted = await readOutboxUnlocked<T & ReplayState>(scopeKey, customIdb);
+    if (persisted.some(item => item.mutationId === mutation.mutationId)) return persisted;
+    // A previous network request may already have committed. Never fold another
+    // change into its payload or reuse its receipt ID, even after restarting.
+    const started = persisted.filter(item => item.replayStarted);
+    const editable = persisted.filter(item => !item.replayStarted);
+    const nextQueue = [...started, ...(options?.merge
+      ? options.merge(editable, mutation)
+      : [...editable, mutation])];
     const saved = await saveOutboxAsync(scopeKey, nextQueue, customIdb);
     if (!saved) {
       throw new Error(
@@ -777,6 +793,53 @@ export async function enqueueOutboxMutationDurableAsync<T extends { mutationId: 
       );
     }
     return nextQueue;
+  });
+}
+
+type ReplayState = { replayStarted?: boolean };
+
+// Keep the device lock only for the local transaction. A slow network must
+// never prevent a new offline edit from being durably saved.
+export function prepareOutboxReplayAsync<T extends { mutationId: string }>(
+  scopeKey: string, customIdb?: IDBFactory | null
+): Promise<T[]> {
+  return runWithOutboxLock(scopeKey, async () => {
+    const queue = await readOutboxUnlocked<T & ReplayState>(scopeKey, customIdb);
+    if (queue.every(item => item.replayStarted)) return queue;
+    const prepared = queue.map(item => ({ ...item, replayStarted: true }));
+    if (!await saveOutboxAsync(scopeKey, prepared, customIdb)) {
+      throw new Error("Could not secure pending changes on this device. Retry sync.");
+    }
+    const verified = await readOutboxUnlocked<T & ReplayState>(scopeKey, customIdb);
+    if (verified.length !== prepared.length || !verified.every((item, i) =>
+      item.replayStarted && item.mutationId === prepared[i].mutationId)) {
+      throw new Error("Could not verify the pending changes. Retry sync.");
+    }
+    return verified;
+  });
+}
+
+// Acknowledge just one mutation against the latest durable queue. Other edits
+// may have arrived during the server request, including edits to this matter.
+export function acknowledgeOutboxMutationAsync<T extends { mutationId: string }>(
+  scopeKey: string, mutationId: string, recalcCaseId?: string, customIdb?: IDBFactory | null
+): Promise<T[]> {
+  return runWithOutboxLock(scopeKey, async () => {
+    const current = await readOutboxUnlocked<T & ReplayState>(scopeKey, customIdb);
+    if (!current.some(item => item.mutationId === mutationId && item.replayStarted)) {
+      throw new Error("The pending edit could not be verified. Recheck this diary.");
+    }
+    const next = current.filter(item => item.mutationId !== mutationId);
+    if (recalcCaseId) {
+      await commitOutboxRemovalAndEnqueueRecalcAsync(scopeKey, recalcCaseId, next, customIdb);
+    } else if (!await saveOutboxAsync(scopeKey, next, customIdb)) {
+      throw new Error("Could not save sync progress on this device. Retry sync.");
+    }
+    const verified = await readOutboxUnlocked<T>(scopeKey, customIdb);
+    if (verified.length !== next.length || !verified.every((item, i) => item.mutationId === next[i].mutationId)) {
+      throw new Error("Could not verify sync progress on this device. Retry sync.");
+    }
+    return verified;
   });
 }
 
@@ -864,7 +927,7 @@ export async function enqueueAndVerifyPendingRecalcAsync(
 export async function commitOutboxRemovalAndEnqueueRecalcAsync(
   scopeKey: string,
   caseId: string,
-  nextOutboxQueue: unknown[],
+  nextOutboxQueue: { mutationId: string }[],
   customIdb?: IDBFactory | null
 ): Promise<string[]> {
   if (!scopeKey || !caseId) throw new Error("Missing scopeKey or caseId.");
@@ -924,10 +987,14 @@ export async function commitOutboxRemovalAndEnqueueRecalcAsync(
       });
       return result;
     } catch {
-      // Fallback to verified enqueue before caller mutates localStorage outbox
+      // Persist the recalculation first so a crash can only cause a retry.
     }
   }
-  return enqueueAndVerifyPendingRecalcAsync(scopeKey, caseId, customIdb);
+  const pending = await enqueueAndVerifyPendingRecalcAsync(scopeKey, caseId, customIdb);
+  if (!await saveOutboxAsync(scopeKey, nextOutboxQueue, customIdb)) {
+    throw new Error("Could not save hearing sync progress on this device. Retry sync.");
+  }
+  return pending;
 }
 
 /**

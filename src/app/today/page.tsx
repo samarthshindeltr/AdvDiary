@@ -2,6 +2,7 @@
 
 import { useMemo } from "react";
 import Link from "next/link";
+import { useDiaryDay } from "@/lib/use-diary-day";
 import { useStore } from "@/lib/store";
 import { buildDocketSummary } from "@/lib/docket";
 import { CaseCard } from "@/components/case-card";
@@ -10,11 +11,12 @@ import { Plus, CalendarCheck, ArrowRight } from "lucide-react";
 import { format } from "date-fns";
 
 export default function TodayPage() {
-  const { cases, hearings } = useStore();
+  const day = useDiaryDay();
+  const { diaryVerified, cases, hearings } = useStore();
 
   const docket = useMemo(
-    () => buildDocketSummary(cases, hearings),
-    [cases, hearings]
+    () => buildDocketSummary(cases, hearings, day),
+    [cases, hearings, day]
   );
 
   return (
@@ -24,7 +26,7 @@ export default function TodayPage() {
         <div>
           <h1 className="text-xl font-bold text-foreground tracking-tight">Today&apos;s Hearings</h1>
           <div className="text-xs text-muted-foreground mt-0.5">
-            {format(new Date(), "EEEE, d MMMM yyyy")}
+            {format(day, "EEEE, d MMMM yyyy")}
           </div>
         </div>
         <Link
@@ -40,12 +42,13 @@ export default function TodayPage() {
       <div className="px-4 pt-5 pb-4 lg:hidden">
         <h1 className="text-xl font-bold text-foreground tracking-tight">Today&apos;s Hearings</h1>
         <div className="text-[13px] text-muted-foreground mt-0.5">
-          {format(new Date(), "EEEE, d MMMM yyyy")}
+          {format(day, "EEEE, d MMMM yyyy")}
         </div>
       </div>
 
       {/* Summary */}
       <SummaryCard
+        verified={diaryVerified}
         todayCount={docket.today.length}
         tomorrowCount={docket.tomorrow.length}
         next7DaysCount={docket.next7Days.length}
@@ -64,12 +67,12 @@ export default function TodayPage() {
                   Today
                 </h2>
                 <p className="text-[11px] text-muted-foreground truncate">
-                  Hearings scheduled for {format(new Date(), "d MMM yyyy")}
+                  Hearings scheduled for {format(day, "d MMM yyyy")}
                 </p>
               </div>
             </div>
             <span className="shrink-0 rounded-full bg-muted px-2.5 py-0.5 text-xs font-semibold text-foreground">
-              {docket.today.length}
+              {diaryVerified ? docket.today.length : "?"}
             </span>
           </div>
 
@@ -83,10 +86,10 @@ export default function TodayPage() {
             <div className="surface-card text-center py-12 px-6 text-muted-foreground">
               <div className="text-3xl mb-2.5">📋</div>
               <div className="text-sm font-semibold text-foreground">
-                No hearings scheduled for today
+                {diaryVerified ? "No hearings scheduled for today" : "Today’s hearings are unconfirmed"}
               </div>
               <div className="text-xs mt-1">
-                Add a new case or check Tomorrow &amp; Upcoming hearings from Home.
+                {diaryVerified ? "Check Tomorrow & Upcoming hearings from Home." : "Check your saved list or confirm with your chamber."}
               </div>
               <div className="mt-4 flex items-center justify-center gap-3">
                 <Link

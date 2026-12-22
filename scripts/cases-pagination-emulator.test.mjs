@@ -6,6 +6,7 @@
  *   npx firebase emulators:exec --only firestore --project adv-diary-rules-test "node --test scripts/cases-pagination-emulator.test.mjs"
  */
 
+import { diaryCasesQuery } from '../src/lib/diary-queries.mjs';
 import test, { after, before, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -67,6 +68,7 @@ function assertCursorValid(cursor, expectedScopeKey, expectedCollectionPath) {
 async function seedWorkspaceMembership(testEnv, seniorUid, juniorUid) {
   await testEnv.withSecurityRulesDisabled(async (ctx) => {
     const db = ctx.firestore();
+    await setDoc(doc(db, 'casePrivacyAudits', seniorUid), { feeFieldsRemoved: true });
     await setDoc(doc(db, `workspaces/${seniorUid}/members/${juniorUid}`), {
       uid: juniorUid,
       workspaceId: seniorUid,
@@ -331,4 +333,56 @@ test('security: Senior & Active Junior read permitted workspace cases, outsider 
     getDocs(query(collection(outsiderDb, 'users', SENIOR_A, 'cases'), orderBy(documentId(), 'asc'), limit(PAGE_SIZE)))
   );
   await assertFails(getDoc(doc(outsiderDb, 'users', SENIOR_A, 'cases', 'case-0001')));
+});
+
+test('live diary: keep parents without createdAt so their hearings remain visible', async () => {
+  const expected = await seedSyntheticCases(testEnv, SENIOR_A, 9);
+  await seedWorkspaceMembership(testEnv, SENIOR_A, JUNIOR_A);
+  const parentId = expected[4]; // active and missing createdAt
+  await testEnv.withSecurityRulesDisabled(async ctx => {
+    await setDoc(doc(ctx.firestore(), 'users', SENIOR_A, 'hearings', 'today'), {
+      ownerId: SENIOR_A, caseId: parentId, date: '2027-01-01', completed: false,
+    });
+  });
+  for (const uid of [SENIOR_A, JUNIOR_A]) {
+    const db = testEnv.authenticatedContext(uid, { email_verified: true }).firestore();
+    const cases = await getDocs(diaryCasesQuery(collection(db, 'users', SENIOR_A, 'cases')));
+    const hearing = await getDoc(doc(db, 'users', SENIOR_A, 'hearings', 'today'));
+    assert.deepEqual(cases.docs.map(d => d.id), expected);
+    const parent = cases.docs.find(d => d.id === hearing.data().caseId);
+    assert.ok(parent);
+    assert.equal(parent.data().createdAt, undefined);
+    assert.equal(parent.data().status, 'Active');
+  }
+});
+
+test('privacy: block legacy fee fields until trusted cleanup, including both list queries', async () => {
+  const ws = SENIOR_A;
+  const junior = testEnv.authenticatedContext(JUNIOR_A).firestore();
+  const senior = testEnv.authenticatedContext(ws).firestore();
+  const cases = db => collection(db, 'users', ws, 'cases');
+  const audit = db => doc(db, 'casePrivacyAudits', ws);
+  const clean = { ownerId: ws, status: 'Active', clientName: 'Synthetic', court: 'Court', caseNumber: '1' };
+  await testEnv.withSecurityRulesDisabled(async ctx => {
+    const db = ctx.firestore();
+    await setDoc(doc(db, 'workspaces', ws, 'members', JUNIOR_A), { role: 'junior', status: 'active' });
+    await setDoc(doc(cases(db), 'old'), { ...clean, fee: 100 });
+    await setDoc(doc(cases(db), 'dated'), { ...clean, createdAt: '2026-01-01', feesPaid: 0 });
+  });
+  for (const db of [junior, senior]) await assertFails(setDoc(audit(db), { feeFieldsRemoved: true }));
+  await assertFails(getDoc(doc(cases(junior), 'old')));
+  await assertFails(getDoc(doc(cases(junior), 'dated')));
+  await assertFails(getDocs(diaryCasesQuery(cases(junior))));
+  await assertFails(getDocs(query(cases(junior), orderBy('createdAt', 'desc'))));
+  assert.equal((await getDocs(cases(senior))).size, 2);
+  await testEnv.withSecurityRulesDisabled(async ctx => {
+    const db = ctx.firestore();
+    await setDoc(doc(cases(db), 'old'), clean);
+    await setDoc(doc(cases(db), 'dated'), { ...clean, createdAt: '2026-01-01' });
+    await setDoc(audit(db), { feeFieldsRemoved: true });
+  });
+  const rows = await getDocs(diaryCasesQuery(cases(junior)));
+  assert.equal(rows.size, 2);
+  for (const row of rows.docs) assert.ok(!('fee' in row.data()) && !('feesPaid' in row.data()));
+  await assertSucceeds(getDoc(doc(cases(junior), 'old')));
 });

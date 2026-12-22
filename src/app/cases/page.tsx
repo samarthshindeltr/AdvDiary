@@ -3,6 +3,7 @@ import Link from 'next/link';
 import { memo, useCallback, useEffect, useMemo, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import { format, parseISO } from 'date-fns';
+import { useDiaryDay } from "@/lib/use-diary-day";
 import { useStore } from '@/lib/store';
 import { CaseCard, getCardType } from '@/components/case-card';
 import type { Case } from '@/lib/types';
@@ -130,7 +131,8 @@ const DesktopCaseRow = memo(function DesktopCaseRow({
 });
 
 export default function CasesPage() {
-  const { cases } = useStore();
+  const day = useDiaryDay();
+  const { diaryVerified, cases } = useStore();
   const router = useRouter();
   const [search, setSearch] = useState('');
   const [filter, setFilter] = useState<'all' | 'active' | 'closed'>('all');
@@ -147,7 +149,7 @@ export default function CasesPage() {
     return () => mq.removeEventListener('change', sync);
   }, []);
 
-  const todayKey = format(new Date(), 'yyyy-MM-dd');
+  const todayKey = format(day, 'yyyy-MM-dd');
 
   const { activeCount, closedCount } = useMemo(() => {
     let active = 0;
@@ -293,7 +295,7 @@ export default function CasesPage() {
           ) : (
             <div className="surface-card text-center py-16 text-muted-foreground">
               <div className="text-4xl mb-3">🔍</div>
-              <div className="text-sm font-medium text-foreground">No cases found</div>
+              <div className="text-sm font-medium text-foreground">{diaryVerified ? "No cases found" : "Case list unverified"}</div>
               <div className="text-xs mt-1">{search ? 'Try a different search or filter' : 'Click "New Case" to add your first case'}</div>
             </div>
           )}
@@ -314,7 +316,7 @@ export default function CasesPage() {
           )) : (
             <div className="surface-card text-center py-16 text-muted-foreground">
               <div className="text-4xl mb-3">🔍</div>
-              <div className="text-sm font-medium text-foreground">No cases found</div>
+              <div className="text-sm font-medium text-foreground">{diaryVerified ? "No cases found" : "Case list unverified"}</div>
               <div className="text-xs mt-1">{search ? 'Try a different search or filter' : 'Tap + to add your first case'}</div>
             </div>
           )}

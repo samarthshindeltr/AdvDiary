@@ -2,6 +2,7 @@
 
 import { useState, useMemo } from "react";
 import Link from "next/link";
+import { useDiaryDay } from "@/lib/use-diary-day";
 import { useStore } from "@/lib/store";
 import { buildDocketSummary } from "@/lib/docket";
 import { CaseCard } from "@/components/case-card";
@@ -11,12 +12,13 @@ import { format, addDays } from "date-fns";
 type TomorrowTab = "all" | "tomorrow" | "upcoming";
 
 export default function TomorrowPage() {
-  const { cases, hearings } = useStore();
+  const day = useDiaryDay();
+  const { diaryVerified, cases, hearings } = useStore();
   const [activeTab, setActiveTab] = useState<TomorrowTab>("tomorrow");
 
   const docket = useMemo(
-    () => buildDocketSummary(cases, hearings),
-    [cases, hearings]
+    () => buildDocketSummary(cases, hearings, day),
+    [cases, hearings, day]
   );
 
   const tabs: {
@@ -39,7 +41,7 @@ export default function TomorrowPage() {
       key: "tomorrow",
       label: "Tomorrow",
       count: docket.tomorrow.length,
-      subtitle: `Hearings scheduled for ${format(addDays(new Date(), 1), "EEEE, d MMM yyyy")}`,
+      subtitle: `Hearings scheduled for ${format(addDays(day, 1), "EEEE, d MMM yyyy")}`,
       emptyText: "No hearings scheduled for tomorrow.",
       icon: CalendarClock,
     },
@@ -122,7 +124,7 @@ export default function TomorrowPage() {
                   : "bg-muted text-muted-foreground hover:bg-border hover:text-foreground"
               }`}
             >
-              {tab.label} ({tab.count})
+              {tab.label} ({diaryVerified ? tab.count : "?"})
             </button>
           ))}
         </div>
@@ -144,7 +146,7 @@ export default function TomorrowPage() {
               </div>
             </div>
             <span className="shrink-0 rounded-full bg-muted px-2.5 py-0.5 text-xs font-semibold text-foreground">
-              {visibleItems.length}
+              {diaryVerified ? visibleItems.length : "?"}
             </span>
           </div>
 
@@ -155,15 +157,16 @@ export default function TomorrowPage() {
                   key={`${activeTab}-${c.id}-${date}`}
                   caseData={c}
                   hearingDate={date}
+                  todayKey={format(day, "yyyy-MM-dd")}
                 />
               ))}
             </div>
           ) : (
             <div className="surface-card text-center py-12 px-6 text-muted-foreground">
               <div className="text-3xl mb-2.5">📅</div>
-              <div className="text-sm font-semibold text-foreground">{currentTab.emptyText}</div>
+              <div className="text-sm font-semibold text-foreground">{diaryVerified ? currentTab.emptyText : "Schedule unconfirmed. Check your saved list."}</div>
               <p className="text-xs mt-1">
-                Switch filter tabs above or add a new case to schedule a date.
+                {diaryVerified ? "Switch filters or add a new case." : "Confirm the date with your chamber."}
               </p>
             </div>
           )}

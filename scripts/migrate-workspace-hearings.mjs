@@ -128,21 +128,6 @@ function normalizeHearingId(caseId, rawDocId, date) {
   return { ok: true, canonicalId: `initial-${caseId}-${embeddedDate}` };
 }
 
-function toLegacyHearingId(caseId, canonicalId, date) {
-  const prefix = `initial-${caseId}-`;
-  if (!canonicalId.startsWith(prefix)) {
-    return { ok: true, legacyId: canonicalId };
-  }
-  const embeddedDate = canonicalId.slice(prefix.length);
-  if (!isValidCalendarDate(embeddedDate)) {
-    return { ok: false, detail: `Malformed canonical initial date "${embeddedDate}".` };
-  }
-  if (date && date !== embeddedDate) {
-    return { ok: false, detail: `Canonical initial date "${embeddedDate}" != hearing date "${date}".` };
-  }
-  return { ok: true, legacyId: `initial-${embeddedDate}` };
-}
-
 function extractTs(val) {
   if (!val || typeof val !== 'object') return null;
   const s = typeof val.seconds === 'number' ? val.seconds : val._seconds;

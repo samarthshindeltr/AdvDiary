@@ -142,7 +142,7 @@ export interface ScheduledDateIndex {
  * Index non-deleted cases and hearings by YYYY-MM-DD date string for calendar and PDF views,
  * ensuring each case is deduplicated per date and soft-deleted cases are excluded.
  */
-export function buildScheduledDateIndex(cases: Case[], hearings: Hearing[]): ScheduledDateIndex {
+export function buildScheduledDateIndex(cases: Case[], hearings: Hearing[], referenceDate = new Date()): ScheduledDateIndex {
   const activeCasesById = new Map<string, Case>();
   for (const c of cases) {
     if (!c.deletedAt) activeCasesById.set(c.id, c);
@@ -151,7 +151,7 @@ export function buildScheduledDateIndex(cases: Case[], hearings: Hearing[]): Sch
   const hearingsByDate = new Map<string, Hearing[]>();
   const caseIdsByDate = new Map<string, Set<string>>();
   const overdueDates = new Set<string>();
-  const todayStart = startOfDay(new Date());
+  const todayStart = startOfDay(referenceDate);
 
   for (const h of hearings) {
     if (!h.date || !activeCasesById.has(h.caseId)) continue;
@@ -200,10 +200,11 @@ export function buildScheduledDateIndex(cases: Case[], hearings: Hearing[]): Sch
 export function getScheduledCasesForDate(
   cases: Case[],
   hearings: Hearing[],
-  dateKey: string
+  dateKey: string,
+  index?: ScheduledDateIndex
 ): ScheduledDateCase[] {
   if (!/^\d{4}-\d{2}-\d{2}$/.test(dateKey)) return [];
-  const { caseIdsByDate, hearingsByDate } = buildScheduledDateIndex(cases, hearings);
+  const { caseIdsByDate, hearingsByDate } = index ?? buildScheduledDateIndex(cases, hearings);
   const activeCasesById = new Map<string, Case>();
   for (const c of cases) {
     if (!c.deletedAt) activeCasesById.set(c.id, c);
@@ -212,7 +213,12 @@ export function getScheduledCasesForDate(
   const caseIds = caseIdsByDate.get(dateKey);
   if (!caseIds || caseIds.size === 0) return [];
 
-  const dateHearings = hearingsByDate.get(dateKey) ?? [];
+  const byCase = new Map<string, Hearing[]>();
+  for (const hearing of hearingsByDate.get(dateKey) ?? []) {
+    const group = byCase.get(hearing.caseId) ?? [];
+    group.push(hearing);
+    byCase.set(hearing.caseId, group);
+  }
   return [...caseIds]
     .flatMap((caseId) => {
       const caseData = activeCasesById.get(caseId);
@@ -220,7 +226,7 @@ export function getScheduledCasesForDate(
       return [
         {
           caseData,
-          hearings: dateHearings.filter((h) => h.caseId === caseId),
+          hearings: byCase.get(caseId) ?? [],
         },
       ];
     })
