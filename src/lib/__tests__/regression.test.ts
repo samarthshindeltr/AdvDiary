@@ -162,7 +162,7 @@ import {
   resolveLocalTimeZone,
   saveSmartNotificationPreferences,
 } from "../smart-notifications";
-import { canCreateInitialHearing, createDiaryTracker, diaryReady } from "../diary-status";
+import { canCreateInitialHearing, createDiaryTracker, diaryReady, scheduleWarning } from "../diary-status";
 import { buildScheduledDateIndex, getScheduledCasesForDate } from "../docket";
 import { buildDailyHearingsPdfBlob } from "../pdf";
 import { buildDocketSummary, countScheduledCasesForDateKey } from "../docket";
@@ -4626,4 +4626,15 @@ test("outbox: a full device retains the queued edit and reports failed conflict 
   } finally {
     (globalThis as Record<string, unknown>).localStorage = previous;
   }
+});
+
+test("schedule warnings retain all verification gates and distinguish cache from recovery", () => {
+  assert.equal(scheduleWarning(true, "online", true, true, false, 0, false, true), null);
+  assert.match(scheduleWarning(true, "synced", true, true, false, 0, false, false)!, /unsent edits/);
+  assert.match(scheduleWarning(true, "online", true, true, false, 0, true, true)!, /Recovering/);
+  assert.match(scheduleWarning(true, "online", true, false, false, 0, false, true)!, /hearings/);
+  assert.match(scheduleWarning(true, "online", false, true, false, 0, false, true)!, /cases/);
+  assert.match(scheduleWarning(true, "online", true, true, true, 0, false, true)!, /saved changes/);
+  assert.match(scheduleWarning(true, "online", true, true, false, 1, false, true)!, /conflict/);
+  assert.match(scheduleWarning(false, "synced", true, true, false, 0, false, true)!, /Reconnect/);
 });

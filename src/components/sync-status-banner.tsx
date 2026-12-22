@@ -9,7 +9,7 @@ import { ConflictDialog } from "@/components/conflict-dialog";
 
 export function SyncStatusBanner() {
   const {
-    diaryVerified, diaryCheckedAt, retryDiary,
+    diaryVerified, diaryCheckedAt, diaryWarning, canRetryDiary, retryDiary,
     workspaceRole,
     workspaceName,
     incomingInvitations,
@@ -77,11 +77,11 @@ export function SyncStatusBanner() {
     <div className="px-4 pt-2 lg:px-0 lg:pt-0 lg:mb-4 space-y-2">
       {!diaryVerified && (
         <div role="status" className="rounded-lg border border-amber-500/50 bg-amber-500/10 p-3 text-sm">
-          <strong>Schedule unconfirmed.</strong> Some hearings may be missing. Check your saved list.
+          <strong>Schedule unconfirmed.</strong> {diaryWarning} Check your saved list.
           {diaryCheckedAt && Number.isFinite(Date.parse(diaryCheckedAt)) && (
             <span className="block text-xs">Last snapshot · {new Date(diaryCheckedAt).toLocaleString()}</span>
           )}
-          {isOnline && !pendingCount && !conflicts.length && syncStatus !== "pending" && syncStatus !== "syncing" && (
+          {canRetryDiary && (
             <button type="button" onClick={retryDiary} className="mt-1 block font-semibold underline">Recheck schedule</button>
           )}
         </div>
