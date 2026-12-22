@@ -25,6 +25,22 @@ const APP_SHELL_ROUTES = [
   "/offline",
 ];
 
+// Static export uses one public Flight payload per page for client navigation.
+// The HTML shell alone would force Next to restart the diary on every tab change.
+const ROUTE_FILES = APP_SHELL_ROUTES.map(route => route === "/" ? "/index.txt" : route + ".txt");
+const ROUTE_CACHE = "advdiary-static-routes-v1";
+
+async function warmRouteCache() {
+  const cache = await caches.open(ROUTE_CACHE);
+  await Promise.allSettled(ROUTE_FILES.map(async path => {
+    const response = await fetch(path, { cache: "reload", credentials: "omit" });
+    if (response.ok && !response.redirected &&
+        /^text\/(plain|x-component)\b/i.test(response.headers.get("content-type") ?? "")) {
+      await cache.put(path, response);
+    }
+  }));
+}
+
 function normalizePath(pathname: string): string {
   if (!pathname || pathname === "/") return "/";
   return pathname.endsWith("/") ? pathname.slice(0, -1) : pathname;
@@ -91,6 +107,10 @@ const serwist = new Serwist({
         !url.pathname.startsWith("/__/auth"),
       handler: async ({ request, url }) => {
         const cleanKey = normalizePath(url.pathname);
+        if (!self.navigator.onLine && APP_SHELL_ROUTES.includes(cleanKey)) {
+          const saved = await matchAppShellRoute(cleanKey);
+          if (saved) return saved;
+        }
         const cache = await caches.open(APP_SHELL_CACHE);
         const controller = new AbortController();
         const timer = setTimeout(() => controller.abort(), 2500);
@@ -110,6 +130,23 @@ const serwist = new Serwist({
             "<!doctype html><html><body style='font-family:sans-serif;padding:24px'><h1>You are offline</h1><p>Reconnect to load this AdvDiary page.</p></body></html>",
             { status: 200, headers: { "Content-Type": "text/html; charset=utf-8" } }
           );
+        }
+      },
+    },
+    {
+      matcher: ({ url, sameOrigin }) => sameOrigin && ROUTE_FILES.includes(url.pathname),
+      handler: async ({ request, url }) => {
+        const cache = await caches.open(ROUTE_CACHE);
+        if (!self.navigator.onLine) {
+          const saved = await cache.match(url.pathname);
+          if (saved) return saved;
+        }
+        try {
+          return await fetch(request);
+        } catch (error) {
+          const saved = await cache.match(url.pathname);
+          if (saved) return saved;
+          throw error;
         }
       },
     },
@@ -139,7 +176,11 @@ const serwist = new Serwist({
 serwist.addEventListeners();
 
 self.addEventListener("activate", (event) => {
-  event.waitUntil(warmAppShellCache());
+  // Never reuse static route files from an older bundle.
+  event.waitUntil(Promise.all([
+    warmAppShellCache(),
+    caches.delete(ROUTE_CACHE).then(warmRouteCache),
+  ]));
 });
 
 self.addEventListener("message", (event) => {

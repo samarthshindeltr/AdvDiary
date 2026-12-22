@@ -21,3 +21,4 @@
 2. Close the app, turn off Wi-Fi and mobile data, then reopen the app. Tap the saved case under Tomorrow.
 3. Verify the client, case number, hearing date and notes against the online copy. Expect an offline warning. Check Back, reopen the case, and reload while offline.
 4. Reconnect. Confirm the warning clears after sync and the hearing appears exactly once. Repeat as the linked Junior and confirm fees remain hidden.
+5. Still offline in a separate run, switch from Tomorrow to Cases, Calendar, then Cases again. Verify the saved list remains available with no loading screen between tabs. Record tap-to-display time and device model. With remote debugging, confirm performance.timeOrigin stays the same across tab changes. Reload offline, reconnect, and verify Cloud Synced.
