@@ -1600,7 +1600,7 @@ function SessionData({ children }: { children: ReactNode }) {
             description: res.warning,
           });
         }
-        if (res.cache.cases.length > 0 || res.cache.hearings.length > 0) {
+        if (res.cache.savedAtIso || res.cache.cases.length > 0 || res.cache.hearings.length > 0) {
           saved.cases = res.cache.cases.length > 0;
           saved.hearings = res.cache.hearings.length > 0;
           const cachedCases = isSenior

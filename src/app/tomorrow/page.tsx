@@ -1,4 +1,5 @@
 "use client";
+import { useDiaryDisplay } from "@/lib/use-diary-display";
 
 import { useState, useMemo } from "react";
 import Link from "next/link";
@@ -13,6 +14,7 @@ type TomorrowTab = "all" | "tomorrow" | "upcoming";
 
 export default function TomorrowPage() {
   const day = useDiaryDay();
+  const { offline, count: displayCount } = useDiaryDisplay();
   const { diaryVerified, cases, hearings } = useStore();
   const [activeTab, setActiveTab] = useState<TomorrowTab>("tomorrow");
 
@@ -124,7 +126,7 @@ export default function TomorrowPage() {
                   : "bg-muted text-muted-foreground hover:bg-border hover:text-foreground"
               }`}
             >
-              {tab.label} ({diaryVerified ? tab.count : "?"})
+              {tab.label} ({displayCount(tab.count)})
             </button>
           ))}
         </div>
@@ -146,7 +148,7 @@ export default function TomorrowPage() {
               </div>
             </div>
             <span className="shrink-0 rounded-full bg-muted px-2.5 py-0.5 text-xs font-semibold text-foreground">
-              {diaryVerified ? visibleItems.length : "?"}
+              {displayCount(visibleItems.length)}
             </span>
           </div>
 
@@ -164,9 +166,9 @@ export default function TomorrowPage() {
           ) : (
             <div className="surface-card text-center py-12 px-6 text-muted-foreground">
               <div className="text-3xl mb-2.5">📅</div>
-              <div className="text-sm font-semibold text-foreground">{diaryVerified ? currentTab.emptyText : "Schedule unconfirmed. Check your saved list."}</div>
+              <div className="text-sm font-semibold text-foreground">{diaryVerified ? currentTab.emptyText : offline ? "No saved hearings in this view" : "Schedule unconfirmed. Check your saved list."}</div>
               <p className="text-xs mt-1">
-                {diaryVerified ? "Switch filters or add a new case." : "Confirm the date with your chamber."}
+                {diaryVerified ? "Switch filters or add a new case." : offline ? null : "Confirm the date with your chamber."}
               </p>
             </div>
           )}

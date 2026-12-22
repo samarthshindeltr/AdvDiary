@@ -183,7 +183,7 @@ export function formatSmartNotificationContent(
   if (unverified) {
     const today = type === "today_cases";
     const heading = today ? "Check today’s hearings" : "Check tomorrow’s hearings";
-    const message = "Schedule unconfirmed. Verify against your saved list.";
+    const message = "Open your diary to review saved hearings.";
     return {
       title: "Court reminder", heading, message,
       destination: today ? "/today" : "/tomorrow",

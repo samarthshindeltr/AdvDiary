@@ -1,4 +1,5 @@
 "use client";
+import { useDiaryDisplay } from "@/lib/use-diary-display";
 import Link from 'next/link';
 import { useMemo } from 'react';
 import { useDiaryDay } from "@/lib/use-diary-day";
@@ -15,6 +16,7 @@ import { format } from 'date-fns';
 
 export default function HomePage() {
   const day = useDiaryDay();
+  const { offline, count: displayCount } = useDiaryDisplay();
   const { diaryVerified, cases, hearings, workspaceRole, workspaceName, syncStatus, pendingCount } = useStore();
   const { user, displayName, logout } = useAuth();
   const { isDark, toggleTheme } = useTheme();
@@ -121,7 +123,7 @@ export default function HomePage() {
               <div className="min-w-0">
                 <div className="text-sm font-semibold text-card-foreground truncate">Tomorrow</div>
                 <div className="text-[11px] text-muted-foreground truncate">
-                  {diaryVerified ? `${docket.tomorrow.length} ${docket.tomorrow.length === 1 ? 'hearing' : 'hearings'}` : 'Schedule unconfirmed'}
+                  {diaryVerified ? `${docket.tomorrow.length} ${docket.tomorrow.length === 1 ? 'hearing' : 'hearings'}` : offline ? `${displayCount(docket.tomorrow.length)} saved` : 'Schedule unconfirmed'}
                 </div>
               </div>
             </Link>
@@ -150,14 +152,14 @@ export default function HomePage() {
                 <span className={`inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[11px] font-semibold ${
                   syncStatus === 'failed'
                     ? 'bg-red-500/15 text-red-700 dark:text-red-300'
-                    : syncStatus === 'offline' || syncStatus === 'pending' || pendingCount > 0
+                    : offline || syncStatus === 'pending' || pendingCount > 0
                       ? 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
                       : 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
                 }`}>
                   <ShieldCheck className="size-3" />
                   {syncStatus === 'failed'
                     ? 'Sync Issue'
-                    : syncStatus === 'offline'
+                    : offline
                       ? 'Offline'
                       : pendingCount > 0 || syncStatus === 'pending' || syncStatus === 'syncing'
                         ? 'Syncing…'

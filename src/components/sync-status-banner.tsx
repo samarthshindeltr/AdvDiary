@@ -32,7 +32,7 @@ export function SyncStatusBanner() {
       return {
         label: pendingCount > 0 ? `Offline · ${pendingCount} pending` : "Offline",
         icon: WifiOff,
-        cls: "border-amber-500/40 bg-amber-500/15 text-amber-800 dark:text-amber-200",
+        cls: "border-border bg-muted text-muted-foreground",
       };
     }
     if (syncStatus === "syncing") {
@@ -75,7 +75,7 @@ export function SyncStatusBanner() {
 
   return (
     <div data-diary-offline={!isOnline || undefined} className="px-4 pt-2 lg:px-0 lg:pt-0 lg:mb-4 space-y-2">
-      {!diaryVerified && (
+      {isOnline && syncStatus !== "offline" && !diaryVerified && (
         <div role="status" className="rounded-lg border border-amber-500/50 bg-amber-500/10 p-3 text-sm">
           <strong>Schedule unconfirmed.</strong> {diaryWarning} Check your saved list.
           {diaryCheckedAt && Number.isFinite(Date.parse(diaryCheckedAt)) && (
@@ -134,19 +134,6 @@ export function SyncStatusBanner() {
           )}
         </div>
       </div>
-
-      {/* Offline Banner */}
-      {!isOnline && (
-        <div
-          role="alert"
-          className="rounded-xl border border-amber-500/35 bg-amber-500/10 px-3.5 py-2.5 text-xs font-medium text-amber-900 dark:text-amber-200 flex items-center gap-2"
-        >
-          <WifiOff className="size-4 shrink-0" />
-          <span>
-            You are offline. Your changes will be saved and synchronized when internet returns.
-          </span>
-        </div>
-      )}
 
       {/* Sync Error Banner */}
       {isOnline && syncStatus === "failed" && syncError && (

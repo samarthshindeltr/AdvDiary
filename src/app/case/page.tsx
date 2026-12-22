@@ -1,4 +1,5 @@
 "use client";
+import { useDiaryDisplay } from "@/lib/use-diary-display";
 import { useState, useMemo, useEffect, useRef, useSyncExternalStore } from 'react';
 import { useRouter } from 'next/navigation';
 import { useDiaryDay } from '@/lib/use-diary-day';
@@ -44,7 +45,8 @@ export default function CaseDetailPage() {
   const id = useSyncExternalStore(subscribeToLocation, getCaseIdFromLocation, getServerCaseId);
   const router = useRouter();
   const day = useDiaryDay();
-  const { isOnline, diaryCheckedAt, diaryVerified, getCase, getCaseById, getCaseHearings, getCaseActivity, ensureInitialHearing, updateHearing, updateCase, deleteCase, deleteHearing, workspaceId, workspaceRole } = useStore();
+  const { offline, count: displayCount } = useDiaryDisplay();
+  const { isOnline, diaryVerified, getCase, getCaseById, getCaseHearings, getCaseActivity, ensureInitialHearing, updateHearing, updateCase, deleteCase, deleteHearing, workspaceId, workspaceRole } = useStore();
   const { user, displayName } = useAuth();
 
   const [tab, setTab] = useState<Tab>('hearings');
@@ -291,14 +293,6 @@ export default function CaseDetailPage() {
 
   return (
     <div className="page-enter pb-8">
-      {!isOnline && (
-        <div role="status" className="mb-3 rounded-lg bg-amber-50 p-3 text-sm text-amber-900 dark:bg-amber-950 dark:text-amber-100">
-          Offline · Showing saved details. Verify hearing dates when you reconnect.
-          {diaryCheckedAt && Number.isFinite(Date.parse(diaryCheckedAt)) && (
-            <span className="block text-xs">Last snapshot · {new Date(diaryCheckedAt).toLocaleString()}</span>
-          )}
-        </div>
-      )}
       {/* Header */}
       <div className="bg-gradient-to-br from-[#0B2A5B] via-[#0F3573] to-[#1649A0] px-4 pt-5 pb-6 text-white lg:rounded-2xl lg:px-6 lg:shadow-[0_12px_30px_rgba(11,42,91,0.25)]">
         <div className="flex items-center justify-between mb-4">
@@ -410,8 +404,8 @@ export default function CaseDetailPage() {
                 {caseHearings.length === 0 ? (
                   <div className="text-center py-12 text-muted-foreground">
                     <div className="text-3xl mb-2">📅</div>
-                    <div className="text-sm font-medium text-foreground">{diaryVerified ? 'No hearings yet' : 'Hearing list unconfirmed'}</div>
-                    <div className="text-xs mt-1">{diaryVerified ? 'Tap Add Hearing to schedule one' : 'Verify existing dates before adding a hearing.'}</div>
+                    <div className="text-sm font-medium text-foreground">{diaryVerified ? 'No hearings yet' : offline ? 'No saved hearings' : 'Hearing list unconfirmed'}</div>
+                    <div className="text-xs mt-1">{diaryVerified ? 'Tap Add Hearing to schedule one' : offline ? null : 'Verify existing dates before adding a hearing.'}</div>
                   </div>
                 ) : <div className="motion-stagger space-y-2.5">{caseHearings.map(h => {
                   const hDate = parseISO(h.date);
@@ -624,12 +618,12 @@ export default function CaseDetailPage() {
             <h3 className="text-xs font-bold uppercase tracking-wider text-muted-foreground">Quick Summary</h3>
             <div className="flex justify-between text-xs py-1 border-b border-border/60">
               <span className="text-muted-foreground">Hearings</span>
-              <span className="font-semibold text-foreground">{diaryVerified ? caseHearings.length : '?'}</span>
+              <span className="font-semibold text-foreground">{displayCount(caseHearings.length)}</span>
             </div>
             <div className="flex justify-between text-xs py-1 border-b border-border/60">
               <span className="text-muted-foreground">Next Date</span>
               <span className="font-semibold text-foreground">
-                {caseData.nextHearingDate ? format(parseISO(caseData.nextHearingDate), 'd MMM yyyy') : diaryVerified ? 'Not scheduled' : 'Unconfirmed'}
+                {caseData.nextHearingDate ? format(parseISO(caseData.nextHearingDate), 'd MMM yyyy') : diaryVerified ? 'Not scheduled' : offline ? '—' : 'Unconfirmed'}
               </span>
             </div>
             <div className="flex justify-between text-xs py-1">

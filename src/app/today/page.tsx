@@ -1,4 +1,5 @@
 "use client";
+import { useDiaryDisplay } from "@/lib/use-diary-display";
 
 import { useMemo } from "react";
 import Link from "next/link";
@@ -12,6 +13,7 @@ import { format } from "date-fns";
 
 export default function TodayPage() {
   const day = useDiaryDay();
+  const { offline, count: displayCount } = useDiaryDisplay();
   const { diaryVerified, cases, hearings } = useStore();
 
   const docket = useMemo(
@@ -72,7 +74,7 @@ export default function TodayPage() {
               </div>
             </div>
             <span className="shrink-0 rounded-full bg-muted px-2.5 py-0.5 text-xs font-semibold text-foreground">
-              {diaryVerified ? docket.today.length : "?"}
+              {displayCount(docket.today.length)}
             </span>
           </div>
 
@@ -86,10 +88,10 @@ export default function TodayPage() {
             <div className="surface-card text-center py-12 px-6 text-muted-foreground">
               <div className="text-3xl mb-2.5">📋</div>
               <div className="text-sm font-semibold text-foreground">
-                {diaryVerified ? "No hearings scheduled for today" : "Today’s hearings are unconfirmed"}
+                {diaryVerified ? "No hearings scheduled for today" : offline ? "No hearings saved for today" : "Today’s hearings are unconfirmed"}
               </div>
               <div className="text-xs mt-1">
-                {diaryVerified ? "Check Tomorrow & Upcoming hearings from Home." : "Check your saved list or confirm with your chamber."}
+                {diaryVerified ? "Check Tomorrow & Upcoming hearings from Home." : offline ? null : "Check your saved list or confirm with your chamber."}
               </div>
               <div className="mt-4 flex items-center justify-center gap-3">
                 <Link
